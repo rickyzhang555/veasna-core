@@ -245,6 +245,7 @@ commands:
   drop <n> <path>...      Quick Drop files or folders to nearby device n
   drop-yes <id> / drop-no <id>  take or decline a contact's Quick Drop
   drops                   Quick Drops sent and taken
+  drop-at <contact> <ip:port>  where a contact's devices take drops, when beacons can't reach
   waiting                 messages not yet delivered, per device
   whoami                  your name, fingerprint, root key and device
   quit";
@@ -666,9 +667,27 @@ async fn repl(node: Arc<Node>) {
                     node.kick();
                     println!("* {cmd}ed {}", c.name);
                 }
-                "nearby" | "drop" | "drop-yes" | "drop-no" | "drops" => {
+                "nearby" | "drop" | "drop-yes" | "drop-no" | "drops" | "drop-at" => {
                     let q = node.quick_drop().ok_or("Quick Drop is off: run with --drop-dir")?;
                     match cmd {
+                        "drop-at" => {
+                            let mut words = rest.split_whitespace();
+                            let c = words
+                                .next()
+                                .and_then(|w| pick(&node, w))
+                                .ok_or("drop-at <contact> <ip:port>")?;
+                            let addr: std::net::SocketAddr = words
+                                .next()
+                                .and_then(|w| w.parse().ok())
+                                .ok_or("drop-at <contact> <ip:port>")?;
+                            let root = root_of(&c).ok_or("bad contact")?;
+                            let devices = node.core().devices_of(&root, now()).map_err(|e| e.to_string())?;
+                            let n = devices
+                                .iter()
+                                .filter(|d| q.add_device(&hex::encode(d.device_sign_pub), addr))
+                                .count();
+                            println!("{n} device(s) of {} at {addr}", c.name);
+                        }
                         "nearby" => {
                             for (i, d) in q.nearby().iter().enumerate() {
                                 let who = if d.own {
