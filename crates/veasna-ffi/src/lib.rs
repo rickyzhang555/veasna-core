@@ -1,0 +1,1006 @@
+//! Veasna Messenger Lite for phones (Android now, iOS next): the engine behind one object,
+//! [`Messenger`], exported with UniFFI. The app holds no protocol logic, crypto or networking: it
+//! calls these methods and draws what they return. Errors come back in plain words.
+//!
+//! What stays in the app: the key that locks the database (kept in the platform keystore and
+//! passed in), pictures (decoding, resizing, QR codes), notifications and file pickers.
+
+mod settings;
+mod views;
+
+use settings::Settings;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use veasna_core::net::{LinkOffer, NetConfig, NetError, Node};
+use veasna_core::{ContactState, Core, Event, Store};
+pub use views::*;
+use zeroize::Zeroizing;
+
+uniffi::setup_scaffolding!();
+
+/// What a call failed with, in words a person can act on.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum VeasnaError {
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+type Res<T> = Result<T, VeasnaError>;
+
+fn fail(message: impl Into<String>) -> VeasnaError {
+    VeasnaError::Failed { message: message.into() }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Turns an engine error into words a person can act on.
+pub fn plain(e: veasna_core::Error) -> VeasnaError {
+    use veasna_core::Error as E;
+    fail(match e {
+        E::NotAContact => "You can write to this person once they accept your request.".into(),
+        E::Blocked => "You blocked this person.".into(),
+        E::Invalid(what) if what.contains("empty") => "Write something first.".into(),
+        E::Invalid(what) if what.contains("not blocked") => "They aren't blocked.".into(),
+        E::Invalid(what) if what.contains("name") => "Use a shorter name.".into(),
+        E::Invalid(what) if what.contains("picture") => {
+            "That picture can't be used. Pick a JPEG, PNG or WebP picture.".into()
+        }
+        E::Invalid(what) if what.contains("large") || what.contains("long") || what.contains("big") => {
+            "That is too big to send. Files can be up to 64 MB.".into()
+        }
+        E::Invalid(what) if what.contains("link") || what.contains("card") => {
+            "That doesn't look like a Veasna contact link. Ask for a new one.".into()
+        }
+        E::Protocol(_) => "That link or message could not be read. Ask for a new link.".into(),
+        E::Store(_) => "Could not read or write your messages on this phone. Check that it has space.".into(),
+        E::NoAccount => "There is no account on this phone yet.".into(),
+        E::AccountExists => "There is already an account on this phone.".into(),
+        other => format!("Something went wrong: {other}."),
+    })
+}
+
+/// Network failures while pairing or linking, in plain words.
+fn pair_error(e: NetError) -> VeasnaError {
+    fail(match e {
+        NetError::Pairing(words) => words,
+        NetError::Timeout | NetError::Connect(_) | NetError::Io(_) => {
+            "Couldn't reach the pairing service. Check the internet connection and try again.".into()
+        }
+        NetError::Refused(why) if why.contains("rate") => {
+            "Too many codes in a short time. Wait a few minutes.".into()
+        }
+        other => format!("Pairing didn't work: {other}."),
+    })
+}
+
+/// Relay failures for reputation actions, in plain words.
+fn rep_error(e: NetError) -> VeasnaError {
+    fail(match e {
+        NetError::Pairing(words) => words,
+        NetError::Timeout | NetError::Connect(_) | NetError::Io(_) => {
+            "Couldn't reach a relay. Check the internet connection and try again.".into()
+        }
+        NetError::Refused(why) if why.contains("no relay list") => {
+            "Veasna Lite hasn't reached a relay yet. Try again in a minute.".into()
+        }
+        other => format!("The relay couldn't do that now: {other}."),
+    })
+}
+
+fn key32(key: &[u8]) -> Res<[u8; 32]> {
+    key.try_into().map_err(|_| fail("The key that locks your account must be 32 bytes."))
+}
+
+fn root_of(hex_str: &str) -> Res<[u8; 32]> {
+    let mut r = [0u8; 32];
+    hex::decode_to_slice(hex_str, &mut r).map_err(|_| fail("Unknown contact."))?;
+    Ok(r)
+}
+
+fn check_name(name: &str) -> Res<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(fail("Type the name your contacts will see."));
+    }
+    if name.chars().count() > 64 {
+        return Err(fail("Use a shorter name (64 letters at most)."));
+    }
+    Ok(name.to_string())
+}
+
+/// Largest file Lite sends (PROTOCOL §5: one blob).
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+
+/// What the app is told when something changes. It reloads what it shows for that contact.
+#[uniffi::export(with_foreign)]
+pub trait Listener: Send + Sync {
+    fn on_event(&self, event: UiEvent);
+}
+
+/// The steps of linking this phone to an account another device has (§8).
+#[uniffi::export(with_foreign)]
+pub trait LinkListener: Send + Sync {
+    /// Both devices now show these 4 pictures: the person compares them.
+    fn on_check(&self, check: Check);
+    /// This phone joined the account and is running.
+    fn on_linked(&self);
+    fn on_failed(&self, error: String);
+}
+
+/// The app's one engine object.
+#[derive(uniffi::Object)]
+pub struct Messenger {
+    data: PathBuf,
+    app_name: String,
+    device_name: String,
+    relay_list_urls: Vec<String>,
+    node: Mutex<Option<Arc<Node>>>,
+    key: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
+    listener: std::sync::Mutex<Option<Arc<dyn Listener>>>,
+    /// The pairing code or link code this phone shows and waits on, if any.
+    waiting: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// A new device asking to join this account, waiting for the person's answer (§8).
+    link_offer: Mutex<Option<LinkOffer>>,
+}
+
+impl Messenger {
+    fn db(&self) -> PathBuf {
+        self.data.join("account.db")
+    }
+
+    async fn node(&self) -> Res<Arc<Node>> {
+        self.node.lock().await.clone().ok_or_else(|| fail("Your account is not open yet."))
+    }
+
+    fn emit(&self, event: UiEvent) {
+        let l = self.listener.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(l) = l {
+            l.on_event(event);
+        }
+    }
+
+    fn net_config(&self) -> Res<NetConfig> {
+        let s = Settings::load(&self.data);
+        let mut relays = Vec::new();
+        for r in &s.relays {
+            relays.push(
+                r.parse()
+                    .map_err(|_| fail(format!("The relay address {r} is not valid. Fix it in Settings.")))?,
+            );
+        }
+        Ok(NetConfig {
+            relays,
+            bind: None,
+            app: self.app_name.clone(),
+            beacon: s.lan,
+            mailboxes: s.mailbox_addrs(),
+            device_name: self.device_name.clone(),
+            relay_list_urls: self.relay_list_urls.clone(),
+        })
+    }
+
+    fn store(&self, key: &[u8]) -> Res<Store> {
+        let key = Zeroizing::new(key32(key)?);
+        Store::open(&self.db().to_string_lossy(), &key).map_err(|_| {
+            fail("Could not open your account: its key does not fit. Restore it from your 24 words.")
+        })
+    }
+
+    /// Starts the device for an open account and passes its events to the app.
+    async fn start(self: &Arc<Self>, core: Core) -> Res<()> {
+        let node = Node::start(core, self.net_config()?)
+            .await
+            .map_err(|e| fail(format!("Could not start the network: {e}.")))?;
+        let mut rx = node.subscribe();
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let ev = rx.recv().await;
+                let Some(this) = me.upgrade() else { break };
+                match ev {
+                    Ok(Event::RelaysChanged) => {
+                        let busy = this
+                            .waiting
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .is_some_and(|t| !t.is_finished());
+                        if !busy {
+                            tokio::spawn(async move {
+                                if let Err(e) = this.restart().await {
+                                    tracing::warn!("restart with the new relay list: {e}");
+                                }
+                            });
+                            break;
+                        }
+                    }
+                    Ok(ev) => {
+                        if let Some(ui) = UiEvent::of(ev) {
+                            this.emit(ui);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        this.emit(UiEvent::simple("refresh", ""));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        *self.node.lock().await = Some(node);
+        Ok(())
+    }
+
+    fn new_store(&self, key: &[u8]) -> Res<Store> {
+        if self.db().exists() {
+            return Err(fail("There is already an account on this phone."));
+        }
+        let k = Zeroizing::new(key32(key)?);
+        let s = Store::open(&self.db().to_string_lossy(), &k).map_err(plain)?;
+        *self.key.lock().unwrap_or_else(|p| p.into_inner()) = Some(Zeroizing::new(key.to_vec()));
+        Ok(s)
+    }
+
+    fn forget(&self) {
+        let _ = std::fs::remove_file(self.db());
+        *self.key.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn stop_waiting(&self) {
+        if let Some(t) = self.waiting.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            t.abort();
+        }
+    }
+
+    /// Boxed: a running device restarts itself when a newer relay list arrives.
+    fn restart(
+        self: &Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Res<()>> + Send + '_>> {
+        Box::pin(async move {
+            let old = self.node.lock().await.take();
+            if let Some(node) = old {
+                node.shutdown().await;
+                drop(node);
+                let key = self
+                    .key
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| fail("Locked."))?;
+                let core = Core::load(self.store(&key)?).map_err(plain)?;
+                self.start(core).await?;
+            }
+            Ok(())
+        })
+    }
+
+    async fn finish_link(self: &Arc<Self>, key: Vec<u8>, linked: veasna_core::net::Linked) -> Res<()> {
+        let store = self.new_store(&key)?;
+        let mut core = match Core::from_link(store, &linked.grant, linked.dev, now()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.forget();
+                return Err(plain(e));
+            }
+        };
+        let _ = core.offer_relay_list(&linked.relay_list_json, now());
+        let mut s = Settings::load(&self.data);
+        s.backed_up = true;
+        s.save(&self.data)?;
+        self.start(core).await
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl Messenger {
+    /// `data_dir`: the app's private folder. `app_name` (`veasna-android/0.0.1`) and
+    /// `device_name` (`Veasna Lite on Pixel 8`) are what contacts' devices see. `relay_list_urls`
+    /// (comma-separated https URLs) is where the first signed relay list comes from (§10).
+    #[uniffi::constructor]
+    pub fn new(
+        data_dir: String,
+        app_name: String,
+        device_name: String,
+        relay_list_urls: String,
+    ) -> Arc<Self> {
+        let data = PathBuf::from(data_dir);
+        let _ = std::fs::create_dir_all(&data);
+        Arc::new(Self {
+            data,
+            app_name,
+            device_name,
+            relay_list_urls: relay_list_urls
+                .split(',')
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://"))
+                .map(str::to_string)
+                .collect(),
+            node: Mutex::new(None),
+            key: std::sync::Mutex::new(None),
+            listener: std::sync::Mutex::new(None),
+            waiting: std::sync::Mutex::new(None),
+            link_offer: Mutex::new(None),
+        })
+    }
+
+    /// Where events go. Set it before opening the account.
+    pub fn set_listener(&self, listener: Arc<dyn Listener>) {
+        *self.listener.lock().unwrap_or_else(|p| p.into_inner()) = Some(listener);
+    }
+
+    pub async fn status(&self) -> AppStatus {
+        let account = self.db().exists();
+        let backed_up = Settings::load(&self.data).backed_up;
+        match self.node.lock().await.as_ref() {
+            Some(n) => {
+                let c = n.core();
+                AppStatus {
+                    account,
+                    open: true,
+                    name: c.name().to_string(),
+                    fingerprint: c.fingerprint(),
+                    backed_up,
+                }
+            }
+            None => {
+                AppStatus { account, open: false, name: String::new(), fingerprint: String::new(), backed_up }
+            }
+        }
+    }
+
+    /// Opens the account on this phone with its database key.
+    pub async fn open_account(self: Arc<Self>, key: Vec<u8>) -> Res<()> {
+        if self.node.lock().await.is_some() {
+            return Ok(());
+        }
+        let core = Core::load(self.store(&key)?).map_err(plain)?;
+        *self.key.lock().unwrap_or_else(|p| p.into_inner()) = Some(Zeroizing::new(key));
+        self.start(core).await
+    }
+
+    /// Creates an account locked with `key`. Returns its 24 words, for the backup screen only.
+    pub async fn create_account(self: Arc<Self>, key: Vec<u8>, name: String) -> Res<Vec<String>> {
+        let name = check_name(&name)?;
+        let core = Core::create(self.new_store(&key)?, &name, now()).map_err(plain)?;
+        let words = core.phrase().split(' ').map(str::to_string).collect();
+        let mut s = Settings::load(&self.data);
+        s.backed_up = false;
+        s.save(&self.data)?;
+        self.start(core).await?;
+        Ok(words)
+    }
+
+    /// Restores an account from its 24 words.
+    pub async fn restore_account(self: Arc<Self>, key: Vec<u8>, name: String, phrase: String) -> Res<()> {
+        let name = check_name(&name)?;
+        let phrase =
+            Zeroizing::new(phrase.split_whitespace().map(|w| w.to_lowercase()).collect::<Vec<_>>().join(" "));
+        if phrase.split(' ').count() != 24 {
+            return Err(fail("Type all 24 words, in order."));
+        }
+        let store = self.new_store(&key)?;
+        let core = match Core::restore(store, &phrase, &name, now()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.forget();
+                return Err(match e {
+                    veasna_core::Error::Protocol(_) => {
+                        fail("Those words don't make a valid backup. Check each word and its order.")
+                    }
+                    other => plain(other),
+                });
+            }
+        };
+        let mut s = Settings::load(&self.data);
+        s.backed_up = true;
+        s.save(&self.data)?;
+        self.start(core).await
+    }
+
+    /// The 24 words again (Settings → Back up), shown behind a warning.
+    pub async fn account_words(&self) -> Res<Vec<String>> {
+        Ok(self.node().await?.core().phrase().split(' ').map(str::to_string).collect())
+    }
+
+    /// The person checked their words.
+    pub async fn confirm_backup(&self) -> Res<()> {
+        let mut s = Settings::load(&self.data);
+        s.backed_up = true;
+        s.save(&self.data)
+    }
+
+    /// Stops the network (the app is closing or going away for long).
+    pub async fn shutdown(&self) {
+        self.stop_waiting();
+        if let Some(n) = self.node.lock().await.take() {
+            n.shutdown().await;
+        }
+    }
+
+    /// Wakes the delivery loop (the app came to the front, or the network changed).
+    pub async fn wake(&self) {
+        if let Ok(n) = self.node().await {
+            n.kick();
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Contacts
+
+    pub async fn contacts(&self) -> Res<Vec<ContactView>> {
+        let node = self.node().await?;
+        let c = node.core();
+        let mut out = Vec::new();
+        for contact in c.contacts().map_err(plain)? {
+            let last = if contact.state == ContactState::Approved {
+                c.messages(&root_of(&contact.root_hex)?, 1).map_err(plain)?.pop().map(MessageView::from)
+            } else {
+                None
+            };
+            out.push(ContactView::of(contact, last));
+        }
+        Ok(out)
+    }
+
+    /// How this phone is connected, for the status line.
+    pub async fn connection(&self) -> Option<Connection> {
+        self.node.lock().await.as_ref().map(|n| Connection::from(n.status()))
+    }
+
+    /// My contact link, to share or show as a QR code.
+    pub async fn my_link(&self) -> Res<String> {
+        let node = self.node().await?;
+        let relay = node.addr().addrs.iter().find_map(|a| match a {
+            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+            _ => None,
+        });
+        node.core().card_link(relay.as_deref().unwrap_or(""), &[], now()).map_err(plain)
+    }
+
+    /// Adds a contact from their link (pasted or scanned). Returns their id.
+    pub async fn add_contact(&self, link: String, note: String) -> Res<String> {
+        let node = self.node().await?;
+        let link = link.trim();
+        if link.is_empty() {
+            return Err(fail("Paste the link your contact sent you."));
+        }
+        let root = node.core().add_contact(link, note.trim(), now()).map_err(plain)?;
+        node.kick();
+        Ok(hex::encode(root))
+    }
+
+    pub async fn accept_contact(&self, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().accept_contact(&root_of(&root_hex)?, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    pub async fn block_contact(&self, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().block(&root_of(&root_hex)?, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// They stop being a contact and may ask again.
+    pub async fn unblock_contact(&self, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().unblock(&root_of(&root_hex)?, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Messages with these words, in every chat, newest first.
+    pub async fn search(&self, query: String) -> Res<Vec<SearchHitView>> {
+        let node = self.node().await?;
+        let hits = node.core().search(&query, 50).map_err(plain)?;
+        Ok(hits.into_iter().map(SearchHitView::from).collect())
+    }
+
+    /// Makes an 8-digit pairing code and waits for the other device in the background (up to 3
+    /// minutes). The listener hears `paired` (with the new contact) or `pair_failed` (with why).
+    pub async fn pair_show(self: Arc<Self>) -> Res<String> {
+        self.stop_waiting();
+        let node = self.node().await?;
+        let p = node.pair_open().await.map_err(pair_error)?;
+        let code = p.code.display();
+        let me = Arc::downgrade(&self);
+        let task = tokio::spawn(async move {
+            let ev = match node.pair_wait(p).await {
+                Ok(root) => UiEvent::simple("paired", &hex::encode(root)),
+                Err(e) => UiEvent { error: pair_error(e).to_string(), ..UiEvent::simple("pair_failed", "") },
+            };
+            if let Some(m) = me.upgrade() {
+                m.emit(ev);
+            }
+        });
+        *self.waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
+        Ok(code)
+    }
+
+    /// Stops waiting on the code this phone showed.
+    pub fn pair_cancel(&self) {
+        self.stop_waiting();
+    }
+
+    /// Pairs with a code the other device shows. Returns the new contact.
+    pub async fn pair_join(&self, code: String) -> Res<String> {
+        let node = self.node().await?;
+        let root = node.pair_join(code.trim()).await.map_err(pair_error)?;
+        Ok(hex::encode(root))
+    }
+
+    /// Where this account stands with Jassica, the test contact: `add`, `pending`, `contact`,
+    /// `blocked` or `own`.
+    pub async fn loopback_state(&self) -> Res<String> {
+        let s = self.node().await?.core().loopback_state().map_err(plain)?;
+        Ok(serde_json::to_value(s).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default())
+    }
+
+    /// Asks Jassica to chat. Returns her contact.
+    pub async fn add_loopback(&self) -> Res<String> {
+        let root = self.node().await?.add_loopback().map_err(plain)?;
+        Ok(hex::encode(root))
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Own devices and linking (PROTOCOL §4.7, §8)
+
+    pub async fn own_devices(&self) -> Res<Vec<DeviceView>> {
+        let node = self.node().await?;
+        let names = Settings::load(&self.data).device_names;
+        let list = node.core().own_devices(now()).map_err(plain)?;
+        Ok(list
+            .into_iter()
+            .map(|d| DeviceView {
+                name: names.get(&d.device_hex).cloned().unwrap_or_default(),
+                id: d.device_hex,
+                this: d.this,
+                since_ms: d.issued_ms,
+            })
+            .collect())
+    }
+
+    /// Joins the code (or scanned QR link) a new device shows, and returns who asks. Nothing is
+    /// given away until `link_approve`.
+    pub async fn link_join(&self, code: String) -> Res<LinkAsk> {
+        let node = self.node().await?;
+        let offer = node.link_join(code.trim()).await.map_err(pair_error)?;
+        let ask = LinkAsk {
+            device_name: if offer.device_name.trim().is_empty() {
+                "A new device".into()
+            } else {
+                offer.device_name.clone()
+            },
+            check: Check::of(offer.check),
+        };
+        if let Some(old) = self.link_offer.lock().await.replace(offer) {
+            node.link_decline(old).await;
+        }
+        Ok(ask)
+    }
+
+    /// The person saw the same 4 pictures on both devices: give the new device the account.
+    pub async fn link_approve(&self) -> Res<()> {
+        let node = self.node().await?;
+        let offer = self
+            .link_offer
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| fail("The new device stopped waiting. Start again."))?;
+        let name = offer.device_name.clone();
+        let before: Vec<String> =
+            node.core().own_devices(now()).map_err(plain)?.into_iter().map(|d| d.device_hex).collect();
+        node.link_approve(offer).await.map_err(pair_error)?;
+        if let Ok(after) = node.core().own_devices(now())
+            && let Some(new) = after.into_iter().find(|d| !before.contains(&d.device_hex))
+        {
+            let mut s = Settings::load(&self.data);
+            s.device_names.insert(new.device_hex, name);
+            s.save(&self.data)?;
+        }
+        Ok(())
+    }
+
+    pub async fn link_decline(&self) -> Res<()> {
+        let node = self.node().await?;
+        if let Some(o) = self.link_offer.lock().await.take() {
+            node.link_decline(o).await;
+        }
+        Ok(())
+    }
+
+    /// On a phone with no account: shows a code (8 digits, or with `qr` the text of a QR code)
+    /// for a device that has one, and waits in the background (up to 3 minutes). `key` will lock
+    /// the account here. The listener hears the check, then linked or failed.
+    pub async fn link_new_show(
+        self: Arc<Self>,
+        key: Vec<u8>,
+        qr: bool,
+        listener: Arc<dyn LinkListener>,
+    ) -> Res<String> {
+        self.stop_waiting();
+        if self.db().exists() {
+            return Err(fail("There is already an account on this phone."));
+        }
+        if self.relay_list_urls.is_empty() {
+            return Err(fail(
+                "This build doesn't know where to find relays, so it can't link. Restore with your 24 words instead.",
+            ));
+        }
+        let link =
+            veasna_core::net::NewDeviceLink::open(&self.relay_list_urls, qr).await.map_err(pair_error)?;
+        let code = link.code.display().to_string();
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let l = listener.clone();
+            let r = link.finish(&me.device_name, &me.app_name, move |sas| l.on_check(Check::of(sas))).await;
+            match r {
+                Ok(linked) => match me.finish_link(key, linked).await {
+                    Ok(()) => listener.on_linked(),
+                    Err(e) => listener.on_failed(e.to_string()),
+                },
+                Err(e) => listener.on_failed(pair_error(e).to_string()),
+            }
+        });
+        *self.waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
+        Ok(code)
+    }
+
+    pub fn link_new_cancel(&self) {
+        self.stop_waiting();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Messages
+
+    pub async fn messages(&self, root_hex: String, limit: u32) -> Res<Vec<MessageView>> {
+        let node = self.node().await?;
+        let m = node.core().messages(&root_of(&root_hex)?, limit.clamp(1, 2000) as usize).map_err(plain)?;
+        Ok(m.into_iter().map(MessageView::from).collect())
+    }
+
+    pub async fn send_text(&self, root_hex: String, text: String, reply_to: Option<i64>) -> Res<MessageView> {
+        let node = self.node().await?;
+        let m = node.core().send_text(&root_of(&root_hex)?, &text, reply_to, now()).map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    pub async fn edit_text(&self, root_hex: String, env_id: String, text: String) -> Res<()> {
+        if text.trim().is_empty() {
+            return Err(fail("Write something first."));
+        }
+        let node = self.node().await?;
+        node.core().edit_text(&root_of(&root_hex)?, &env_id, &text, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    pub async fn delete_message(&self, root_hex: String, env_id: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().delete_message(&root_of(&root_hex)?, &env_id, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    pub async fn react(&self, root_hex: String, env_id: String, emoji: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().react(&root_of(&root_hex)?, &env_id, &emoji, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Sends a file the person picked. `mime_type` from the system, or empty to guess.
+    pub async fn send_file(
+        &self,
+        root_hex: String,
+        bytes: Vec<u8>,
+        file_name: String,
+        mime_type: String,
+    ) -> Res<MessageView> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(fail("That file is bigger than 64 MB, the most Veasna Lite can send."));
+        }
+        let mime = if mime_type.is_empty() { mime_of(&file_name).to_string() } else { mime_type };
+        let node = self.node().await?;
+        let m =
+            node.core().send_file(&root_of(&root_hex)?, &bytes, &file_name, &mime, now()).map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    /// A file of a message, once it is on this phone (to save, share or show).
+    pub async fn file_bytes(&self, message_id: i64) -> Res<Vec<u8>> {
+        let node = self.node().await?;
+        let b = node.core().file_bytes(message_id).map_err(|_| fail("That file hasn't arrived yet."))?;
+        Ok(b.to_vec())
+    }
+
+    /// Marks a chat read while it is on screen: the contact's app shows ✓✓ (PROTOCOL §4.5).
+    pub async fn mark_read(&self, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        if node.core().mark_read(&root_of(&root_hex)?, now()).map_err(plain)? {
+            node.kick();
+        }
+        Ok(())
+    }
+
+    /// Sends a message on to other contacts: its text, or its file once it is on this phone.
+    pub async fn forward(&self, message_id: i64, to: Vec<String>) -> Res<u32> {
+        if to.is_empty() {
+            return Err(fail("Pick at least one contact."));
+        }
+        let node = self.node().await?;
+        let mut c = node.core();
+        let m = c.message(message_id).map_err(plain)?.ok_or_else(|| fail("That message is gone."))?;
+        if m.deleted {
+            return Err(fail("That message was deleted."));
+        }
+        let file = match &m.file {
+            Some(f) if !f.available => {
+                return Err(fail("The file hasn't arrived yet, so it can't be sent on."));
+            }
+            Some(f) => {
+                Some((c.file_bytes(message_id).map_err(plain)?, f.file_name.clone(), f.mime_type.clone()))
+            }
+            None => None,
+        };
+        let mut sent = 0;
+        for r in &to {
+            let root = root_of(r)?;
+            match &file {
+                Some((bytes, name, mime)) => c.send_file(&root, bytes, name, mime, now()).map_err(plain)?,
+                None => c.send_text(&root, &m.text, None, now()).map_err(plain)?,
+            };
+            sent += 1;
+        }
+        drop(c);
+        node.kick();
+        Ok(sent)
+    }
+
+    /// The number of unread messages in all chats (for the app icon).
+    pub async fn unread(&self) -> u32 {
+        let Ok(node) = self.node().await else { return 0 };
+        let c = node.core();
+        c.contacts()
+            .unwrap_or_default()
+            .iter()
+            .filter(|c| c.state == ContactState::Approved)
+            .map(|c| c.unread)
+            .sum()
+    }
+
+    /// What a notification for this message says. `with_text`: the person allowed message text.
+    /// `None` when there is nothing to tell (our own message, a deleted one, not a contact).
+    pub async fn alert_for(&self, contact_hex: String, message_id: i64, with_text: bool) -> Option<Alert> {
+        let node = self.node().await.ok()?;
+        let c = node.core();
+        let m = c.message(message_id).ok().flatten().filter(|m| !m.outgoing && !m.deleted)?;
+        let contact = c
+            .contacts()
+            .ok()?
+            .into_iter()
+            .find(|k| k.root_hex == contact_hex && k.state == ContactState::Approved)?;
+        let (title, body) = alert_text(&contact.name, &m, with_text);
+        Some(Alert { title, body })
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Profiles, badges and reputation (PROTOCOL §4.6, §2.6, §2.7)
+
+    /// A contact's profile view, or your own with an empty `root_hex`.
+    pub async fn person(&self, root_hex: String) -> Res<PersonView> {
+        let node = self.node().await?;
+        let c = node.core();
+        let root = if root_hex.is_empty() { c.root() } else { root_of(&root_hex)? };
+        Ok(c.person(&root, now()).map_err(plain)?.into())
+    }
+
+    /// Asks a relay for the person's latest reputation and badges, then returns the profile view.
+    pub async fn refresh_person(&self, root_hex: String) -> Res<PersonView> {
+        let node = self.node().await?;
+        let root = if root_hex.is_empty() { node.core().root() } else { root_of(&root_hex)? };
+        if let Err(e) = node.refresh_reputation(&root).await {
+            tracing::debug!("reputation: {e}");
+        }
+        Ok(node.core().person(&root, now()).map_err(plain)?.into())
+    }
+
+    /// A person's picture (yours with an empty `root_hex`), if it is on this phone.
+    pub async fn avatar(&self, root_hex: String) -> Res<Option<Picture>> {
+        let node = self.node().await?;
+        let c = node.core();
+        let root = if root_hex.is_empty() { c.root() } else { root_of(&root_hex)? };
+        let Some((mime, bytes)) = c.avatar(&root).map_err(plain)? else { return Ok(None) };
+        if !["image/jpeg", "image/png", "image/webp"].contains(&mime.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some(Picture { mime_type: mime, bytes: bytes.to_vec() }))
+    }
+
+    /// Changes your name and picture. `jpeg`: a square JPEG the app made (no metadata), empty to
+    /// keep the current picture; `remove` takes it away.
+    pub async fn set_profile(&self, name: String, jpeg: Vec<u8>, remove: bool) -> Res<PersonView> {
+        let name = check_name(&name)?;
+        let change = if remove {
+            veasna_core::AvatarChange::Remove
+        } else if jpeg.is_empty() {
+            veasna_core::AvatarChange::Keep
+        } else {
+            veasna_core::AvatarChange::Set { bytes: jpeg, mime_type: "image/jpeg".into() }
+        };
+        let node = self.node().await?;
+        let p = {
+            let mut c = node.core();
+            c.set_profile(&name, change, now()).map_err(plain)?;
+            c.person(&c.root(), now()).map_err(plain)?
+        };
+        node.kick();
+        self.emit(UiEvent::simple("profile", &p.root_hex));
+        Ok(p.into())
+    }
+
+    /// Whether Endorse can be offered for a contact: `not_contact`, `too_soon` (with the day it
+    /// can), `done`, `need_trusted` or `yes`.
+    pub async fn endorse_state(&self, root_hex: String) -> Res<EndorseView> {
+        let node = self.node().await?;
+        let s = node.core().endorse_state(&root_of(&root_hex)?, now()).map_err(plain)?;
+        Ok(s.into())
+    }
+
+    pub async fn endorse(&self, root_hex: String, reason: String) -> Res<()> {
+        let node = self.node().await?;
+        node.endorse(&root_of(&root_hex)?, &reason).await.map_err(rep_error)
+    }
+
+    pub async fn rep_standing(&self) -> Res<StandingView> {
+        let node = self.node().await?;
+        Ok(node.rep_standing().await.map_err(rep_error)?.into())
+    }
+
+    pub async fn endorsements(&self) -> Res<Vec<EndorsementView>> {
+        let node = self.node().await?;
+        let c = node.core();
+        let names: std::collections::HashMap<String, String> =
+            c.contacts().map_err(plain)?.into_iter().map(|k| (k.root_hex, k.name)).collect();
+        Ok(c.endorsements_received()
+            .map_err(plain)?
+            .into_iter()
+            .map(|e| EndorsementView {
+                name: names.get(&e.endorser_hex).cloned().unwrap_or_default(),
+                root_hex: e.endorser_hex,
+                reason: e.reason,
+                issued_ms: e.issued_ms,
+            })
+            .collect())
+    }
+
+    /// Why a `@@name` can't be asked for at `level`, or "" when it can.
+    pub fn name_problem(&self, name: String, level: u8) -> String {
+        veasna_proto::rep::name_problem(&name, level).unwrap_or_default().to_string()
+    }
+
+    pub async fn pick_name(&self, name: String) -> Res<String> {
+        let node = self.node().await?;
+        node.pick_name(&name).await.map_err(rep_error)
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Settings
+
+    pub fn get_settings(&self) -> SettingsView {
+        Settings::load(&self.data).into()
+    }
+
+    /// Saves the network settings and restarts the device with them.
+    pub async fn set_network(
+        self: Arc<Self>,
+        relays: Vec<String>,
+        mailboxes: Vec<String>,
+        lan: bool,
+    ) -> Res<()> {
+        let mut s = Settings::load(&self.data);
+        s.relays = relays;
+        s.mailboxes = mailboxes;
+        s.lan = lan;
+        s.check()?;
+        s.save(&self.data)?;
+        self.restart().await
+    }
+
+    pub fn set_notify(&self, notify: bool, notify_text: bool) -> Res<()> {
+        let mut s = Settings::load(&self.data);
+        s.notify = notify;
+        s.notify_text = notify_text;
+        s.save(&self.data)
+    }
+}
+
+/// What a notification says. `text`: the person allowed message text in notifications.
+fn alert_text(name: &str, m: &veasna_core::Message, text: bool) -> (String, String) {
+    let body = match (&m.file, text) {
+        (Some(f), true) => format!("Sent a file: {}", f.file_name),
+        (Some(_), false) => "Sent a file".to_string(),
+        (None, true) => m.text.chars().take(200).collect(),
+        (None, false) => "New message".to_string(),
+    };
+    (name.to_string(), body)
+}
+
+/// A small, fixed list: the receiver only uses it to pick an icon or a preview.
+fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_words_and_mime_types() {
+        assert!(plain(veasna_core::Error::NotAContact).to_string().contains("accept"));
+        assert_eq!(mime_of("Photo.JPG"), "image/jpeg");
+        assert_eq!(mime_of("x.exe"), "application/octet-stream");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_send_to_self_link_and_reopen() {
+        let dir = tempfile::tempdir().expect("dir");
+        let m = Messenger::new(
+            dir.path().to_string_lossy().into(),
+            "test/0".into(),
+            "Test phone".into(),
+            String::new(),
+        );
+        assert!(!m.status().await.account);
+        let words = m.clone().create_account(vec![5; 32], "Dara".into()).await.expect("create");
+        assert_eq!(words.len(), 24);
+        let s = m.status().await;
+        assert!(s.open && s.account && !s.backed_up);
+        assert_eq!(s.name, "Dara");
+        assert!(m.my_link().await.expect("link").starts_with("veasna://"));
+        assert!(m.contacts().await.expect("contacts").is_empty());
+        assert_eq!(m.loopback_state().await.expect("state"), "add");
+        m.confirm_backup().await.expect("backup");
+        m.shutdown().await;
+
+        // Open again with the key; a wrong key is refused in plain words.
+        let m2 = Messenger::new(
+            dir.path().to_string_lossy().into(),
+            "test/0".into(),
+            "Test phone".into(),
+            String::new(),
+        );
+        let bad = m2.clone().open_account(vec![6; 32]).await;
+        assert!(bad.expect_err("wrong key").to_string().contains("24 words"));
+        m2.clone().open_account(vec![5; 32]).await.expect("open");
+        assert!(m2.status().await.backed_up);
+        m2.shutdown().await;
+    }
+}

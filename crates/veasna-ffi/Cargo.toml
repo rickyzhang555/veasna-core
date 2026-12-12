@@ -1,0 +1,38 @@
+[package]
+name = "veasna-ffi"
+description = "Veasna Messenger Lite for phones: the engine behind a small UniFFI API (Kotlin, Swift)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "veasna_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+veasna-core.workspace = true
+veasna-proto.workspace = true
+uniffi = { version = "0.33", features = ["tokio", "cli"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+iroh.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# UniFFI writes the FFI glue (`extern "C"` functions) for us; this crate itself has no unsafe
+# code of its own, but the generated scaffolding needs `unsafe` to be allowed here.
+[lints.clippy]
+unwrap_used = "warn"

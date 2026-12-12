@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- `veasna-ffi`: the engine for phones, as one UniFFI object (`Messenger`) with the desktop app's calls (account, contacts, pairing codes, Jassica, linking devices, messages, files, read ticks, forwarding, profiles, reputation, search, block and unblock, settings) and an event listener. Kotlin and Swift bindings come from the built library (`cargo run -p veasna-ffi --bin uniffi-bindgen -- generate --library …`).
 - Fuzzing: `envelope_open`, `card_parse` and `frame_decode` each ran for an hour without a crash, so milestone M1 is done.
 - `Core::unblock`: the person is no longer a contact and may ask again; the other own devices unblock them too (§7.1). `Core::search`: messages whose text or file name has the words, across chats. `veasna-cli`: `block`, `unblock`, `search`.
 - Sending never waits behind another device: each push to a device runs on its own and records that device's result as soon as it answers, so a new message goes out at once even while an offline own device or a contact taking a large file is still being dialled. Relay mailbox puts run beside direct pushes, and own-device history sync dials all own devices at once.
