@@ -17,10 +17,12 @@ mod own;
 mod people;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
+mod groups;
 mod pq;
 pub mod relays;
 mod store;
 mod voice;
+pub use groups::{Group, GroupMember};
 pub use pq::PqStatus;
 
 pub use endorse::{EndorseState, Received};
@@ -125,6 +127,10 @@ pub struct Message {
     /// A voice message was played: by the other side for our own, by us (on any own device) for
     /// theirs (§5.1).
     pub listened: bool,
+    /// Who sent it (the contact, us, or in a group any member).
+    pub sender_hex: String,
+    /// The name the sender put on it (`sender_name`), for group members who aren't contacts.
+    pub sender_name: String,
 }
 
 /// What a voice message adds to its file (§5.1).
@@ -210,6 +216,10 @@ pub enum Event {
     /// An own device filled in older chat history (§7.2): reload chats, don't notify.
     HistoryAdded {
         count: u32,
+    },
+    /// A group was created, got a new key, member list or title, or we left it (§4.8).
+    GroupChanged {
+        group_hex: String,
     },
 }
 
@@ -627,6 +637,9 @@ impl Core {
         chat_item: bool,
         now_ms: i64,
     ) -> Result<Envelope> {
+        if self.is_group(to)? {
+            return self.send_group(to, kind, body, chat_item, now_ms);
+        }
         let me = self.root();
         let theirs = self.devices_of(to, now_ms)?;
         let mine: Vec<DeviceCert> = self
@@ -729,6 +742,9 @@ impl Core {
     }
 
     fn require_approved(&self, root: &PublicKey) -> Result<()> {
+        if self.is_group(root)? {
+            return Ok(());
+        }
         match self.contact_state(root)? {
             Some(ContactState::Approved) => Ok(()),
             Some(ContactState::Blocked) => Err(Error::Blocked),
@@ -753,6 +769,9 @@ impl Core {
         if env.recipients.is_empty() && matches!(env.kind.as_str(), "cert" | "revocation") {
             return self.take_announcement(env, now_ms);
         }
+        if let Some((uid, epoch)) = env.group_of()? {
+            return self.receive_group(env, uid, epoch, now_ms);
+        }
         // Revocations of the sender's root are checked inside open, once we know the root.
         let opened = match env.open(&self.dev, now_ms, &[]) {
             // Own-device notes are also sealed to the account-sync key (§7.1), so a device that
@@ -773,6 +792,25 @@ impl Core {
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
             tracing::trace!("envelope {} kind {:?} body fields {keys:?}", env.id, opened.kind);
+        }
+        // A group key hand-out (§4.8.2): to our mailbox, about a group.
+        if opened.kind == Kind::GroupEvent {
+            if opened.mailbox_tag != mailbox_tag(&me) {
+                return Err(Error::NotAllowed);
+            }
+            let out = if let Some(ev) = &body.group_event {
+                self.take_group_event(&opened, ev, now_ms)?
+            } else if let Some(d) = &body.group_devices {
+                self.take_group_devices(&opened, d, now_ms)?
+            } else {
+                return Ok(Event::Ignored);
+            };
+            self.store_cert(&opened.sender_cert)?;
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO envelopes (env_id, conv, hlc_ms, json) VALUES (?1, ?2, ?3, ?4)",
+                params![env.id, &opened.conv_uid[..], opened.hlc_ms, env.to_json()],
+            )?;
+            return Ok(out);
         }
         // A note in our own conversation, from another device of ours (§7).
         if sender == me && opened.conv_uid == dm_conv_uid(&me, &me) {
@@ -881,6 +919,24 @@ impl Core {
                         "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1 AND conv = ?2",
                         params![item.env_id, &opened.conv_uid[..]],
                     )?;
+                    // A group message reached a member's device.
+                    let conv: Option<Vec<u8>> = self
+                        .store
+                        .db
+                        .query_row(
+                            "SELECT conv FROM messages WHERE env_id = ?1 AND outgoing = 1",
+                            params![item.env_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(c) = conv.and_then(|c| key32(&c).ok())
+                        && self.is_member(&c, &sender)?
+                    {
+                        self.store.db.execute(
+                            "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1",
+                            params![item.env_id],
+                        )?;
+                    }
                 }
                 return Ok(Event::Ignored);
             }
@@ -957,7 +1013,29 @@ impl Core {
         Ok(())
     }
 
+    /// The conversation of a chat: a group's own id, or the DM conversation with a contact.
+    pub(crate) fn conv_of(&self, chat: &PublicKey) -> Result<[u8; 32]> {
+        Ok(if self.knows_group(chat)? { *chat } else { dm_conv_uid(&self.root(), chat) })
+    }
+
+    /// The relays this device is reachable through, home relay first. The network layer keeps
+    /// it current; group members learn it (§4.8.6).
+    pub fn set_own_relays(&self, relays: &[String]) -> Result<()> {
+        let v = serde_json::to_string(relays).unwrap_or_else(|_| "[]".into());
+        if self.store.meta("own_relays")?.as_deref() != Some(v.as_bytes()) {
+            self.store.set_meta("own_relays", v.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn own_relays(&self) -> Result<Vec<String>> {
+        Ok(self.store.meta("own_relays")?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default())
+    }
+
     fn peer_of_conv(&self, conv: &[u8; 32]) -> Result<Option<PublicKey>> {
+        if self.knows_group(conv)? {
+            return Ok(Some(*conv));
+        }
         let root: Option<Vec<u8>> = self
             .store
             .db
@@ -1055,6 +1133,8 @@ impl Core {
             file: self.file_info(&body),
             voice: voice::voice_info(&body),
             listened: r.get(11)?,
+            sender_hex: hex::encode(r.get::<_, Vec<u8>>(12)?),
+            sender_name: body.sender_name.clone().unwrap_or_default(),
         })
     }
 
@@ -1083,8 +1163,7 @@ impl Core {
         Ok(m)
     }
 
-    const MSG_COLS: &'static str =
-        "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read, listened";
+    const MSG_COLS: &'static str = "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read, listened, sender_root";
 
     fn message_by_env(&self, env_id: &str) -> Result<Option<Message>> {
         let m = self
@@ -1113,7 +1192,7 @@ impl Core {
 
     /// The last `limit` messages of a chat, oldest first.
     pub fn messages(&self, with: &PublicKey, limit: usize) -> Result<Vec<Message>> {
-        let conv = dm_conv_uid(&self.root(), with);
+        let conv = self.conv_of(with)?;
         let mut st = self.store.db.prepare(&format!(
             "SELECT {} FROM messages WHERE conv = ?1 ORDER BY hlc_ms DESC, id DESC LIMIT ?2",
             Self::MSG_COLS
@@ -1474,7 +1553,8 @@ impl Core {
                 continue;
             }
             let Ok(env) = Envelope::from_json(&json) else { continue };
-            if json.len() > mailbox::MAX_MAIL_ENVELOPE {
+            // Group messages never go to relay mailboxes (§4.8.4).
+            if json.len() > mailbox::MAX_MAIL_ENVELOPE || env.group_epoch.is_some() {
                 continue;
             }
             match out.last_mut() {
@@ -1644,7 +1724,8 @@ impl Core {
                 return Ok(Some((relays, addrs)));
             }
         }
-        Ok(None)
+        // A group member who isn't a contact: the relays a member told us (§4.8.6).
+        Ok(self.group_relays(device_sign)?.map(|r| (r, Vec::new())))
     }
 
     /// Device keys of everyone we know (contacts and our own other devices), for recognising

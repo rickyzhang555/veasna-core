@@ -75,7 +75,7 @@ laptop shows the whole chat history.
 
 ## Later
 
-Post-quantum signatures (ML-DSA, PROTOCOL §2.4), groups, calls. Voice messages (PROTOCOL §5.1) and quantum-safe key wraps (§2.4) are in the engine.
+Post-quantum signatures (ML-DSA, PROTOCOL §2.4), calls. Voice messages (PROTOCOL §5.1), quantum-safe key wraps (§2.4) and groups of up to 50 that work with ImCloud and Nokor IM (§4.8) are in the engine.
 
 **Phones**: `crates/veasna-ffi` puts the engine behind one UniFFI object (`Messenger`) for Kotlin
 and Swift, with the same calls the desktop app makes.

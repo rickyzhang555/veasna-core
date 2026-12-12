@@ -646,6 +646,7 @@ impl Node {
             if let Err(e) = self.core().sync_contacts(now_ms()) {
                 tracing::debug!("contact snapshot: {e}");
             }
+            let _ = self.core().set_own_relays(&self.my_relays());
             if let Err(e) = self.core().announce_pq(now_ms()) {
                 tracing::debug!("post-quantum key record: {e}");
             }

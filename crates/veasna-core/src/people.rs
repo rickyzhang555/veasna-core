@@ -87,6 +87,9 @@ impl Core {
     /// devices) with a `read_up_to_ms` note. Call it only while the chat is on screen and the
     /// window is visible. Returns false when there was nothing new to mark.
     pub fn mark_read(&mut self, with: &PublicKey, now_ms: i64) -> Result<bool> {
+        if self.knows_group(with)? {
+            return self.mark_group_read(with);
+        }
         self.require_approved(with)?;
         let conv = dm_conv_uid(&self.root(), with);
         let newest: Option<i64> = self.store.db.query_row(

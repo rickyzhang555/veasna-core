@@ -63,7 +63,7 @@ impl Core {
     pub fn mark_played(&mut self, with: &PublicKey, message_id: i64, now_ms: i64) -> Result<bool> {
         self.require_approved(with)?;
         let Some(m) = self.message(message_id)? else { return Ok(false) };
-        let conv = dm_conv_uid(&self.root(), with);
+        let conv = self.conv_of(with)?;
         if m.outgoing || m.listened || m.voice.is_none() {
             return Ok(false);
         }
@@ -73,6 +73,10 @@ impl Core {
         )?;
         if n == 0 {
             return Ok(false);
+        }
+        if self.knows_group(with)? {
+            // Groups send no played notes.
+            return Ok(true);
         }
         let ids = vec![m.env_id];
         self.send(with, Kind::Edit, &Body::note(|b| b.voice_played = Some(ids)), false, now_ms)?;

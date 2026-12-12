@@ -153,6 +153,26 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX pq_keys_enc ON pq_keys (enc_pub);
     "#,
+    // 11: P2P groups (§4.8): the group, every epoch's key, envelopes waiting for their key, and
+    // the names members put on their group messages.
+    r#"
+    CREATE TABLE groups (
+        uid BLOB PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        epoch INTEGER NOT NULL,
+        members TEXT NOT NULL,
+        left INTEGER NOT NULL DEFAULT 0,
+        my_read_ms INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE group_keys (uid BLOB NOT NULL, epoch INTEGER NOT NULL, key BLOB NOT NULL, PRIMARY KEY (uid, epoch));
+    CREATE TABLE group_waiting (
+        env_id TEXT PRIMARY KEY, uid BLOB NOT NULL, epoch INTEGER NOT NULL, json TEXT NOT NULL, stored_ms INTEGER NOT NULL
+    );
+    CREATE TABLE group_names (root BLOB PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE group_relays (device_sign BLOB PRIMARY KEY, relays TEXT NOT NULL);
+    "#,
 ];
 
 /// An open store.

@@ -589,3 +589,82 @@ fn pq_wrap() {
     bad.ephemeral_pub.replace_range(100..102, if &bad.ephemeral_pub[100..102] == "00" { "01" } else { "00" });
     assert!(unwrap_entry(&bad, &keys, &conv, &mbox).is_err());
 }
+
+#[test]
+fn groups() {
+    use veasna_proto::envelope::{Randomness, seal_with};
+    use veasna_proto::group::{self, GroupEvent, GroupSeal};
+    let v = v();
+    let g = &v["groups"];
+    let (a, b, ac, _) = certs(&v);
+    let (uid, gkey) = ([0x61u8; 32], [0x62u8; 32]);
+    assert_eq!(group::group_mailbox_tag(&uid).to_vec(), bytes(&g["group_mailbox_tag"]));
+
+    // The init event to Bob: an ordinary sealed envelope, kind 7, to his mailbox.
+    let body = g["init_event"]["body_json"].as_str().expect("body");
+    let ev = seal_with(
+        &Seal {
+            kind: Kind::GroupEvent,
+            conv_uid: uid,
+            mailbox_tag: mailbox_tag(&b.root.public()),
+            hlc_ms: T0 + 200,
+            random_id: 0,
+            expires_at_ms: 0,
+            body_json: body,
+            sender: &a.dev,
+            sender_cert: &ac,
+            recipients: &[b.dev.enc_public()],
+            pq_keys: &[],
+        },
+        &Randomness {
+            cek: [0x64; 32],
+            payload_nonce: [0x65; 12],
+            wraps: vec![([0x66; 32], [0x67; 12])],
+            kem: vec![],
+        },
+    )
+    .expect("seals");
+    assert_eq!(serde_json::to_value(&ev).expect("json"), g["init_event"]["envelope"]);
+    let opened = ev.open(&b.dev, T0 + 201, &[]).expect("bob opens");
+    #[derive(serde::Deserialize)]
+    struct B {
+        group_event: GroupEvent,
+    }
+    let e: B = serde_json::from_str(&opened.body_json).expect("body");
+    let k = e.group_event.check().expect("checks");
+    assert_eq!((k.epoch, k.key, k.title.as_str(), k.members.len()), (1, gkey, "Spec group", 2));
+    let made = GroupEvent::new("init", &uid, "Spec group", 1, &gkey, &[b.root.public(), a.root.public()]);
+    assert_eq!(made, e.group_event, "the same fields, members sorted");
+
+    // A message sealed once with the epoch key.
+    let m = &g["message"];
+    let hlc = T0 + 300;
+    let s = GroupSeal {
+        kind: Kind::Message,
+        group_uid: uid,
+        epoch: 1,
+        epoch_key: &gkey,
+        hlc_ms: hlc,
+        random_id: 77,
+        expires_at_ms: hlc + 30 * DAY_MS,
+        body_json: m["body_json"].as_str().expect("body"),
+        sender: &a.dev,
+        sender_cert: &ac,
+    };
+    assert_eq!(group::msg_key(&gkey, &uid, 1, &[0x63; 12]).to_vec(), bytes(&m["msg_key"]));
+    assert_eq!(group::group_aad(Kind::Message, &uid, hlc, 77, hlc + 30 * DAY_MS, 1), bytes(&m["aad_hex"]));
+    let env = group::seal_group_with(&s, &[0x63; 12]).expect("seals");
+    assert_eq!(serde_json::to_value(&env).expect("json"), m["envelope"]);
+    let back = Envelope::from_json(&m["envelope"].to_string()).expect("parses");
+    assert_eq!(back.group_of().expect("structure"), Some((uid, 1)));
+    let o = back.open_group(&gkey, hlc, &[]).expect("opens");
+    assert_eq!(
+        (o.sender_cert.user_root_pub, o.body_json.as_str()),
+        (a.root.public(), m["body_json"].as_str().expect("b"))
+    );
+    assert!(back.open_group(&[0x60; 32], hlc, &[]).is_err(), "another key");
+    assert!(back.open(&b.dev, hlc, &[]).is_err(), "not a 1:1 envelope");
+    let mut wrong = back.clone();
+    wrong.group_epoch = Some(2);
+    assert!(wrong.group_of().is_err(), "the epoch is in the id");
+}

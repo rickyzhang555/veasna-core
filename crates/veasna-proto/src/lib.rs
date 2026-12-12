@@ -13,6 +13,7 @@ pub mod card;
 pub mod envelope;
 mod error;
 pub mod frames;
+pub mod group;
 pub mod honour;
 pub mod identity;
 pub mod link;
