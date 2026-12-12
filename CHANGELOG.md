@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- `veasna-ffi`: errors reach Kotlin and Swift as the exception's message (flat error), and the Kotlin bindings use Android's own cleaner (`android = true`).
 - `veasna-ffi`: the engine for phones, as one UniFFI object (`Messenger`) with the desktop app's calls (account, contacts, pairing codes, Jassica, linking devices, messages, files, read ticks, forwarding, profiles, reputation, search, block and unblock, settings) and an event listener. Kotlin and Swift bindings come from the built library (`cargo run -p veasna-ffi --bin uniffi-bindgen -- generate --library …`).
 - Fuzzing: `envelope_open`, `card_parse` and `frame_decode` each ran for an hour without a crash, so milestone M1 is done.
 - `Core::unblock`: the person is no longer a contact and may ask again; the other own devices unblock them too (§7.1). `Core::search`: messages whose text or file name has the words, across chats. `veasna-cli`: `block`, `unblock`, `search`.
