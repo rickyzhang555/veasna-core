@@ -173,6 +173,22 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE group_names (root BLOB PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE group_relays (device_sign BLOB PRIMARY KEY, relays TEXT NOT NULL);
     "#,
+    // 12: ML-DSA signatures (§2.4.1): pinned root keys (with the last device row known at the
+    // pin), device attestations, pinned device keys, own devices' claims, and envelopes held
+    // until their device's attestation arrives.
+    r#"
+    CREATE TABLE pq_roots (root BLOB PRIMARY KEY, mldsa BLOB NOT NULL, devices_upto INTEGER NOT NULL);
+    CREATE TABLE pq_certs (
+        device_sign BLOB PRIMARY KEY, root BLOB NOT NULL, record BLOB NOT NULL, issued_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE pq_dev_keys (
+        device_sign BLOB PRIMARY KEY, root BLOB NOT NULL, mldsa BLOB NOT NULL, since_ms INTEGER NOT NULL
+    );
+    CREATE TABLE pq_claims (device_sign BLOB PRIMARY KEY, claim BLOB NOT NULL);
+    CREATE TABLE pq_held (
+        env_id TEXT PRIMARY KEY, device_sign BLOB NOT NULL, json TEXT NOT NULL, stored_ms INTEGER NOT NULL
+    );
+    "#,
 ];
 
 /// An open store.

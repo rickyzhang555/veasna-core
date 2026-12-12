@@ -650,6 +650,9 @@ impl Node {
             if let Err(e) = self.core().announce_pq(now_ms()) {
                 tracing::debug!("post-quantum key record: {e}");
             }
+            if let Err(e) = self.core().announce_pq_sig(now_ms()) {
+                tracing::debug!("post-quantum signature records: {e}");
+            }
             self.start_pushes();
             self.start_mailbox_puts();
             tokio::select! {

@@ -19,6 +19,7 @@ pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
 mod groups;
 mod pq;
+mod pqsig;
 pub mod relays;
 mod store;
 mod voice;
@@ -251,6 +252,8 @@ pub struct Core {
     dev: DeviceKeys,
     cert: DeviceCert,
     name: String,
+    /// This device's ML-DSA key (§2.4.1): it signs every envelope.
+    pq_sign: veasna_proto::mldsa::MlDsaKey,
 }
 
 fn key32(v: &[u8]) -> Result<[u8; 32]> {
@@ -324,8 +327,10 @@ impl Core {
         store.set_meta("cert", &cert.to_bytes())?;
         store.set_meta("name", name.as_bytes())?;
         tx.commit()?;
-        let core = Self { store, root, dev, cert, name: name.into() };
+        let pq_sign = veasna_proto::mldsa::MlDsaKey::device(&dev);
+        let core = Self { store, root, dev, cert, name: name.into(), pq_sign };
         core.store_cert(&core.cert)?;
+        core.pin_own_pq_root()?;
         Ok(core)
     }
 
@@ -339,7 +344,10 @@ impl Core {
         );
         let cert = DeviceCert::parse(&get("cert")?)?;
         let name = String::from_utf8(get("name")?).unwrap_or_default();
-        Ok(Self { store, root, dev, cert, name })
+        let pq_sign = veasna_proto::mldsa::MlDsaKey::device(&dev);
+        let core = Self { store, root, dev, cert, name, pq_sign };
+        core.pin_own_pq_root()?;
+        Ok(core)
     }
 
     /// The account's 24 words. Show them only when the user asks to back up.
@@ -670,6 +678,7 @@ impl Core {
             sender_cert: &self.cert,
             recipients: &enc,
             pq_keys: &pq,
+            pq_signer: Some(self.pq_signer()),
         })?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(
@@ -785,6 +794,18 @@ impl Core {
         }
         let me = self.root();
         let body = Body::parse(&opened.body_json);
+        // ML-DSA attestations prove themselves (§2.4.1): take them before the pins are checked,
+        // so a new device's own record can let it through.
+        if !self.is_blocked(&sender)? && self.take_pq_records(&opened.sender_cert, &body, now_ms)? {
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO envelopes (env_id, conv, hlc_ms, json) VALUES (?1, ?2, ?3, ?4)",
+                params![env.id, &opened.conv_uid[..], opened.hlc_ms, env.to_json()],
+            )?;
+            return Ok(Event::Ignored);
+        }
+        if !self.pq_gate(env, &opened, now_ms)? {
+            return Ok(Event::Ignored);
+        }
         if tracing::enabled!(tracing::Level::TRACE) {
             // Field names only: never log what people wrote.
             let keys: Vec<String> =

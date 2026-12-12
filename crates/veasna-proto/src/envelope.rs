@@ -126,6 +126,9 @@ pub struct Seal<'a> {
     /// ML-KEM-768 keys from verified key records (§2.4), by the device encryption key they
     /// belong to. A recipient found here gets a hybrid wrap; the others a classic one.
     pub pq_keys: &'a [(PublicKey, &'a [u8])],
+    /// The sending device's ML-DSA key (§2.4.1). When given, the inner payload also carries
+    /// `sender_pq_sig` over the same bytes as `sender_sig`.
+    pub pq_signer: Option<&'a crate::mldsa::MlDsaKey>,
 }
 
 /// The random values a seal uses. Only tests fix them; real code uses [`seal`].
@@ -153,6 +156,49 @@ pub struct Opened {
     pub sender_cert: DeviceCert,
     /// The body exactly as signed. Parse it leniently: unknown fields are ignored (§4.5).
     pub body_json: String,
+    /// The sender's ML-DSA signature (§2.4.1), base64, if any. Not checked here: check it with
+    /// [`Opened::verify_pq`] against the device's pinned key.
+    pub sender_pq_sig: Option<String>,
+}
+
+impl Opened {
+    /// The bytes both signatures cover (§4.2 step 1).
+    pub fn signature_input(&self) -> Vec<u8> {
+        signature_input(
+            self.kind,
+            &self.conv_uid,
+            &self.mailbox_tag,
+            self.hlc_ms,
+            self.random_id,
+            self.body_json.as_bytes(),
+        )
+    }
+
+    /// Checks `sender_pq_sig` with the sending device's ML-DSA key. Fails when it is missing.
+    pub fn verify_pq(&self, device_mldsa_pub: &[u8]) -> Result<()> {
+        let sig = self.sender_pq_sig.as_deref().ok_or(Error::BadSignature)?;
+        crate::mldsa::verify_envelope(device_mldsa_pub, &self.signature_input(), sig)
+    }
+}
+
+/// The sealed inner payload (§4.2 step 2), with `sender_pq_sig` after `sender_sig` when signed.
+pub(crate) fn inner_json(
+    cert: &DeviceCert,
+    sig: &[u8; 64],
+    pq_signer: Option<&crate::mldsa::MlDsaKey>,
+    sig_input: &[u8],
+    body_json: &str,
+) -> Result<Zeroizing<String>> {
+    let pq = match pq_signer {
+        Some(k) => format!(",\"sender_pq_sig\":\"{}\"", crate::mldsa::sign_envelope(k, sig_input)?),
+        None => String::new(),
+    };
+    Ok(Zeroizing::new(format!(
+        "{{\"sender_cert\":\"{}\",\"sender_sig\":\"{}\"{pq},\"body\":{}}}",
+        hex::encode(cert.to_bytes()),
+        hex::encode(sig),
+        body_json
+    )))
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -343,12 +389,7 @@ pub fn seal_with(s: &Seal<'_>, rnd: &Randomness) -> Result<Envelope> {
     let sig_input =
         signature_input(s.kind, &s.conv_uid, &s.mailbox_tag, s.hlc_ms, s.random_id, s.body_json.as_bytes());
     let sig = s.sender.signing_key().sign(&sig_input).to_bytes();
-    let inner = Zeroizing::new(format!(
-        "{{\"sender_cert\":\"{}\",\"sender_sig\":\"{}\",\"body\":{}}}",
-        hex::encode(s.sender_cert.to_bytes()),
-        hex::encode(sig),
-        s.body_json
-    ));
+    let inner = inner_json(s.sender_cert, &sig, s.pq_signer, &sig_input, s.body_json)?;
     let aad = payload_aad(s.kind, &s.conv_uid, &s.mailbox_tag, s.hlc_ms, s.random_id, s.expires_at_ms);
     let ct = ChaCha20Poly1305::new(Key::from_slice(&rnd.cek))
         .encrypt(Nonce::from_slice(&rnd.payload_nonce), Payload { msg: inner.as_bytes(), aad: &aad })
@@ -544,6 +585,8 @@ impl Envelope {
         struct Inner<'a> {
             sender_cert: &'a str,
             sender_sig: &'a str,
+            #[serde(default)]
+            sender_pq_sig: Option<String>,
             #[serde(borrow)]
             body: &'a RawValue,
         }
@@ -563,6 +606,7 @@ impl Envelope {
             expires_at_ms: self.expires_at_ms,
             sender_cert: cert,
             body_json: body.to_owned(),
+            sender_pq_sig: inner.sender_pq_sig.filter(|s| !s.is_empty()),
         })
     }
 

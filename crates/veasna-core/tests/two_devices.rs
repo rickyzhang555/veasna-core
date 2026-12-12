@@ -379,3 +379,21 @@ fn key_records_turn_wraps_hybrid() {
     let m = b.messages(&a.root(), 5).expect("m");
     assert_eq!(m.last().map(|m| m.text.as_str()), Some("after"));
 }
+
+#[test]
+fn signature_records_pin_and_every_envelope_is_signed() {
+    // PROTOCOL §2.4.1: a contact's attestation pins its device's ML-DSA key; from then on its
+    // envelopes must carry a valid sender_pq_sig, which ours always do.
+    let (mut a, mut b) = friends();
+    assert_eq!(a.pq_signing_devices(&b.root(), T0 + 10).expect("n"), 0);
+    assert!(b.announce_pq_sig(T0 + 10).expect("announce"));
+    assert!(!b.announce_pq_sig(T0 + 11).expect("once"), "sent only when something changed");
+    carry(&mut b, &mut a, T0 + 12);
+    assert_eq!(a.pq_signing_devices(&b.root(), T0 + 12).expect("n"), 1);
+
+    b.send_text(&a.root(), "signed", None, T0 + 13).expect("text");
+    let ev = carry(&mut b, &mut a, T0 + 14);
+    assert!(ev.iter().any(|e| matches!(e, Event::MessageAdded { .. })), "{ev:?}");
+    let m = a.messages(&b.root(), 5).expect("m");
+    assert_eq!(m.last().map(|m| m.text.as_str()), Some("signed"));
+}

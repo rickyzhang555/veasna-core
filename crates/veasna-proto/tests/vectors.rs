@@ -122,6 +122,7 @@ fn vector_seal(v: &Value) -> (Party, Party, DeviceCert, DeviceCert, Envelope) {
         sender_cert: &ac,
         recipients: &[b.dev.enc_public(), a.dev.enc_public(), b.dev.enc_public()],
         pq_keys: &[],
+        pq_signer: None,
     };
     let rnd = Randomness {
         cek: h32(&input["cek"]),
@@ -210,6 +211,7 @@ fn envelope_keeps_unknown_fields_and_body_bytes() {
         sender_cert: &ac,
         recipients: &[b.dev.enc_public()],
         pq_keys: &[],
+        pq_signer: None,
     })
     .expect("seals");
     let mut json: Value = serde_json::from_str(&env.to_json()).expect("json");
@@ -615,6 +617,7 @@ fn groups() {
             sender_cert: &ac,
             recipients: &[b.dev.enc_public()],
             pq_keys: &[],
+            pq_signer: None,
         },
         &Randomness {
             cek: [0x64; 32],
@@ -650,6 +653,7 @@ fn groups() {
         body_json: m["body_json"].as_str().expect("body"),
         sender: &a.dev,
         sender_cert: &ac,
+        pq_signer: None,
     };
     assert_eq!(group::msg_key(&gkey, &uid, 1, &[0x63; 12]).to_vec(), bytes(&m["msg_key"]));
     assert_eq!(group::group_aad(Kind::Message, &uid, hlc, 77, hlc + 30 * DAY_MS, 1), bytes(&m["aad_hex"]));
@@ -757,4 +761,117 @@ fn mldsa_records() {
     assert_eq!(&c[..16], b"imcloud-pqdev-1\0");
     assert_eq!(&c[16..48], &alice.dev.sign_public());
     assert_eq!(sha(&c[48..2000]), m["device_mldsa_pub_sha256"].as_str().expect("sha"));
+}
+
+#[test]
+fn mldsa_vectors() {
+    use base64::Engine as _;
+    use veasna_proto::mldsa::{self, DeviceClaim, MlDsaKey, PqCert};
+    let v = v();
+    let m = &v["mldsa"];
+    let recs: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-vectors/mldsa_records.json"
+    )))
+    .expect("records parse");
+    let sha = |b: &[u8]| hex::encode(veasna_proto::sha256(&[b]));
+    let (a, _, ac, _) = certs(&v);
+    let at = T0 + 5000;
+    let root_key = MlDsaKey::root(&a.root);
+    let dev_key = MlDsaKey::device(&a.dev);
+    assert_eq!(sha(root_key.public()), m["root_mldsa_pub_sha256"].as_str().expect("s"));
+    assert_eq!(sha(dev_key.public()), m["device_mldsa_pub_sha256"].as_str().expect("s"));
+
+    // Ours, made the same way, are the very same bytes as ImCloud's.
+    let claim = DeviceClaim::make(&a.dev).expect("claim");
+    let v1 = PqCert::make(&a.root, &ac, None, at).expect("v1");
+    let v2 = PqCert::make(&a.root, &ac, Some(dev_key.public()), at).expect("v2");
+    for (name, ours) in [("pq_cert_v1", &v1.raw), ("pq_cert_v2", &v2.raw), ("pq_device_claim", &claim.raw)] {
+        let theirs = bytes(&recs[name]);
+        assert_eq!(theirs.len() as u64, m[name]["length"].as_u64().expect("len"), "{name} length");
+        assert_eq!(sha(&theirs), m[name]["sha256"].as_str().expect("s"), "{name} sha256");
+        let signed = m[name]["signed_length"].as_u64().expect("signed") as usize;
+        assert_eq!(
+            sha(&theirs[..signed]),
+            m[name]["signed_sha256"].as_str().expect("s"),
+            "{name} signed part"
+        );
+        assert_eq!(ours, &theirs, "{name} bytes");
+    }
+    assert_eq!(
+        hex::encode(&v1.raw[16 + 200 + 1952 + 8..16 + 200 + 1952 + 8 + 64]),
+        m["root_bind_sig"].as_str().expect("s")
+    );
+
+    // Theirs verify here.
+    let p1 = PqCert::verify(&bytes(&recs["pq_cert_v1"]), at).expect("v1 verifies");
+    assert_eq!((p1.cert, p1.device_mldsa_pub, p1.issued_at_ms), (ac, None, at));
+    let p2 = PqCert::verify(&bytes(&recs["pq_cert_v2"]), at).expect("v2 verifies");
+    assert_eq!(p2.device_mldsa_pub.as_deref(), Some(dev_key.public()));
+    let c = DeviceClaim::verify(&bytes(&recs["pq_device_claim"])).expect("claim verifies");
+    assert_eq!(c.device_sign_pub, a.dev.sign_public());
+
+    // The envelope signature, over the envelope vector's signature input.
+    let input = bytes(&v["envelope"]["signature_input_hex"]);
+    let ours = mldsa::sign_envelope(&dev_key, &input).expect("sign");
+    let theirs = recs["sender_pq_sig"].as_str().expect("b64");
+    assert_eq!(ours, theirs);
+    let raw = base64::engine::general_purpose::STANDARD.decode(theirs).expect("b64");
+    assert_eq!(sha(&raw), m["sender_pq_sig_sha256"].as_str().expect("s"));
+    mldsa::verify_envelope(dev_key.public(), &input, theirs).expect("verifies");
+
+    // The relay list, signed by its operator.
+    let doc = &v["relay_list"]["document"];
+    let list = doc["list"].as_str().expect("list");
+    let seed = h32(&v["relay_list"]["signing_seed"]);
+    let op = MlDsaKey::operator(&seed, &h32(&doc["key"]));
+    assert_eq!(sha(op.public()), m["operator_mldsa_pub_sha256"].as_str().expect("s"));
+    assert_eq!(hex::encode(op.public()), recs["relay_list_pq_key"].as_str().expect("key"));
+    let pq_sig = recs["relay_list_pq_sig"].as_str().expect("sig");
+    assert_eq!(mldsa::sign_relay_list(&op, list).expect("sign"), pq_sig);
+    let raw = base64::engine::general_purpose::STANDARD.decode(pq_sig).expect("b64");
+    assert_eq!(sha(&raw), m["relay_list_pq_sig_sha256"].as_str().expect("s"));
+    mldsa::verify_relay_list(recs["relay_list_pq_key"].as_str().expect("k"), pq_sig, list).expect("verifies");
+    let signed: SignedRelayList = serde_json::from_value(doc.clone()).expect("doc");
+    let with_pq = signed.clone().sign_pq(&seed).expect("pq");
+    assert_eq!(with_pq.pq_sig.as_deref(), Some(pq_sig));
+    let key = with_pq.verify_pq(None).expect("valid").expect("key");
+    assert_eq!(with_pq.verify_pq(Some(&key)).expect("pinned"), Some(key.clone()));
+    assert!(signed.verify_pq(Some(&key)).is_err(), "pinned: the ML-DSA part is required");
+    assert_eq!(signed.verify_pq(None).expect("optional"), None);
+    let mut other = with_pq.clone();
+    other.list = other.list.replace("Example", "Evil");
+    assert!(other.verify_pq(None).is_err());
+    assert!(mldsa::verify_relay_list(recs["relay_list_pq_key"].as_str().expect("k"), pq_sig, "{}").is_err());
+}
+
+#[test]
+fn envelopes_carry_and_check_sender_pq_sig() {
+    use veasna_proto::mldsa::MlDsaKey;
+    let v = v();
+    let (a, b, ac, _) = certs(&v);
+    let key = MlDsaKey::device(&a.dev);
+    let seal = |signer: Option<&MlDsaKey>| {
+        envelope::seal(&Seal {
+            kind: Kind::Message,
+            conv_uid: dm_conv_uid(&a.root.public(), &b.root.public()),
+            mailbox_tag: mailbox_tag(&b.root.public()),
+            hlc_ms: T0,
+            random_id: 7,
+            expires_at_ms: T0 + envelope::DEFAULT_TTL_MS,
+            body_json: r#"{"text":"hi"}"#,
+            sender: &a.dev,
+            sender_cert: &ac,
+            recipients: &[b.dev.enc_public()],
+            pq_keys: &[],
+            pq_signer: signer,
+        })
+        .expect("seals")
+    };
+    let signed = seal(Some(&key)).open(&b.dev, T0, &[]).expect("opens");
+    signed.verify_pq(key.public()).expect("valid");
+    assert!(signed.verify_pq(MlDsaKey::root(&a.root).public()).is_err(), "another key");
+    let plain = seal(None).open(&b.dev, T0, &[]).expect("opens");
+    assert!(plain.sender_pq_sig.is_none());
+    assert!(plain.verify_pq(key.public()).is_err(), "missing");
 }

@@ -69,6 +69,8 @@ pub struct Person {
     pub pq_status: String,
     /// How many of their devices published a key record.
     pub pq_devices: u32,
+    /// How many of their devices sign every message with ML-DSA too (§2.4.1).
+    pub pq_signing: u32,
 }
 
 fn avatar_ok(a: &BlobRef) -> bool {
@@ -537,6 +539,7 @@ impl Core {
             badges: self.badges(root)?,
             pq_status: if own { String::new() } else { self.pq_status(root, now_ms)?.0.as_str().to_owned() },
             pq_devices: if own { 0 } else { self.pq_status(root, now_ms)?.1 },
+            pq_signing: if own { 0 } else { self.pq_signing_devices(root, now_ms)? },
             avatar_ready: avatar.as_ref().is_some_and(|s| self.has_blob(s)),
             avatar,
             reputation: self.reputation(root, now_ms)?,

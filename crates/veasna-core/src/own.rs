@@ -221,6 +221,7 @@ impl Core {
             sender_cert: self.cert(),
             recipients: &enc,
             pq_keys: &pq,
+            pq_signer: Some(self.pq_signer()),
         })?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(

@@ -188,7 +188,7 @@ impl Core {
         Ok(())
     }
 
-    fn device_set_fp(&self, root: &PublicKey, now_ms: i64) -> Result<String> {
+    pub(crate) fn device_set_fp(&self, root: &PublicKey, now_ms: i64) -> Result<String> {
         let mut ids: Vec<String> =
             self.devices_of(root, now_ms)?.iter().map(|c| hex::encode(&c.device_sign_pub[..8])).collect();
         ids.sort();

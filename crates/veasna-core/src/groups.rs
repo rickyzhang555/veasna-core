@@ -395,6 +395,7 @@ impl Core {
                 sender_cert: self.cert(),
                 recipients: &enc,
                 pq_keys: &pq,
+                pq_signer: Some(self.pq_signer()),
             })?;
             self.queue(&env, uid, &devices, now_ms)?;
             if *root == me {
@@ -458,6 +459,7 @@ impl Core {
             body_json: &json,
             sender: &self.dev,
             sender_cert: self.cert(),
+            pq_signer: Some(self.pq_signer()),
         })?;
         let mut devices = Vec::new();
         for m in &g.members {
@@ -576,6 +578,9 @@ impl Core {
             return Err(Error::NotAllowed);
         }
         if g.left {
+            return Ok(Event::Ignored);
+        }
+        if !self.pq_gate(env, &opened, now_ms)? {
             return Ok(Event::Ignored);
         }
         self.store_cert(&opened.sender_cert)?;
