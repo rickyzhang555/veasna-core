@@ -69,7 +69,7 @@ def chat_id(conv):
 
 
 # §4
-KIND = {"message": 1, "edit": 2, "delete": 3, "reaction": 4}
+KIND = {"message": 1, "edit": 2, "delete": 3, "reaction": 4, "group_event": 7}
 
 
 def seal(kind, conv, mbox, hlc, rid, exp, sign_seed, cert_raw, body_json, cek, pnonce, wraps):
@@ -95,6 +95,34 @@ def seal(kind, conv, mbox, hlc, rid, exp, sign_seed, cert_raw, body_json, cek, p
                   env["payload_nonce"].encode(), b"\0", env["ciphertext"].encode()).hex()
     return env, sig_input, sig
 
+
+
+# §4.8: groups
+def group_mailbox(group_uid):
+    return H(b"imcloud-group-mbox-v1\0", group_uid)
+
+
+def group_msg_key(group_key, group_uid, epoch, pnonce):
+    return hkdf(pnonce, group_key, b"imcloud-grp-msg-v1\0" + group_uid + ube8(epoch))
+
+
+def seal_group(kind, group_uid, epoch, group_key, hlc, rid, exp, sign_seed, cert_raw, body_json, pnonce):
+    tag = bytes([KIND[kind]])
+    mbox = group_mailbox(group_uid)
+    sig_input = b"imcloud-env-sig-v1\0" + tag + group_uid + mbox + be8(hlc) + be8(rid) + body_json
+    sig = ed_sign(sign_seed, sig_input)
+    inner = ('{"sender_cert":"%s","sender_sig":"%s","body":' % (cert_raw.hex(), sig.hex())).encode() + body_json + b"}"
+    ge = b"\0ge" + ube8(epoch)
+    aad = b"imcloud-env-v1\0" + tag + group_uid + mbox + be8(hlc) + be8(rid) + be8(exp) + ge
+    key = group_msg_key(group_key, group_uid, epoch, pnonce)
+    ct = ChaCha20Poly1305(key).encrypt(pnonce, inner, aad)
+    env = {"v": 1, "id": "", "kind": kind, "conv_uid": group_uid.hex(), "mailbox_tag": mbox.hex(),
+           "hlc_ms": hlc, "random_id": rid, "expires_at_ms": exp, "group_epoch": epoch,
+           "payload_nonce": pnonce.hex(), "ciphertext": ct.hex()}
+    env["id"] = H(b"imcloud-env-id-v1\0", bytes([1]), tag, env["conv_uid"].encode(), b"\0",
+                  env["mailbox_tag"].encode(), b"\0", be8(hlc), be8(rid), be8(exp),
+                  env["payload_nonce"].encode(), b"\0", env["ciphertext"].encode(), ge).hex()
+    return env, key, aad
 
 LINK_EMOJI = [
     ("🐶", "dog"),
@@ -322,6 +350,27 @@ def pack_waveform(samples):
     return v.to_bytes(63, "little")
 
 
+def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
+    DAY = 86_400_000
+    A, B = ed_pub(a_root), ed_pub(b_root)
+    guid, gkey = b"\x61" * 32, b"\x62" * 32
+    members = sorted([A.hex(), B.hex()])
+    ev_body = ('{"text":"","group_event":{"action":"init","group_uid_hex":"%s","title":"Spec group","epoch":1,'
+               '"group_key_hex":"%s","member_root_pubs_hex":["%s","%s"]},"sender_name":"Alice"}'
+               % (guid.hex(), gkey.hex(), members[0], members[1])).encode()
+    ev, ev_sig_input, _ = seal("group_event", guid, mailbox(B), T0 + 200, 0, 0, a_sign, a_cert, ev_body,
+                               b"\x64" * 32, b"\x65" * 12, [(x_pub(b_enc), b"\x66" * 32, b"\x67" * 12)])
+    msg_body = b'{"text":"Hello group","p2p_only":true,"sender_name":"Alice"}'
+    hlc = T0 + 300
+    env, key, aad = seal_group("message", guid, 1, gkey, hlc, 77, hlc + 30 * DAY, a_sign, a_cert, msg_body, b"\x63" * 12)
+    return {
+        "input": "group_uid 61 x 32, epoch 1 key 62 x 32; alice creates the group with bob, then sends a message (payload_nonce 63 x 12); the init event to bob uses CEK 64 x 32, nonce 65 x 12, ephemeral key 66 x 32, wrap nonce 67 x 12",
+        "group_mailbox_tag": group_mailbox(guid).hex(),
+        "init_event": {"body_json": ev_body.decode(), "envelope": ev},
+        "message": {"body_json": msg_body.decode(), "msg_key": key.hex(), "aad_hex": aad.hex(), "envelope": env},
+    }
+
+
 def main():
     T0 = 1767225600000  # 2026-01-01T00:00:00Z
     DAY = 86_400_000
@@ -409,6 +458,7 @@ def main():
             "sig": ed_sign(hkdf(b"imcloud-contact-pass-v1", a_root, ed_pub(b_root)), b"imcloud-presence-lookup-v1\0" + mailbox(A) + be8(T0)).hex(),
             "card_v2_relays_hex": card_v2("Alice", a_cert, a_sign, T0 // 1000, "https://relay.example.org/", [], ["https://relay.example.org/", "https://relay2.example.org/"]).hex(),
         },
+        "groups": groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc),
         "frames": {
             "input": "compact JSON; the blob frame carries the empty-file blob above",
             "blobs_done": json_frame({"t": "blobs_done"}).hex(),
