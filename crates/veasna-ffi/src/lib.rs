@@ -457,11 +457,15 @@ impl Messenger {
     /// My contact link, to share or show as a QR code.
     pub async fn my_link(&self) -> Res<String> {
         let node = self.node().await?;
-        let relay = node.addr().addrs.iter().find_map(|a| match a {
-            iroh::TransportAddr::Relay(u) => Some(u.to_string()),
-            _ => None,
-        });
-        node.core().card_link(relay.as_deref().unwrap_or(""), &[], now()).map_err(plain)
+        // The home relay and a second one we keep a session on (§3.1 tag 0x03).
+        let mut relays = node.my_relays();
+        if relays.is_empty() {
+            relays.extend(node.addr().addrs.iter().find_map(|a| match a {
+                iroh::TransportAddr::Relay(u) => Some(u.to_string()),
+                _ => None,
+            }));
+        }
+        node.core().card_link_relays(&relays, &[], now()).map_err(plain)
     }
 
     /// Adds a contact from their link (pasted or scanned). Returns their id.

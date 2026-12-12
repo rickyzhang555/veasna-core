@@ -355,6 +355,15 @@ impl Core {
         Ok(card::to_link(&raw))
     }
 
+    /// [`Core::card_link`] naming up to two relays, the home relay first (§3.1 tag 0x03). The
+    /// first one also goes in tag 0x02 for older readers.
+    pub fn card_link_relays(&self, relays: &[String], addrs: &[SocketAddr], now_ms: i64) -> Result<String> {
+        let first = relays.first().map(String::as_str).unwrap_or("");
+        let two = if relays.len() > 1 { relays } else { &[] };
+        let raw = card::build_v2_relays(&self.name, &self.cert, &self.dev, first, addrs, two, now_ms / 1000)?;
+        Ok(card::to_link(&raw))
+    }
+
     // -----------------------------------------------------------------------------------------
     // Devices and certificates
 
@@ -510,6 +519,7 @@ impl Core {
                         hex::encode(h.device_sign_pub),
                         &h.relay,
                         h.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                        h.relay_urls(),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -1550,14 +1560,31 @@ impl Core {
         Ok(())
     }
 
-    /// Where a device said (in its card) it can be dialled: `(relay URL, public addresses)`.
-    pub fn card_hint(&self, device_sign: &PublicKey) -> Result<Option<(String, Vec<SocketAddr>)>> {
+    /// Where a device said (in its card) it can be dialled: `(relay URLs, public addresses)`,
+    /// the home relay first.
+    pub fn card_hint(&self, device_sign: &PublicKey) -> Result<Option<(Vec<String>, Vec<SocketAddr>)>> {
         let mut st = self.store.db.prepare("SELECT hints FROM contacts")?;
         let want = hex::encode(device_sign);
         for row in st.query_map([], |r| r.get::<_, String>(0))? {
-            let hints: Vec<(String, String, Vec<String>)> = serde_json::from_str(&row?).unwrap_or_default();
-            if let Some((_, relay, addrs)) = hints.into_iter().find(|(d, _, _)| *d == want) {
-                return Ok(Some((relay, addrs.iter().filter_map(|a| a.parse().ok()).collect())));
+            // Each hint is `[device, relay, [addrs], [relays]?]`; older rows have no relays.
+            let hints: Vec<Vec<serde_json::Value>> = serde_json::from_str(&row?).unwrap_or_default();
+            for h in hints {
+                if h.first().and_then(|d| d.as_str()) != Some(want.as_str()) {
+                    continue;
+                }
+                let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+                    v.and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default()
+                };
+                let mut relays = strings(h.get(3));
+                if relays.is_empty()
+                    && let Some(r) = h.get(1).and_then(|r| r.as_str()).filter(|r| !r.is_empty())
+                {
+                    relays.push(r.to_string());
+                }
+                let addrs = strings(h.get(2)).iter().filter_map(|a| a.parse().ok()).collect();
+                return Ok(Some((relays, addrs)));
             }
         }
         Ok(None)

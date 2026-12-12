@@ -75,6 +75,7 @@ impl Core {
                 device_sign_pub: c.device_sign_pub,
                 relay: relay.clone(),
                 addrs: Vec::new(),
+                relays: Vec::new(),
             })
             .collect();
         let card =

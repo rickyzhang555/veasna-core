@@ -24,6 +24,10 @@ pub const ALPN: &[u8] = b"imcloud/p2p/1";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BLOB_TIMEOUT: Duration = Duration::from_secs(600);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long a presence lookup may take (a mesh relay waits up to 1.5 s for its peers).
+const LOCATE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Ask presence for one contact at most this often (§9.6).
+const LOCATE_EVERY: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(30);
 
 /// The route words in delivery reports for envelopes that came straight from the sender's device.
@@ -68,6 +72,10 @@ pub struct Node {
     mail_wake: Notify,
     /// Own mailboxes with a registered session now (relay URL).
     mail_up: Mutex<BTreeSet<String>>,
+    /// Own mailbox relays that offer `presence` (§9.6): URL → (relay endpoint id, `presence_mesh`).
+    presence: Mutex<HashMap<String, (PublicKey, bool)>>,
+    /// When we last asked presence for a contact, so we ask at most once every 20 s.
+    located: Mutex<HashMap<PublicKey, std::time::Instant>>,
     events: broadcast::Sender<Event>,
     kick: Notify,
     /// Envelopes being pushed to a device right now, `(device, env id)`: a round never waits
@@ -246,6 +254,8 @@ impl Node {
             passes_seen: Mutex::new(Vec::new()),
             mail_wake: Notify::new(),
             mail_up: Mutex::new(BTreeSet::new()),
+            presence: Mutex::new(HashMap::new()),
+            located: Mutex::new(HashMap::new()),
             device_name: cfg.device_name,
         });
         let list: Vec<_> = own_mailboxes.iter().map(|(_, _, m)| m.clone()).collect();
@@ -326,10 +336,40 @@ impl Node {
         self.endpoint.close().await;
     }
 
+    /// The relay our endpoint is homed on now, if connected.
+    fn home_relay(&self) -> Option<String> {
+        use iroh::Watcher as _;
+        let homes = self.endpoint.home_relay_status().get();
+        homes.iter().find(|r| r.is_connected()).map(|r| r.url().to_string())
+    }
+
+    /// The relays to reach this device through (§6.2 `relays`, §3.1 tag 0x03): the home relay,
+    /// then another relay we keep a mailbox session on.
+    pub fn my_relays(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.home_relay().into_iter().collect();
+        let up = self.mail_up.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(second) = up.into_iter().find(|u| !out.contains(u)) {
+            out.push(second);
+        }
+        out.truncate(frames::MAX_HINT_RELAYS);
+        out
+    }
+
+    /// Adds relay paths to a device (from a hint, a card or a presence answer).
+    fn add_relays<'a>(&self, device: &PublicKey, urls: impl IntoIterator<Item = &'a str>) -> usize {
+        let set: BTreeSet<TransportAddr> =
+            urls.into_iter().filter_map(|u| u.parse::<RelayUrl>().ok()).map(TransportAddr::Relay).collect();
+        let n = set.len();
+        if n > 0 {
+            self.addrs.lock().unwrap_or_else(|p| p.into_inner()).entry(*device).or_default().extend(set);
+        }
+        n
+    }
+
     fn note_hint(&self, device: &PublicKey, hint: Option<&Hint>) {
         let Some(h) = hint else { return };
         let mut set = BTreeSet::new();
-        if let Ok(url) = h.relay.parse::<RelayUrl>() {
+        for url in h.relay_urls().into_iter().filter_map(|u| u.parse::<RelayUrl>().ok()) {
             set.insert(TransportAddr::Relay(url));
         }
         for a in h.addrs.iter().take(frames::MAX_HINT_ADDRS) {
@@ -356,6 +396,10 @@ impl Node {
                 }
                 _ => {}
             }
+        }
+        let relays = self.my_relays();
+        if relays.len() > 1 && relays.first() == Some(&h.relay) {
+            h.relays = relays;
         }
         (!h.relay.is_empty() || !h.addrs.is_empty()).then_some(h)
     }
@@ -621,7 +665,20 @@ impl Node {
             let node = self.clone();
             tokio::spawn(async move {
                 let ids: Vec<String> = out.envelopes.iter().map(|e| e.id.clone()).collect();
-                let r = node.push(&out.device_sign_pub, &out.root, out.envelopes).await;
+                // No fresh path to this device: ask presence first (§9.6), briefly.
+                let fresh =
+                    node.addrs.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&out.device_sign_pub);
+                if !fresh {
+                    let _ = tokio::time::timeout(LOCATE_TIMEOUT, node.locate(&out.root)).await;
+                }
+                let mut r = node.push(&out.device_sign_pub, &out.root, out.envelopes.clone()).await;
+                // The dial failed: ask where the contact is now, and try once more if that
+                // turned up a path.
+                if matches!(r, Err(NetError::Connect(_) | NetError::Timeout))
+                    && tokio::time::timeout(LOCATE_TIMEOUT, node.locate(&out.root)).await.unwrap_or(0) > 0
+                {
+                    r = node.push(&out.device_sign_pub, &out.root, out.envelopes).await;
+                }
                 {
                     let mut core = node.core();
                     match &r {
@@ -686,10 +743,8 @@ impl Node {
     fn dial_addr(&self, device: &PublicKey) -> NetResult<EndpointAddr> {
         let mut addrs: BTreeSet<TransportAddr> =
             self.addrs.lock().unwrap_or_else(|p| p.into_inner()).get(device).cloned().unwrap_or_default();
-        if let Ok(Some((relay, ips))) = self.core().card_hint(device) {
-            if let Ok(url) = relay.parse::<RelayUrl>() {
-                addrs.insert(TransportAddr::Relay(url));
-            }
+        if let Ok(Some((relays, ips))) = self.core().card_hint(device) {
+            addrs.extend(relays.iter().filter_map(|r| r.parse::<RelayUrl>().ok()).map(TransportAddr::Relay));
             addrs.extend(ips.into_iter().map(TransportAddr::Ip));
         }
         Ok(EndpointAddr { id: endpoint_id(device)?, addrs })
@@ -1375,6 +1430,88 @@ impl Node {
         Err(last)
     }
 
+    /// Asks where a contact's devices are online (§9.6) and adds what it hears as dial paths:
+    /// the own home relay first when it offers `presence_mesh`, then the contact's own relay
+    /// mailboxes. Returns how many devices were found. At most once every 20 s per contact.
+    pub async fn locate(&self, root: &PublicKey) -> usize {
+        {
+            let mut located = self.located.lock().unwrap_or_else(|p| p.into_inner());
+            if located.get(root).is_some_and(|t| t.elapsed() < LOCATE_EVERY) {
+                return 0;
+            }
+            located.insert(*root, std::time::Instant::now());
+        }
+        let Ok(Some((theirs, seed))) = self.core().contact_mailboxes(root) else { return 0 };
+        let tag = veasna_proto::identity::mailbox_tag(root);
+        let mut targets: Vec<(String, PublicKey)> = Vec::new();
+        {
+            let home = self.home_relay();
+            let p = self.presence.lock().unwrap_or_else(|p| p.into_inner());
+            let mut mesh: Vec<(String, PublicKey)> =
+                p.iter().filter(|(_, (_, m))| *m).map(|(u, (id, _))| (u.clone(), *id)).collect();
+            mesh.sort_by_key(|(u, _)| Some(u) != home.as_ref());
+            targets.extend(mesh);
+        }
+        for m in theirs.iter().take(veasna_proto::mailbox::MAX_MAILBOXES) {
+            let mut id = [0u8; 32];
+            if hex::decode_to_slice(&m.endpoint_id_hex, &mut id).is_ok()
+                && !targets.iter().any(|(u, _)| *u == m.relay_url)
+            {
+                targets.push((m.relay_url.clone(), id));
+            }
+        }
+        let pass_pub = hex::encode(mailbox::pass_public(&seed));
+        for (url, id) in targets {
+            let Ok(relay) = url.parse::<RelayUrl>() else { continue };
+            let at_ms = u64::try_from(now_ms()).unwrap_or(0);
+            let ask = mailbox::Frame::Lookup {
+                mailbox: hex::encode(tag),
+                at_ms,
+                pass_pub: pass_pub.clone(),
+                sig: hex::encode(mailbox::presence_lookup_sig(&seed, &tag, at_ms)),
+            };
+            let seen: NetResult<Vec<mailbox::SeenDevice>> = async {
+                let mut s = self.relay_session_for(&relay, &id, mailbox::MAILBOX_VERSION, "presence").await?;
+                s.write(&ask).await?;
+                let devices = loop {
+                    match s.inner.read_within(LOCATE_TIMEOUT).await? {
+                        mailbox::Frame::Seen { devices, .. } => break devices,
+                        mailbox::Frame::Pong { .. } | mailbox::Frame::Unknown => continue,
+                        mailbox::Frame::Error { code, .. } => return Err(NetError::Refused(code)),
+                        _ => return Err(NetError::Protocol("expected seen".into())),
+                    }
+                };
+                s.close();
+                Ok(devices)
+            }
+            .await;
+            match seen {
+                Ok(devices) if !devices.is_empty() => {
+                    let mut found = 0;
+                    for d in devices {
+                        let mut key = [0u8; 32];
+                        if hex::decode_to_slice(&d.device, &mut key).is_err() {
+                            continue;
+                        }
+                        // Dial through `home` when it said, else through the relay that has it.
+                        let n = self.add_relays(&key, [d.home.as_str(), d.relay.as_str()]);
+                        if n > 0 {
+                            found += 1;
+                            let _ = self.core().wake(&key);
+                        }
+                    }
+                    tracing::debug!("presence at {url}: {found} device(s) of {}", hex::encode(&root[..4]));
+                    if found > 0 {
+                        return found;
+                    }
+                }
+                Ok(_) => tracing::debug!("presence at {url}: nobody online"),
+                Err(e) => tracing::debug!("presence at {url}: {e}"),
+            }
+        }
+        0
+    }
+
     /// Keeps this device registered on one of its own mailboxes and takes the mail that waits
     /// there (§9.2), reconnecting with back-off.
     async fn mailbox_loop(self: Arc<Self>, url: RelayUrl, relay_id: PublicKey) {
@@ -1413,6 +1550,18 @@ impl Node {
         };
         tracing::debug!("mailbox {url} registered");
         self.mail_up.lock().unwrap_or_else(|p| p.into_inner()).insert(url.to_string());
+        // §9.6: say we are online here, and through which relay to dial us.
+        let presence = s.features.iter().any(|f| f == "presence");
+        let mesh = s.features.iter().any(|f| f == "presence_mesh");
+        let mut announced: Option<String> = None;
+        {
+            let mut p = self.presence.lock().unwrap_or_else(|p| p.into_inner());
+            if presence {
+                p.insert(url.to_string(), (*relay_id, mesh));
+            } else {
+                p.remove(url.as_str());
+            }
+        }
         let registered_at = std::time::Instant::now();
         let key = url.to_string();
         let mut ack: Vec<String> = Vec::new();
@@ -1429,6 +1578,18 @@ impl Node {
                 .await?;
                 if !matches!(s.read().await?, mailbox::Frame::Registered { .. }) {
                     return Err(NetError::Protocol("expected registered".into()));
+                }
+            }
+            if presence {
+                let home = self.home_relay().unwrap_or_default();
+                if announced.as_ref() != Some(&home) {
+                    s.write(&mailbox::Frame::Announce {
+                        mailbox: tag.clone(),
+                        caps: Vec::new(),
+                        home: home.clone(),
+                    })
+                    .await?;
+                    announced = Some(home);
                 }
             }
             let since = self.core().mail_seq(&key).unwrap_or(0);
@@ -1454,7 +1615,11 @@ impl Node {
                 match frame {
                     mailbox::Frame::Mail { items, next_seq, .. } => break (items, next_seq),
                     // A late answer to something else (another feature): skip it.
-                    mailbox::Frame::Pong { .. } | mailbox::Frame::Unknown => continue,
+                    mailbox::Frame::Pong { .. }
+                    | mailbox::Frame::Announced { .. }
+                    | mailbox::Frame::Unknown => continue,
+                    // An `announce` the relay didn't take must not end the session.
+                    mailbox::Frame::Error { code, .. } if code == "unknown" => continue,
                     mailbox::Frame::Error { code, message } => {
                         return Err(NetError::Refused(format!("{code}: {message}")));
                     }
@@ -1570,7 +1735,7 @@ async fn open_relay_session(
             if hex::decode_to_slice(&challenge, &mut c).is_err() && feature == "mailbox" {
                 return Err(NetError::Protocol("bad challenge".into()));
             }
-            Ok(s.with_challenge(c))
+            Ok(s.with_challenge(c, features))
         }
         mailbox::Frame::Welcome { .. } => Err(NetError::Refused(format!("this relay has no {feature}"))),
         mailbox::Frame::Error { code, message } => Err(NetError::Refused(format!("{code}: {message}"))),
@@ -1663,11 +1828,13 @@ struct RelaySession {
 struct RelaySessionV2 {
     inner: RelaySession,
     challenge: [u8; 32],
+    /// What the relay's `welcome` offered.
+    features: Vec<String>,
 }
 
 impl RelaySession {
-    fn with_challenge(self, challenge: [u8; 32]) -> RelaySessionV2 {
-        RelaySessionV2 { inner: self, challenge }
+    fn with_challenge(self, challenge: [u8; 32], features: Vec<String>) -> RelaySessionV2 {
+        RelaySessionV2 { inner: self, challenge, features }
     }
 
     async fn write(&mut self, f: &mailbox::Frame) -> NetResult<()> {
