@@ -84,6 +84,36 @@ pub fn register_sig(dev: &DeviceKeys, relay_id: &PublicKey, challenge: &[u8; 32]
     dev.signing_key().sign(&m).to_bytes()
 }
 
+/// Signature domain of a presence lookup (veasna-relay PROTOCOL.md, "Presence").
+pub const PRESENCE_LOOKUP_DOMAIN: &[u8] = b"imcloud-presence-lookup-v1\0";
+
+/// A contact's signature with the pass they were given, asking where the owner of `mailbox_tag`
+/// is online (PROTOCOL §9.6): over the domain, the tag and `at_ms` (8 bytes, big-endian).
+pub fn presence_lookup_sig(seed: &[u8; 32], mailbox_tag: &[u8; 32], at_ms: u64) -> [u8; 64] {
+    let mut m = PRESENCE_LOOKUP_DOMAIN.to_vec();
+    m.extend_from_slice(mailbox_tag);
+    m.extend_from_slice(&at_ms.to_be_bytes());
+    SigningKey::from_bytes(seed).sign(&m).to_bytes()
+}
+
+/// One device in a `seen` answer (PROTOCOL §9.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenDevice {
+    /// The device's signing key, hex.
+    pub device: String,
+    /// The iroh endpoint its session came from, hex.
+    pub endpoint: String,
+    pub last_seen_ms: i64,
+    pub caps: Vec<String>,
+    /// The relay its endpoint is homed on, as it announced (presence mesh); may be empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub home: String,
+    /// The relay that has it online (presence mesh); may be empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub relay: String,
+}
+
 /// One frame: a 4-byte big-endian length, then that many bytes of JSON.
 pub fn encode_frame(f: &Frame) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(f).map_err(|_| Error::Malformed("mailbox frame"))?;
@@ -297,6 +327,35 @@ pub enum Frame {
     },
     RepNameOk {
         cert: String,
+    },
+    /// This device is online here while the session lasts (`presence`, PROTOCOL §9.6).
+    Announce {
+        mailbox: String,
+        caps: Vec<String>,
+        /// The relay this device's endpoint is homed on now (presence mesh).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        home: String,
+    },
+    Announced {
+        #[serde(default)]
+        mailbox: String,
+        #[serde(default)]
+        online: bool,
+        #[serde(default)]
+        ttl_ms: u64,
+    },
+    /// Which devices of `mailbox` are online, asked with the pass its owner gave us.
+    Lookup {
+        mailbox: String,
+        at_ms: u64,
+        pass_pub: String,
+        sig: String,
+    },
+    Seen {
+        #[serde(default)]
+        mailbox: String,
+        #[serde(default)]
+        devices: Vec<SeenDevice>,
     },
     /// A frame this version doesn't know (another feature of the relay). Never sent.
     #[serde(skip_serializing)]

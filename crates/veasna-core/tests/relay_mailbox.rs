@@ -4,7 +4,8 @@
 //! VEASNA_TEST_RELAY=http://127.0.0.1:3399 VEASNA_TEST_RELAY_ID=<endpoint id hex> cargo test --test relay_mailbox
 //! ```
 //!
-//! (`GET /imcloud/v1/caps` on the relay shows its endpoint id.)
+//! (`GET /imcloud/v1/caps` on the relay shows its endpoint id.) Add `VEASNA_TEST_PRESENCE=1` when
+//! the relay offers `presence` (§9.6).
 
 use std::time::Duration;
 use veasna_core::net::{NetConfig, Node};
@@ -94,6 +95,11 @@ async fn mail_waits_on_the_relay_while_bob_is_offline() {
     // Let Bob's mailbox session register Alice's pass.
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    // §9.6: with Alice's pass registered and Bob announced, Alice can ask where he is online.
+    if std::env::var("VEASNA_TEST_PRESENCE").is_ok() {
+        assert!(a.locate(&b_root).await >= 1, "presence finds Bob's device");
+    }
+
     b.shutdown().await;
     drop(b);
     a.core().send_text(&b_root, "while you were away", None, now()).expect("send");
@@ -123,6 +129,56 @@ async fn mail_waits_on_the_relay_while_bob_is_offline() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(a.core().messages(&b_root, 1).expect("m")[0].delivered, "delivered tick");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// §9.6 presence mesh: Alice uses relay A only, Bob relay B only, and the two relays are presence
+/// peers. Alice asks her own relay, which asks B. Runs when both are given:
+/// `VEASNA_TEST_RELAY` / `_ID` (A) and `VEASNA_TEST_RELAY2` / `VEASNA_TEST_RELAY2_ID` (B).
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_mesh_finds_a_contact_on_another_relay() {
+    let (Some(ma), Ok(url_b), Ok(id_b)) =
+        (relay(), std::env::var("VEASNA_TEST_RELAY2"), std::env::var("VEASNA_TEST_RELAY2_ID"))
+    else {
+        eprintln!("skipped: set VEASNA_TEST_RELAY(_ID) and VEASNA_TEST_RELAY2(_ID)");
+        return;
+    };
+    let mb = MailboxAddr { relay_url: url_b, endpoint_id_hex: id_b };
+    let a = Node::start(
+        Core::create(Store::open(":memory:", &[3; 32]).expect("s"), "Alice", now()).expect("a"),
+        cfg(&ma),
+    )
+    .await
+    .expect("alice");
+    let b = Node::start(
+        Core::create(Store::open(":memory:", &[4; 32]).expect("s"), "Bob", now()).expect("b"),
+        cfg(&mb),
+    )
+    .await
+    .expect("bob");
+    tell(&a, &b);
+    tell(&b, &a);
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    let link = b.core().card_link("", &[], now()).expect("link");
+    let b_root = a.core().add_contact(&link, "", now()).expect("add");
+    a.kick();
+    assert!(matches!(shown(&mut b_rx, 20).await, Event::ContactRequest { .. }));
+    let a_root = a.core().root();
+    b.core().accept_contact(&a_root, now()).expect("accept");
+    b.kick();
+    assert!(matches!(shown(&mut a_rx, 20).await, Event::ContactAccepted { .. }));
+    for _ in 0..100 {
+        if a.core().contact_mailboxes(&b_root).expect("q").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.core().contact_mailboxes(&b_root).expect("q").is_some(), "Alice knows Bob's pass");
+    // Bob's session on B registers Alice's pass and announces; Alice's session on A is up.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(b.my_relays().len(), 1, "Bob keeps one relay here");
+    assert!(a.locate(&b_root).await >= 1, "A asked B for Bob");
     a.shutdown().await;
     b.shutdown().await;
 }

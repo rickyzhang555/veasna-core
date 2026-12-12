@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Version | draft 0.3 (2026-12-11) |
+| Version | draft 0.3 (2026-12-12) |
 | Status | Draft. Sections 2–7, 9 and 10 describe the protocol that interoperable apps already speak, and are checked by the test vectors. Section 8 (linking a device) is spoken by Veasna Lite only so far. |
 | Wire versions | ALPN `imcloud/p2p/1`, envelope `v: 1`, `hello.v: 1`, relay protocol `imcloud/relay/1` v2–v3 |
 | Test vectors | [`test-vectors/vectors.json`](test-vectors/vectors.json), made by [`test-vectors/vectors.py`](test-vectors/vectors.py) |
@@ -455,6 +455,11 @@ now are dropped. The card is refused if `issued_at_ms` is more than 10 minutes i
   (addr_len(1) ‖ "ip:port")×n`. There are at most 4 hints and 6 addresses each. The hint is kept
   only for a device that has a valid certificate in the card. Addresses in a card MUST be public
   addresses, never private LAN addresses (§7.3, privacy rule).
+- Tag `0x03`, **device relays**: `device_sign_pub(32) ‖ n(1, ≤ 2) ‖ (relay_len(1) ‖ relay_url)×n`.
+  The relays the device can be reached through, the home relay first, then the second relay it
+  keeps a mailbox session on (§9.2). Readers take it in place of tag `0x02`'s relay when both are
+  there; tag `0x02` stays for older readers. The same rule about valid certificates applies. In a
+  v2 card it uses v2's TLV form (`varint` length) and names the card's one device.
 - Tag `0x01` is used by other apps (a route through an office device). Lite skips it.
 
 **v2 (compact card: the sharing device only, fits a small QR code)**
@@ -775,7 +780,7 @@ blob × n, blobs_done                     →     (only if the dialer did not se
 | `need` | `blobs`: [sha256 hex] |
 | `blobs_done` | none: `{"t":"blobs_done"}` |
 | `ack` | `accepted`: u32, how many envelopes were new to the receiver |
-| `hint` (object) | `relay`?: home relay URL · `addrs`?: ["ip:port"], at most 6 |
+| `hint` (object) | `relay`?: home relay URL · `relays`?: [relay URL], at most 2, the home relay first, then the second relay the device keeps a mailbox session on and announces at (§9.6) · `addrs`?: ["ip:port"], at most 6. Readers take `relays` when present, else `relay`; writers that send `relays` also send `relay` for older apps |
 
 Other apps may also send `announcements` (a string) in `hello` and `hello_ok`; Lite ignores it.
 
@@ -802,7 +807,9 @@ clock skew. Vector: `beacon`.
 ### 6.4 Finding a device
 
 Try these in order: the address a device last dialed you from, a fresh `hint` from an earlier `hello`, then the LAN beacon, then device hints
-from the contact card, then a pkarr lookup at relays with the `dns` feature. A device publishes
+from the contact card, then a pkarr lookup at relays with the `dns` feature, and a presence
+lookup (§9.6) when a dial fails. Add every relay a hint names: iroh tries all known paths at once,
+so a stale one costs nothing. A device publishes
 its home relay through pkarr (its home relay only, never its IP addresses) and holds a connection
 to that home relay. The pkarr lookup is what finds a contact whose card has no device hint (an
 ImCloud card that names only a Mini LAN Agent) or who moved to another relay. *Note:* iroh closes an
@@ -1105,6 +1112,36 @@ registration. So another device that holds mail for you may put it in your relay
 then forget it, as long as you gave that device a pass. One example is an always-on device on
 your office network. The relay protocol is the same as for a contact.
 
+### 9.6 Presence: where a contact is online
+
+Relays that offer `presence` (veasna-relay PROTOCOL.md, "Presence", and "Presence mesh") tell a
+contact which of your devices are online right now and through which relay. Messages never go
+through this: it only finds a path to dial.
+
+```
+→ announce {mailbox: own tag, caps: [], home?: home relay URL}      (in a §9.2 mailbox session)
+← announced {mailbox, online, ttl_ms}
+→ lookup {mailbox: contact's tag, at_ms, pass_pub, sig}
+      sig = Ed25519(pass_seed, "imcloud-presence-lookup-v1\0" ‖ mailbox tag (32) ‖ at_ms (8 BE))
+← seen {mailbox, devices: [{device, endpoint, last_seen_ms, caps, home?, relay?}]}
+```
+
+- **Announce.** A device announces in every own mailbox session on a relay whose features list
+  `presence`, right after `registered`. `home` is the relay its iroh endpoint is homed on now; it
+  announces again in the same session when that changes. `caps` is empty in Lite (it doesn't
+  pass mail on to the account's other devices). A device that doesn't want to be seen doesn't
+  announce.
+- **Lookup.** `pass_seed` is the pass the contact gave us (§9.1), `pass_pub` its public key in
+  hex, `at_ms` now. Ask the own home relay first when its features list `presence_mesh` (it asks
+  its peers and answers for the whole mesh), then the contact's relay mailboxes (§9.3, at most 2)
+  that offer `presence`. A relay answers an unknown mailbox, a bad signature or a stranger with an
+  empty `seen`, and too many lookups with `error {code: "rate_limited"}`; Lite asks at most once
+  every 20 s per contact.
+- **Dialing.** For each device in `seen` (`device` is its signing key), add `home` and `relay` as
+  relay paths and dial at once.
+
+Vector: `presence_lookup`.
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra
@@ -1186,6 +1223,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-12 | §9.6 presence: announce in own mailbox sessions (with `home`), look a contact up with their pass, own home relay first when it offers `presence_mesh`; §6.2 `hint.relays` and §3.1 card tag `0x03` carry two relays (home + second); §6.4 a failed dial asks presence. From veasna-relay's "Presence mesh" (ImCloud nokor #36, #37). Vector `presence_lookup`. |
 | 2026-12-12 | §7.1 how an unblock reaches the other own devices: an all-false entry for 30 days; older blocking entries are ignored. |
 | 2026-12-11 | §2.7.5 what Lite does for its holder: standing, endorsing (after the relay takes it, then the `endorsement` note) and picking a `@@name`, with `rep_pow` when asked. Endorsement and name records checked against the `reputation` vectors. |
 | 2026-12-11 | §8 linking a new device: no longer a proposal. Two code forms (8 digits, QR link), the `link_request` / `link_grant` messages with `t`, the 4-emoji check and its table, no contact snapshot in the grant (it comes by §7.1), decline closes with `cancel`. Vectors `link`. |

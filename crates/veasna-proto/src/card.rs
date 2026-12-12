@@ -29,6 +29,9 @@ const V1_MAGIC: &[u8; 4] = b"ICC1";
 const V1_LABEL: &[u8] = b"ImCloud-ContactCard-v1\0";
 const V2_LABEL: &[u8] = b"ImCloud-ContactCard-v2\0";
 const TAG_HINT: u8 = 0x02;
+const TAG_RELAYS: u8 = 0x03;
+/// Most relays in a tag 0x03 hint.
+pub const MAX_RELAYS: usize = 2;
 
 /// Where one of the card's devices can be dialled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +41,57 @@ pub struct DeviceHint {
     pub relay: String,
     /// Public addresses only (§7.3).
     pub addrs: Vec<SocketAddr>,
+    /// Tag 0x03: the relays to dial it through, the home relay first; at most [`MAX_RELAYS`].
+    pub relays: Vec<String>,
+}
+
+impl DeviceHint {
+    /// The relays to dial the device through: tag 0x03's when present, else tag 0x02's.
+    pub fn relay_urls(&self) -> Vec<String> {
+        if self.relays.is_empty() {
+            (!self.relay.is_empty()).then(|| self.relay.clone()).into_iter().collect()
+        } else {
+            self.relays.clone()
+        }
+    }
+}
+
+/// `device_sign_pub(32) ‖ n(1) ‖ (len(1) ‖ url)×n` (§3.1, tag 0x03).
+fn relays_value(device: &PublicKey, relays: &[String]) -> Result<Vec<u8>> {
+    let mut v = device.to_vec();
+    let list: Vec<&String> = relays.iter().filter(|r| !r.is_empty()).take(MAX_RELAYS).collect();
+    v.push(list.len() as u8);
+    for r in list {
+        v.push(u8::try_from(r.len()).map_err(|_| Error::TooLarge)?);
+        v.extend_from_slice(r.as_bytes());
+    }
+    Ok(v)
+}
+
+fn parse_relays(v: &[u8]) -> Result<(PublicKey, Vec<String>)> {
+    let mut r = Reader { b: v, at: 0 };
+    let device = r.key()?;
+    let n = r.u8()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let l = r.u8()? as usize;
+        let url = core::str::from_utf8(r.take(l)?).map_err(|_| Error::Malformed("relay URL"))?;
+        if out.len() < MAX_RELAYS && !url.is_empty() {
+            out.push(url.to_string());
+        }
+    }
+    Ok((device, out))
+}
+
+/// Puts tag 0x03 relays on the hint of their device, making one when the card had none.
+fn take_relays(hints: &mut Vec<DeviceHint>, relays: Vec<(PublicKey, Vec<String>)>) {
+    for (device, list) in relays {
+        if let Some(h) = hints.iter_mut().find(|h| h.device_sign_pub == device) {
+            h.relays = list;
+        } else if hints.len() < MAX_HINTS {
+            hints.push(DeviceHint { device_sign_pub: device, relays: list, ..Default::default() });
+        }
+    }
 }
 
 /// A verified contact card.
@@ -243,6 +297,7 @@ fn parse_v1(b: &[u8], now_ms: i64) -> Result<Card> {
         return Err(Error::FromTheFuture);
     }
     let mut hints = Vec::new();
+    let mut relays = Vec::new();
     let mut e = Reader { b: ext, at: 0 };
     while !e.done() {
         let tag = e.u8()?;
@@ -254,8 +309,15 @@ fn parse_v1(b: &[u8], now_ms: i64) -> Result<Card> {
             && certs.iter().any(|c| c.device_sign_pub == h.device_sign_pub)
         {
             hints.push(h);
+        } else if tag == TAG_RELAYS
+            && relays.len() < MAX_HINTS
+            && let Ok((device, list)) = parse_relays(value)
+            && certs.iter().any(|c| c.device_sign_pub == device)
+        {
+            relays.push((device, list));
         }
     }
+    take_relays(&mut hints, relays);
     Ok(Card { version: 1, root_pub, issued_at_ms, name, certs, hints })
 }
 
@@ -273,7 +335,7 @@ fn v1_hint(v: &[u8]) -> Result<DeviceHint> {
             addrs.push(a);
         }
     }
-    Ok(DeviceHint { device_sign_pub, relay, addrs: public_addrs(&addrs, MAX_V1_ADDRS) })
+    Ok(DeviceHint { device_sign_pub, relay, addrs: public_addrs(&addrs, MAX_V1_ADDRS), relays: Vec::new() })
 }
 
 fn parse_v2(b: &[u8], now_ms: i64) -> Result<Card> {
@@ -314,6 +376,7 @@ fn parse_v2(b: &[u8], now_ms: i64) -> Result<Card> {
         return Err(Error::FromTheFuture);
     }
     let mut hints = Vec::new();
+    let mut relays = Vec::new();
     let mut x = Reader { b: ext, at: 0 };
     while !x.done() {
         let tag = x.u8()?;
@@ -323,9 +386,16 @@ fn parse_v2(b: &[u8], now_ms: i64) -> Result<Card> {
             && hints.is_empty()
             && let Ok((relay, addrs)) = v2_hint(value)
         {
-            hints.push(DeviceHint { device_sign_pub, relay, addrs });
+            hints.push(DeviceHint { device_sign_pub, relay, addrs, relays: Vec::new() });
+        } else if tag == TAG_RELAYS
+            && relays.is_empty()
+            && let Ok((device, list)) = parse_relays(value)
+            && device == device_sign_pub
+        {
+            relays.push((device, list));
         }
     }
+    take_relays(&mut hints, relays);
     Ok(Card { version: 2, root_pub, issued_at_ms, name, certs: vec![cert], hints })
 }
 
@@ -398,6 +468,12 @@ pub fn build_v1(
         ext.push(TAG_HINT);
         ext.extend_from_slice(&u16::try_from(v.len()).map_err(|_| Error::TooLarge)?.to_be_bytes());
         ext.extend_from_slice(&v);
+        if !h.relays.is_empty() {
+            let r = relays_value(&h.device_sign_pub, &h.relays)?;
+            ext.push(TAG_RELAYS);
+            ext.extend_from_slice(&u16::try_from(r.len()).map_err(|_| Error::TooLarge)?.to_be_bytes());
+            ext.extend_from_slice(&r);
+        }
     }
     let mut b = V1_MAGIC.to_vec();
     b.extend_from_slice(&root);
@@ -425,6 +501,19 @@ pub fn build_v2(
     keys: &DeviceKeys,
     relay: &str,
     addrs: &[SocketAddr],
+    card_issued_at_s: i64,
+) -> Result<Vec<u8>> {
+    build_v2_relays(name, cert, keys, relay, addrs, &[], card_issued_at_s)
+}
+
+/// [`build_v2`] that also names up to two relays in tag 0x03 (§3.1), the home relay first.
+pub fn build_v2_relays(
+    name: &str,
+    cert: &DeviceCert,
+    keys: &DeviceKeys,
+    relay: &str,
+    addrs: &[SocketAddr],
+    relays: &[String],
     card_issued_at_s: i64,
 ) -> Result<Vec<u8>> {
     check_name(name)?;
@@ -484,6 +573,12 @@ pub fn build_v2(
         ext.push(TAG_HINT);
         put_varint(&mut ext, v.len() as u64);
         ext.extend_from_slice(&v);
+    }
+    if relays.iter().any(|r| !r.is_empty()) {
+        let r = relays_value(&cert.device_sign_pub, relays)?;
+        ext.push(TAG_RELAYS);
+        put_varint(&mut ext, r.len() as u64);
+        ext.extend_from_slice(&r);
     }
     put_varint(&mut b, ext.len() as u64);
     b.extend_from_slice(&ext);

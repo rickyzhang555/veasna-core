@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Faster delivery: a device tells its relays it is online (and through which relay to dial it), and when a contact can't be reached it asks where they are online, its own relay first when relays share that with each other. Links and hints now name two relays, the home relay and a backup.
 - `veasna-ffi`: errors reach Kotlin and Swift as the exception's message (flat error), and the Kotlin bindings use Android's own cleaner (`android = true`).
 - `veasna-ffi`: the engine for phones, as one UniFFI object (`Messenger`) with the desktop app's calls (account, contacts, pairing codes, Jassica, linking devices, messages, files, read ticks, forwarding, profiles, reputation, search, block and unblock, settings) and an event listener. Kotlin and Swift bindings come from the built library (`cargo run -p veasna-ffi --bin uniffi-bindgen -- generate --library …`).
 - Fuzzing: `envelope_open`, `card_parse` and `frame_decode` each ran for an hour without a crash, so milestone M1 is done.

@@ -218,7 +218,7 @@ def varint(v):
         out += bytes([byte | 0x80])
 
 
-def card_v2(name, cert_raw, sign_seed, card_s, relay, addrs):
+def card_v2(name, cert_raw, sign_seed, card_s, relay, addrs, relays=()):
     issued = struct.unpack(">q", cert_raw[120:128])[0]
     expires = struct.unpack(">q", cert_raw[128:136])[0]
     d = expires - issued
@@ -236,6 +236,11 @@ def card_v2(name, cert_raw, sign_seed, card_s, relay, addrs):
     for ip, port in addrs:
         v += (b"\x04" if len(ip) == 4 else b"\x06") + ip + struct.pack(">H", port)
     ext = b"\x02" + varint(len(v)) + v
+    if relays:  # tag 0x03, device relays (§3.1)
+        r = cert_raw[48:80] + bytes([len(relays)])
+        for u in relays:
+            r += bytes([len(u.encode())]) + u.encode()
+        ext += b"\x03" + varint(len(r)) + r
     b += varint(len(ext)) + ext
     return b + ed_sign(sign_seed, b"ImCloud-ContactCard-v2\0" + b)
 
@@ -389,6 +394,13 @@ def main():
             "pass_sig": ed_sign(hkdf(b"imcloud-contact-pass-v1", a_root, ed_pub(b_root)), b"imcloud-mailbox-pass-v1\0" + bytes([0x5a]) * 32).hex(),
             "register_sig": ed_sign(a_sign, b"imcloud-relay-register-v1\0" + bytes([0x7e]) * 32 + bytes([0xc3]) * 32).hex(),
             "hello_v2_frame": (lambda b: (len(b).to_bytes(4, "big") + b).hex())(json.dumps({"t": "hello", "v": 2}, separators=(",", ":")).encode()),
+        },
+        "presence_lookup": {
+            "input": "bob looks up alice's mailbox with the pass she gave him (mailbox.pass_seed); at_ms T0",
+            "mailbox": mailbox(A).hex(),
+            "at_ms": T0,
+            "sig": ed_sign(hkdf(b"imcloud-contact-pass-v1", a_root, ed_pub(b_root)), b"imcloud-presence-lookup-v1\0" + mailbox(A) + be8(T0)).hex(),
+            "card_v2_relays_hex": card_v2("Alice", a_cert, a_sign, T0 // 1000, "https://relay.example.org/", [], ["https://relay.example.org/", "https://relay2.example.org/"]).hex(),
         },
         "frames": {
             "input": "compact JSON; the blob frame carries the empty-file blob above",

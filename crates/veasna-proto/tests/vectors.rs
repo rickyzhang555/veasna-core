@@ -358,6 +358,7 @@ fn card_vectors() {
         device_sign_pub: a.dev.sign_public(),
         relay: relay.into(),
         addrs: vec![addr, private],
+        relays: Vec::new(),
     };
 
     let v1 = card::build_v1("Alice", std::slice::from_ref(&ac), std::slice::from_ref(&hint), &a.dev, T0)
@@ -412,6 +413,40 @@ fn mailbox_passes_and_registration() {
     assert_eq!(mailbox::register_sig(&a.dev, &[0x7e; 32], &[0xc3; 32]).to_vec(), bytes(&m["register_sig"]));
     let hello = mailbox::encode_frame(&mailbox::Frame::Hello { v: 2 }).expect("frame");
     assert_eq!(hello, bytes(&m["hello_v2_frame"]));
+}
+
+#[test]
+fn presence_lookup_and_card_relays() {
+    use veasna_proto::{card, mailbox};
+    let v = v();
+    let (a, b) = (party(&v, "alice"), party(&v, "bob"));
+    let p = &v["presence_lookup"];
+    // Bob signs with the pass Alice gave him.
+    let seed = mailbox::pass_seed(&a.root, &b.root.public());
+    let tag = h32(&p["mailbox"]);
+    assert_eq!(tag, veasna_proto::identity::mailbox_tag(&a.root.public()));
+    let at = p["at_ms"].as_u64().expect("at_ms");
+    assert_eq!(mailbox::presence_lookup_sig(&seed, &tag, at).to_vec(), bytes(&p["sig"]));
+
+    // A v2 card naming two relays (tag 0x03) beside the one in tag 0x02.
+    let (_, _, ac, _) = certs(&v);
+    let two = vec!["https://relay.example.org/".to_string(), "https://relay2.example.org/".to_string()];
+    let raw = card::build_v2_relays("Alice", &ac, &a.dev, &two[0], &[], &two, T0 / 1000).expect("builds");
+    assert_eq!(hex::encode(&raw), p["card_v2_relays_hex"]);
+    let c = card::parse(&raw, T0).expect("valid");
+    assert_eq!(c.hints.len(), 1);
+    assert_eq!(c.hints[0].relay, two[0]);
+    assert_eq!(c.hints[0].relay_urls(), two);
+    // A v1 card carries them too, and readers without tag 0x03 still see tag 0x02's relay.
+    let hint = card::DeviceHint {
+        device_sign_pub: a.dev.sign_public(),
+        relay: two[0].clone(),
+        addrs: Vec::new(),
+        relays: two.clone(),
+    };
+    let v1 = card::build_v1("Alice", std::slice::from_ref(&ac), std::slice::from_ref(&hint), &a.dev, T0)
+        .expect("builds");
+    assert_eq!(card::parse(&v1, T0).expect("valid").hints, vec![hint]);
 }
 
 #[test]

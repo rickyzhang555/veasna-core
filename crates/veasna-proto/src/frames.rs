@@ -25,6 +25,8 @@ pub const MAX_NEED_BLOBS: usize = 64;
 pub const MAX_FETCH_BLOBS: usize = 32;
 /// Addresses in one `hint`.
 pub const MAX_HINT_ADDRS: usize = 6;
+/// Relays in one `hint`.
+pub const MAX_HINT_RELAYS: usize = 2;
 /// Size of a frame header.
 pub const HEADER: usize = 5;
 
@@ -33,9 +35,24 @@ pub const HEADER: usize = 5;
 pub struct Hint {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay: String,
+    /// At most [`MAX_HINT_RELAYS`]: the home relay first, then the second relay the device keeps
+    /// a mailbox session on. Readers take it in place of `relay` when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
     /// `"ip:port"` strings, at most [`MAX_HINT_ADDRS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<String>,
+}
+
+impl Hint {
+    /// The relays to dial the device through: `relays` when present, else `relay` (§6.2).
+    pub fn relay_urls(&self) -> Vec<&str> {
+        if self.relays.is_empty() {
+            (!self.relay.is_empty()).then_some(self.relay.as_str()).into_iter().collect()
+        } else {
+            self.relays.iter().take(MAX_HINT_RELAYS).map(String::as_str).filter(|r| !r.is_empty()).collect()
+        }
+    }
 }
 
 /// One chat in an own-device sync offer. PROTOCOL §7.2.
