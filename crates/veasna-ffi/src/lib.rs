@@ -142,6 +142,8 @@ pub struct Messenger {
     app_name: String,
     device_name: String,
     relay_list_urls: Vec<String>,
+    /// The task-lease rank until the app says otherwise: 4 (a phone), 2 on a desktop build.
+    lease_rank: u8,
     node: Mutex<Option<Arc<Node>>>,
     key: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
     listener: std::sync::Mutex<Option<Arc<dyn Listener>>>,
@@ -184,6 +186,7 @@ impl Messenger {
             mailboxes: s.mailbox_addrs(),
             device_name: self.device_name.clone(),
             relay_list_urls: self.relay_list_urls.clone(),
+            lease_rank: Some(self.lease_rank),
         })
     }
 
@@ -316,6 +319,7 @@ impl Messenger {
             data,
             app_name,
             device_name,
+            lease_rank: if cfg!(any(target_os = "android", target_os = "ios")) { 4 } else { 2 },
             relay_list_urls: relay_list_urls
                 .split(',')
                 .map(str::trim)
@@ -899,6 +903,88 @@ impl Messenger {
     pub async fn pick_name(&self, name: String) -> Res<String> {
         let node = self.node().await?;
         node.pick_name(&name).await.map_err(rep_error)
+    }
+
+    /// A person's `@@name` certificate (yours with an empty `root_hex`), if this device holds it.
+    pub async fn name_cert(&self, root_hex: String) -> Res<Option<NameCertView>> {
+        let node = self.node().await?;
+        let c = node.core();
+        let root = if root_hex.is_empty() { c.root() } else { root_of(&root_hex)? };
+        Ok(c.name_view(&root).map_err(plain)?.map(NameCertView::from))
+    }
+
+    /// Searches the member directory: an exact `@@name`, or (Trusted and above) a name prefix or
+    /// display name of at least 3 characters. At most 20 people.
+    pub async fn dir_search(&self, q: String) -> Res<Vec<DirEntryView>> {
+        let node = self.node().await?;
+        let found = node.dir_search(&q).await.map_err(rep_error)?;
+        let c = node.core();
+        Ok(found
+            .into_iter()
+            .map(|e| {
+                let in_contacts = root_of(&e.root).ok().is_some_and(|r| c.is_approved(&r).unwrap_or(false));
+                DirEntryView {
+                    root_hex: e.root,
+                    name: e.name.trim_start_matches("@@").to_string(),
+                    level: e.level,
+                    display: e.display,
+                    thumb_sha: e.thumb,
+                    in_contacts,
+                }
+            })
+            .collect())
+    }
+
+    /// A directory thumbnail (WebP) by the hash in a search result.
+    pub async fn dir_thumb(&self, thumb_sha: String) -> Res<Option<Picture>> {
+        if thumb_sha.is_empty() {
+            return Ok(None);
+        }
+        let node = self.node().await?;
+        Ok(node
+            .dir_thumb(&thumb_sha)
+            .await
+            .ok()
+            .map(|b| Picture { mime_type: "image/webp".into(), bytes: b }))
+    }
+
+    pub async fn dir_settings(&self) -> Res<DirSettingsView> {
+        let node = self.node().await?;
+        let s = node.core().dir_settings().map_err(plain)?;
+        Ok(DirSettingsView { by_display: s.by_display, photo: s.photo })
+    }
+
+    /// How you appear in the member directory. `webp`: a 128×128 WebP of at most 16 KiB the app
+    /// made, empty to keep the current one; `remove_photo` takes it out.
+    pub async fn set_dir_profile(
+        &self,
+        by_display: bool,
+        webp: Vec<u8>,
+        remove_photo: bool,
+    ) -> Res<DirSettingsView> {
+        let node = self.node().await?;
+        let photo = if remove_photo {
+            Some(Vec::new())
+        } else if webp.is_empty() {
+            None
+        } else {
+            Some(webp)
+        };
+        let s = node.core().set_dir_profile(by_display, photo, now()).map_err(plain)?;
+        let n = node.clone();
+        tokio::spawn(async move {
+            if let Err(e) = n.rep_upkeep(false).await {
+                tracing::debug!("directory profile: {e}");
+            }
+        });
+        Ok(DirSettingsView { by_display: s.by_display, photo: s.photo })
+    }
+
+    /// The task-lease rank of this device (§2.7.5): 3 for a phone on Wi-Fi and charging, 4 for
+    /// any other phone, 2 for a desktop, 1 for an always-on desktop.
+    pub async fn set_lease_rank(&self, rank: u8) -> Res<()> {
+        self.node().await?.set_lease_rank(rank);
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------

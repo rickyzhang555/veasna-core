@@ -5,7 +5,7 @@ use crate::{Core, Error, Event, Result, key32};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use veasna_proto::blob;
-use veasna_proto::body::{BlobRef, Body, Profile, RepNote};
+use veasna_proto::body::{BlobRef, Body, Profile};
 use veasna_proto::envelope::Kind;
 use veasna_proto::honour::{self, HonourCert};
 use veasna_proto::identity::{self, PublicKey, dm_conv_uid};
@@ -219,9 +219,13 @@ impl Core {
         let p = Profile { display_name: name.into(), avatar, updated_ms: now_ms.max(old.updated_ms + 1) };
         self.put_profile(&self.root(), &p)?;
         self.store.set_meta("name", name.as_bytes())?;
+        let renamed = self.name != name;
         self.name = name.into();
         for root in self.approved_roots()? {
             self.send_profile(&root, now_ms)?;
+        }
+        if renamed {
+            self.dir_name_changed(now_ms)?;
         }
         Ok(p)
     }
@@ -407,7 +411,7 @@ impl Core {
     // Score stamps (§2.7)
 
     /// The endpoint keys of the relays in the current signed list: the only stamp signers.
-    fn stamp_signers(&self, now_ms: i64) -> Result<Vec<PublicKey>> {
+    pub(crate) fn stamp_signers(&self, now_ms: i64) -> Result<Vec<PublicKey>> {
         Ok(self
             .relay_list(now_ms)?
             .map(|l| {
@@ -469,11 +473,13 @@ impl Core {
 
     /// A person's reputation, while their stamp is valid and its relay is still listed.
     pub fn reputation(&self, root: &PublicKey, now_ms: i64) -> Result<Option<Reputation>> {
-        Ok(self.stamp_of(root, now_ms)?.map(|s| Reputation {
+        let Some(s) = self.stamp_of(root, now_ms)? else { return Ok(None) };
+        let username = self.shown_name(root, &s.name, s.witnesses)?;
+        Ok(Some(s).map(|s| Reputation {
             score: s.score,
             level: s.level,
             level_name: rep::level_name(s.level).into(),
-            username: s.name,
+            username,
             witnesses: s.witnesses,
             issued_at_ms: s.issued_at_ms as i64,
             expires_at_ms: s.expires_at_ms as i64,
@@ -481,8 +487,7 @@ impl Core {
     }
 
     pub(crate) fn send_rep(&mut self, to: &PublicKey, now_ms: i64) -> Result<()> {
-        if let Some(s) = self.stamp_of(&self.root(), now_ms)? {
-            let note = RepNote { stamp: hex::encode(&s.raw), ..RepNote::default() };
+        if let Some(note) = self.rep_note(now_ms)? {
             self.send(to, Kind::Edit, &Body::note(|b| b.rep = Some(note)), false, now_ms)?;
         }
         Ok(())

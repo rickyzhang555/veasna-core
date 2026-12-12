@@ -310,6 +310,53 @@ impl From<veasna_core::EndorseState> for EndorseView {
     }
 }
 
+/// A `@@name` certificate and how many people vouch for it (PROTOCOL §2.7.3).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NameCertView {
+    pub name: String,
+    pub registrar_hex: String,
+    pub issued_ms: i64,
+    /// Witnesses besides the registrar.
+    pub witnesses: u32,
+    /// The name may be shown (at least one witness besides the registrar).
+    pub shown: bool,
+    /// The `.veasna-cert` file text, to save or share.
+    pub file: String,
+}
+
+impl From<veasna_core::NameView> for NameCertView {
+    fn from(v: veasna_core::NameView) -> Self {
+        let others = v.witnesses.iter().filter(|w| w.witness != v.cert.registrar).count();
+        Self {
+            name: v.cert.name.clone(),
+            registrar_hex: hex::encode(v.cert.registrar),
+            issued_ms: v.cert.issued_at_ms as i64,
+            witnesses: others as u32,
+            shown: v.shown(),
+            file: v.file(),
+        }
+    }
+}
+
+/// One person found in the member directory (PROTOCOL §2.7.5).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DirEntryView {
+    pub root_hex: String,
+    /// Without the `@@`.
+    pub name: String,
+    pub level: u8,
+    pub display: String,
+    /// For `dir_thumb`; empty when they have no public photo.
+    pub thumb_sha: String,
+    pub in_contacts: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DirSettingsView {
+    pub by_display: bool,
+    pub photo: bool,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct StandingView {
     pub score: u32,

@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Reputation, the rest (§2.7.3, §2.7.5): `@@name` certificates and their witnesses are kept and passed on, a name shows only once someone besides the registrar vouches for it, Verified members witness their contacts' names, the member directory can be searched (`Node::dir_search`, `dir_thumb`) and joined (`Core::set_dir_profile`), and one device per account holds the task lease and resends its evidence once a day. `veasna-ffi`: `name_cert` (with the `.veasna-cert` file), `dir_search`, `dir_thumb`, `dir_settings`, `set_dir_profile`, `set_lease_rank`.
 - Faster delivery: a device tells its relays it is online (and through which relay to dial it), and when a contact can't be reached it asks where they are online, its own relay first when relays share that with each other. Links and hints now name two relays, the home relay and a backup.
 - `veasna-ffi`: errors reach Kotlin and Swift as the exception's message (flat error), and the Kotlin bindings use Android's own cleaner (`android = true`).
 - `veasna-ffi`: the engine for phones, as one UniFFI object (`Messenger`) with the desktop app's calls (account, contacts, pairing codes, Jassica, linking devices, messages, files, read ticks, forwarding, profiles, reputation, search, block and unblock, settings) and an event listener. Kotlin and Swift bindings come from the built library (`cargo run -p veasna-ffi --bin uniffi-bindgen -- generate --library …`).

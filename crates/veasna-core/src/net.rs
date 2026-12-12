@@ -54,6 +54,9 @@ pub struct NetConfig {
     /// This device's name in plain words ("Lite on the command line"), shown to contacts in
     /// delivery reports (§4.5). Never an address. Empty: no name.
     pub device_name: String,
+    /// This device's rank in the identity's task lease (§2.7.5): 1 always-on desktop, 2 desktop,
+    /// 3 phone on Wi-Fi and charging, 4 other phone. `None`: take only a free lease.
+    pub lease_rank: Option<u8>,
 }
 
 /// An open connection a device made to us, and the addresses it came from.
@@ -85,6 +88,8 @@ pub struct Node {
     mail_busy: std::sync::atomic::AtomicBool,
     app: String,
     device_name: String,
+    /// The task-lease rank (§2.7.5), 0 = none. Phones change it as they charge or leave Wi-Fi.
+    lease_rank: std::sync::atomic::AtomicU8,
 }
 
 /// Why a network step failed. Delivery failures are retried; they never reach the UI as errors.
@@ -257,6 +262,7 @@ impl Node {
             presence: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
             device_name: cfg.device_name,
+            lease_rank: std::sync::atomic::AtomicU8::new(cfg.lease_rank.unwrap_or(0)),
         });
         let list: Vec<_> = own_mailboxes.iter().map(|(_, _, m)| m.clone()).collect();
         node.core().set_own_mailboxes(&list, now_ms()).map_err(|e| NetError::Bind(e.to_string()))?;
@@ -1183,17 +1189,229 @@ impl Node {
     /// 6 hours (stamps are re-signed after 7 days and last 30).
     async fn reputation_loop(self: Arc<Self>) {
         tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut round: u64 = 0;
         loop {
-            let mut people = vec![self.core().root()];
-            people.extend(self.core().approved_roots().unwrap_or_default());
-            for p in people {
-                if let Err(e) = self.refresh_reputation(&p).await {
-                    tracing::debug!("reputation of {}: {e}", hex::encode(&p[..4]));
+            // Stamps and badges every 6 hours; names, witnesses, the lease and waiting records
+            // every hour.
+            if round.is_multiple_of(6) {
+                let mut people = vec![self.core().root()];
+                people.extend(self.core().approved_roots().unwrap_or_default());
+                for p in people {
+                    if let Err(e) = self.refresh_reputation(&p).await {
+                        tracing::debug!("reputation of {}: {e}", hex::encode(&p[..4]));
+                    }
                 }
             }
+            if let Err(e) = self.rep_upkeep(round.is_multiple_of(24)).await {
+                tracing::debug!("reputation upkeep: {e}");
+            }
+            round += 1;
             self.kick();
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
+    }
+
+    /// Our name certificate and its witnesses from the relays, witnesses we owe contacts, the
+    /// records waiting for a relay, and the task lease with its daily `recalc` (§2.7.3, §2.7.5).
+    pub async fn rep_upkeep(&self, names: bool) -> NetResult<()> {
+        let me = self.core().root();
+        if names {
+            let relays = self.rep_relays();
+            for (url, id) in relays {
+                match self.ask_name_cert(&url, &id, &me).await {
+                    Ok(Some((cert, witnesses))) => {
+                        if self.core().keep_name(&me, &cert, &witnesses, now_ms()).unwrap_or(false) {
+                            let _ = self.core().rep_changed(now_ms());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::debug!("name certificate from {url}: {e}"),
+                }
+            }
+        }
+        if let Ok(n) = self.core().witness_due(now_ms())
+            && n > 0
+        {
+            tracing::debug!("witnessed {n} contact name(s)");
+            self.kick();
+        }
+        let pending = self.core().rep_pending().unwrap_or_default();
+        let rank = self.lease_rank.load(std::sync::atomic::Ordering::Relaxed);
+        let lease = rank > 0 || !pending.is_empty();
+        if !lease {
+            return Ok(());
+        }
+        let mut s = self.rep_session_mine().await?;
+        if !pending.is_empty() {
+            let r = self
+                .rep_write(&mut s, &mailbox::Frame::RepSubmit { recs: pending.clone(), recalc: false })
+                .await;
+            match r {
+                Ok(mailbox::Frame::RepResults { results }) => {
+                    // Try again later only what the relay was too busy for.
+                    let done: Vec<_> = pending
+                        .iter()
+                        .zip(results.iter().map(String::as_str).chain(std::iter::repeat("")))
+                        .filter(|(_, r)| !matches!(*r, "busy" | "rate_limited" | ""))
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    let _ = self.core().rep_submitted(&done);
+                }
+                Ok(other) => tracing::debug!("rep_submit: {other:?}"),
+                Err(e) => tracing::debug!("rep_submit: {e}"),
+            }
+        }
+        if rank > 0 {
+            s.write(&mailbox::Frame::RepLease { rank }).await?;
+            let mine = loop {
+                match s.read().await? {
+                    mailbox::Frame::RepLeaseOk { mine, .. } => break mine,
+                    mailbox::Frame::Error { code, .. } => {
+                        tracing::debug!("rep_lease: {code}");
+                        break false;
+                    }
+                    _ => {}
+                }
+            };
+            let last: i64 = self.core().store_meta_i64("rep_recalc_ms").unwrap_or(0);
+            if mine && now_ms() - last > 23 * 3600 * 1000 {
+                let recs = self.core().evidence().unwrap_or_default();
+                if !recs.is_empty() {
+                    match self.rep_write(&mut s, &mailbox::Frame::RepSubmit { recs, recalc: true }).await {
+                        Ok(mailbox::Frame::RepResults { .. }) => {
+                            let _ = self.core().set_store_meta_i64("rep_recalc_ms", now_ms());
+                        }
+                        Ok(other) => tracing::debug!("recalc: {other:?}"),
+                        Err(e) => tracing::debug!("recalc: {e}"),
+                    }
+                }
+            }
+        }
+        s.close();
+        Ok(())
+    }
+
+    /// This device's task-lease rank (§2.7.5): 1 always-on desktop, 2 desktop, 3 phone on Wi-Fi
+    /// and charging, 4 other phone; 0 takes no lease.
+    pub fn set_lease_rank(&self, rank: u8) {
+        self.lease_rank.store(rank.min(4), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The listed relays that keep reputation: `(url, endpoint id)`.
+    fn rep_relays(&self) -> Vec<(RelayUrl, PublicKey)> {
+        let Some(list) = self.core().relay_list(now_ms()).ok().flatten() else { return Vec::new() };
+        list.relays.iter().filter(|r| r.has("reputation")).filter_map(|r| relay_target(r).ok()).collect()
+    }
+
+    /// A person's name certificate and witnesses at one relay.
+    async fn ask_name_cert(
+        &self,
+        url: &RelayUrl,
+        id: &PublicKey,
+        root: &PublicKey,
+    ) -> NetResult<Option<(String, Vec<String>)>> {
+        let mut s = self.relay_session_for(url, id, mailbox::MAILBOX_VERSION, "reputation").await?;
+        s.write(&mailbox::Frame::RepCert { root: hex::encode(root) }).await?;
+        let r = loop {
+            match s.read().await? {
+                mailbox::Frame::RepCertOk { cert, witnesses } => {
+                    break Ok((!cert.is_empty()).then_some((cert, witnesses)));
+                }
+                mailbox::Frame::Error { code, message } => {
+                    break Err(NetError::Refused(format!("{code}: {message}")));
+                }
+                _ => {}
+            }
+        };
+        s.close();
+        r
+    }
+
+    /// Searches the member directory (§2.7.5): an exact `@@name` (anyone), and a search by name
+    /// prefix or display name (Trusted and above, at least 3 characters).
+    pub async fn dir_search(&self, q: &str) -> NetResult<Vec<mailbox::DirEntry>> {
+        let q = q.trim();
+        let bare = q.trim_start_matches("@@");
+        let mut last = NetError::Refused("no relay in the list keeps reputation".into());
+        for (url, id) in self.rep_relays() {
+            let r: NetResult<Vec<mailbox::DirEntry>> = async {
+                let mut s = self.relay_session_for(&url, &id, mailbox::MAILBOX_VERSION, "reputation").await?;
+                let mut out: Vec<mailbox::DirEntry> = Vec::new();
+                let mut asks = Vec::new();
+                if !bare.is_empty() && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    asks.push(mailbox::Frame::RepLookup { name: format!("@@{}", bare.to_ascii_lowercase()) });
+                }
+                if q.chars().count() >= 3 {
+                    asks.push(mailbox::Frame::RepSearch { q: q.to_string() });
+                }
+                for ask in asks {
+                    s.write(&ask).await?;
+                    loop {
+                        match s.read().await? {
+                            mailbox::Frame::RepDir { results } => {
+                                for r in results {
+                                    if !out.iter().any(|o| o.root == r.root) {
+                                        out.push(r);
+                                    }
+                                }
+                                break;
+                            }
+                            mailbox::Frame::Error { code, message }
+                                if code == "busy" || code == "rate_limited" =>
+                            {
+                                return Err(NetError::Refused(format!("{code}: {message}")));
+                            }
+                            mailbox::Frame::Error { .. } => break,
+                            _ => {}
+                        }
+                    }
+                }
+                s.close();
+                out.truncate(20);
+                Ok(out)
+            }
+            .await;
+            match r {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// A public directory thumbnail by its SHA-256 (checked).
+    pub async fn dir_thumb(&self, sha_hex: &str) -> NetResult<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        let mut want = [0u8; 32];
+        hex::decode_to_slice(sha_hex, &mut want).map_err(|_| NetError::Protocol("thumbnail hash".into()))?;
+        let mut last = NetError::Refused("no relay in the list keeps reputation".into());
+        for (url, id) in self.rep_relays() {
+            let r: NetResult<Vec<u8>> = async {
+                let mut s = self.relay_session_for(&url, &id, mailbox::MAILBOX_VERSION, "reputation").await?;
+                s.write(&mailbox::Frame::RepThumb { sha: sha_hex.to_string() }).await?;
+                let data = loop {
+                    match s.read().await? {
+                        mailbox::Frame::RepThumbOk { data } => break data,
+                        mailbox::Frame::Error { code, message } => {
+                            return Err(NetError::Refused(format!("{code}: {message}")));
+                        }
+                        _ => {}
+                    }
+                };
+                s.close();
+                let b = hex::decode(&data).map_err(|_| NetError::Protocol("thumbnail hex".into()))?;
+                if b.len() > veasna_proto::rep::MAX_THUMB || <[u8; 32]>::from(Sha256::digest(&b)) != want {
+                    return Err(NetError::Protocol("thumbnail doesn't match".into()));
+                }
+                Ok(b)
+            }
+            .await;
+            match r {
+                Ok(b) => return Ok(b),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2269,7 +2487,13 @@ impl Node {
         let mut s = self.rep_session_mine().await?;
         s.write(&mailbox::Frame::RepStanding { root: String::new() }).await?;
         let r = match s.read().await? {
-            mailbox::Frame::RepStandingOk { standing } => Ok(standing),
+            mailbox::Frame::RepStandingOk { standing } => {
+                if let Some(cert) = &standing.name_cert {
+                    let me = self.core().root();
+                    let _ = self.core().keep_name(&me, cert, &standing.witnesses, now_ms());
+                }
+                Ok(standing)
+            }
             mailbox::Frame::Error { code, message } => Err(NetError::Refused(format!("{code}: {message}"))),
             other => Err(NetError::Protocol(format!("expected rep_standing_ok, got {other:?}"))),
         };
@@ -2366,6 +2590,7 @@ impl Node {
         if nc.holder != me || nc.name != name {
             return Err(NetError::Protocol("the relay sent a name certificate for someone else".into()));
         }
+        let _ = self.core().keep_name(&me, &cert, &[], now_ms());
         // The new stamp carries the name: fetch it and pass it on.
         if self.refresh_reputation(&me).await.is_ok() {
             let _ = self.core().rep_changed(now_ms());

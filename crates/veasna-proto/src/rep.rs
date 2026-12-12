@@ -275,6 +275,140 @@ impl NameCert {
     }
 }
 
+pub const WITNESS_MAGIC: &[u8] = b"veasna-name-witness-v1";
+pub const DIRPROFILE_MAGIC: &[u8] = b"veasna-dirprofile-v1";
+/// Largest public directory thumbnail (§2.7.5).
+pub const MAX_THUMB: usize = 16 * 1024;
+
+/// A checked name witness (§2.7.2): someone vouching that a name certificate is real.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameWitness {
+    /// SHA-256 of the whole name certificate.
+    pub cert_sha: [u8; 32],
+    /// A relay, an issuer key or a Verified member's root.
+    pub witness: PublicKey,
+    pub witnessed_at_ms: u64,
+    pub raw: Vec<u8>,
+}
+
+impl NameWitness {
+    const LEN: usize = 22 + 32 + 32 + 8 + 64;
+
+    /// This account's root witnesses a contact's name certificate (only the owner's keys and
+    /// Verified members do this; §2.7.3).
+    pub fn sign(root: &RootKey, cert_raw: &[u8], witnessed_at_ms: u64) -> Self {
+        use sha2::{Digest, Sha256};
+        let cert_sha: [u8; 32] = Sha256::digest(cert_raw).into();
+        let mut b = WITNESS_MAGIC.to_vec();
+        b.extend_from_slice(&cert_sha);
+        b.extend_from_slice(&root.public());
+        b.extend_from_slice(&witnessed_at_ms.to_be_bytes());
+        let sig = root.sign(&b);
+        b.extend_from_slice(&sig);
+        Self { cert_sha, witness: root.public(), witnessed_at_ms, raw: b }
+    }
+
+    pub fn verify(b: &[u8]) -> Result<Self> {
+        let m = WITNESS_MAGIC.len();
+        if b.len() != Self::LEN {
+            return Err(Error::WrongLength);
+        }
+        if &b[..m] != WITNESS_MAGIC {
+            return Err(Error::WrongMagic);
+        }
+        let cert_sha: [u8; 32] = arr(b, m);
+        let witness: PublicKey = arr(b, m + 32);
+        let witnessed_at_ms = u64_at(b, m + 64);
+        verify_strict(&witness, &b[..m + 72], &arr(b, m + 72))?;
+        Ok(Self { cert_sha, witness, witnessed_at_ms, raw: b.to_vec() })
+    }
+
+    /// True when this witnesses exactly `cert_raw`.
+    pub fn is_for(&self, cert_raw: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        self.cert_sha == <[u8; 32]>::from(Sha256::digest(cert_raw))
+    }
+}
+
+/// A checked directory profile (§2.7.2): how the holder appears in the member directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirProfile {
+    pub holder: PublicKey,
+    /// Bit 0: find me by display name.
+    pub flags: u8,
+    pub display: String,
+    /// SHA-256 of the public thumbnail; all zero when there is none.
+    pub thumb_sha: [u8; 32],
+    pub issued_at_ms: u64,
+    pub raw: Vec<u8>,
+}
+
+impl DirProfile {
+    pub fn sign(
+        root: &RootKey,
+        flags: u8,
+        display: &str,
+        thumb_sha: [u8; 32],
+        issued_at_ms: u64,
+    ) -> Result<Self> {
+        if display.len() > 64 {
+            return Err(Error::Malformed("display name over 64 bytes"));
+        }
+        let mut b = DIRPROFILE_MAGIC.to_vec();
+        b.extend_from_slice(&root.public());
+        b.push(flags);
+        b.extend_from_slice(&text(display)?);
+        b.extend_from_slice(&thumb_sha);
+        b.extend_from_slice(&issued_at_ms.to_be_bytes());
+        let sig = root.sign(&b);
+        b.extend_from_slice(&sig);
+        Self::verify(&b)
+    }
+
+    pub fn verify(b: &[u8]) -> Result<Self> {
+        let m = DIRPROFILE_MAGIC.len();
+        if b.len() < m + 34 {
+            return Err(Error::WrongLength);
+        }
+        if &b[..m] != DIRPROFILE_MAGIC {
+            return Err(Error::WrongMagic);
+        }
+        let holder: PublicKey = arr(b, m);
+        let flags = b[m + 32];
+        let len = b[m + 33] as usize;
+        let after = m + 34 + len;
+        if len > 64 || b.len() != after + 32 + 8 + 64 {
+            return Err(Error::WrongLength);
+        }
+        let display =
+            std::str::from_utf8(&b[m + 34..after]).map_err(|_| Error::Malformed("display name"))?.to_string();
+        let thumb_sha: [u8; 32] = arr(b, after);
+        let issued_at_ms = u64_at(b, after + 32);
+        verify_strict(&holder, &b[..after + 40], &arr(b, after + 40))?;
+        Ok(Self { holder, flags, display, thumb_sha, issued_at_ms, raw: b.to_vec() })
+    }
+}
+
+/// The `.veasna-cert` file (§2.7.3): a name certificate and its witnesses, armored like §2.6.
+pub fn armor_name_cert(cert_raw: &[u8], witnesses: &[Vec<u8>]) -> String {
+    use base64::Engine as _;
+    let block = |label: &str, raw: &[u8]| {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let mut s = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            s.push_str(&String::from_utf8_lossy(chunk));
+            s.push('\n');
+        }
+        s.push_str(&format!("-----END {label}-----\n"));
+        s
+    };
+    let mut out = block("VEASNA NAME CERTIFICATE", cert_raw);
+    for w in witnesses {
+        out.push_str(&block("VEASNA NAME WITNESS", w));
+    }
+    out
+}
+
 /// A nonce for `rep_pow`: `SHA-256(POW_DOMAIN ‖ challenge ‖ nonce)` starts with `bits` zero bits.
 pub fn pow_nonce(challenge: &[u8; 32], bits: u32) -> Vec<u8> {
     use sha2::{Digest, Sha256};

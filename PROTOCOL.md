@@ -421,7 +421,24 @@ mailbox (preferring one of its own mailbox relays), and does `rep_pow` when the 
   names itself and the name it asked for, fetches its new stamp, and sends a `rep` note to every
   approved contact.
 
-Not yet in Lite: witnessing contacts' names, the directory, `recalc` and the task lease.
+- **Names and witnesses:** about daily it asks every listed `reputation` relay for its own
+  certificate (`rep_cert`) and keeps the union of the valid witnesses. It keeps a contact's name
+  cert and witnesses from their `rep` note when a listed relay or an issuer key signed it, and
+  shows a name only with a witness besides the registrar. Its own `rep` notes carry `name` and
+  `witnesses`. A `confirm` is kept when it is the sender's witness of its own current cert, and
+  handed in with `rep_submit`.
+- **Witnessing:** when its root is an issuer key or holds a Verified badge, it witnesses each
+  approved contact's cert once, after both have written in the direct chat, and sends the witness
+  as `confirm`.
+- **Directory:** `rep_lookup` for an exact `@@name` and `rep_search` (≥ 3 characters), merged, at
+  most 20; thumbnails from `rep_thumb` are checked against their hash. Its own directory profile
+  is opt-in: signed again when the display name changes, and handed in with `rep_submit` with the
+  thumbnail the app made in `extra`.
+- **Task lease and `recalc`:** every hour it renews `rep_lease` with its rank (phones 4, or 3 when
+  the app says it is on Wi-Fi and charging; desktops 2; `veasna-cli` 1). While it holds the lease
+  it sends all its evidence with `rep_submit` `recalc: true` about once a day (endorsements
+  received, badges, name cert and witnesses, directory profile). Records waiting for a relay go
+  out in batches of at most 64; ones the relay was too busy for are tried again.
 
 Vectors: `reputation` (test owner seed `0x55`×32, so tests trust that key instead of the real one).
 
@@ -1223,6 +1240,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-12 | §2.7.5 Lite now keeps name certs and witnesses, witnesses contacts' names (Verified and issuer keys), searches the member directory, hands in its directory profile, holds the task lease and recalculates. Vectors `witness_bob`, `dir_profile` checked from Rust. |
 | 2026-12-12 | §9.6 presence: announce in own mailbox sessions (with `home`), look a contact up with their pass, own home relay first when it offers `presence_mesh`; §6.2 `hint.relays` and §3.1 card tag `0x03` carry two relays (home + second); §6.4 a failed dial asks presence. From veasna-relay's "Presence mesh" (ImCloud nokor #36, #37). Vector `presence_lookup`. |
 | 2026-12-12 | §7.1 how an unblock reaches the other own devices: an all-false entry for 30 days; older blocking entries are ignored. |
 | 2026-12-11 | §2.7.5 what Lite does for its holder: standing, endorsing (after the relay takes it, then the `endorsement` note) and picking a `@@name`, with `rep_pow` when asked. Endorsement and name records checked against the `reputation` vectors. |

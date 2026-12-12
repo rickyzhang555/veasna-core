@@ -183,6 +183,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 relays,
                 bind: Some(([0, 0, 0, 0], port).into()),
                 app: format!("veasna-cli {}", env!("CARGO_PKG_VERSION")),
+                lease_rank: Some(1),
                 beacon: !no_beacon,
                 mailboxes: mailboxes
                     .iter()

@@ -11,9 +11,11 @@ mod endorse;
 mod error;
 mod history;
 pub mod loopback;
+mod names;
 pub mod net;
 mod own;
 mod people;
+pub use names::{DirSettings, NameView};
 pub mod relays;
 mod store;
 
@@ -882,11 +884,9 @@ impl Core {
                 return self.take_endorsement(&sender, n, now_ms);
             }
             if let Some(r) = &body.rep {
-                // A stamp about the sender only, from a relay in our current list.
-                return Ok(match self.keep_stamp(&r.stamp, Some(&sender), now_ms) {
-                    Ok(true) => Event::BadgesChanged { root_hex: hex::encode(sender) },
-                    _ => Event::Ignored,
-                });
+                // A stamp about the sender only, from a relay in our current list; their name
+                // certificate and witnesses; a witness of our own name by them.
+                return self.take_rep(&sender, r, now_ms);
             }
             return Ok(Event::Ignored);
         }
@@ -1477,6 +1477,20 @@ impl Core {
     /// The device keys and certificate a mailbox registration needs.
     pub fn register_sig(&self, relay_id: &PublicKey, challenge: &[u8; 32]) -> [u8; 64] {
         mailbox::register_sig(&self.dev, relay_id, challenge)
+    }
+
+    /// A number kept in the store's meta table (0 when unset).
+    pub fn store_meta_i64(&self, k: &str) -> Result<i64> {
+        Ok(self
+            .store
+            .meta(k)?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map(i64::from_be_bytes)
+            .unwrap_or(0))
+    }
+
+    pub fn set_store_meta_i64(&self, k: &str, v: i64) -> Result<()> {
+        self.store.set_meta(k, &v.to_be_bytes())
     }
 
     pub(crate) fn approved_roots(&self) -> Result<Vec<PublicKey>> {
