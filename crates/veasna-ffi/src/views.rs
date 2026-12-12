@@ -59,6 +59,7 @@ impl UiEvent {
             Event::BadgesChanged { root_hex } => Self::simple("badges", &root_hex),
             Event::ContactsChanged | Event::HistoryAdded { .. } => Self::simple("refresh", ""),
             Event::DevicesChanged { root_hex } => Self::simple("devices", &root_hex),
+            Event::GroupChanged { group_hex } => Self::simple("group", &group_hex),
             Event::Duplicate | Event::Ignored | Event::RelaysChanged => return None,
         })
     }
@@ -107,6 +108,49 @@ pub struct MessageView {
     pub voice: Option<VoiceView>,
     /// Played: by the contact (our message) or by us on any device (theirs).
     pub listened: bool,
+    /// Who sent it: in a group, any member.
+    pub sender_hex: String,
+    /// The name the sender put on it, for group members who aren't contacts.
+    pub sender_name: String,
+}
+
+/// A group chat (PROTOCOL §4.8). Its `uid_hex` stands wherever a chat takes a `root_hex`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupView {
+    pub uid_hex: String,
+    pub title: String,
+    pub members: Vec<GroupMemberView>,
+    /// This account left: the history stays, nothing is sent or received.
+    pub left: bool,
+    pub last: Option<MessageView>,
+    pub unread: u32,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupMemberView {
+    pub root_hex: String,
+    pub name: String,
+    pub me: bool,
+    pub contact: bool,
+}
+
+impl From<veasna_core::Group> for GroupView {
+    fn from(g: veasna_core::Group) -> Self {
+        Self {
+            uid_hex: g.uid_hex,
+            title: g.title,
+            members: g
+                .members
+                .into_iter()
+                .map(|m| GroupMemberView { root_hex: m.root_hex, name: m.name, me: m.me, contact: m.contact })
+                .collect(),
+            left: g.left,
+            last: g.last.map(MessageView::from),
+            unread: g.unread,
+            updated_ms: g.updated_ms,
+        }
+    }
 }
 
 impl From<veasna_core::Message> for MessageView {
@@ -132,6 +176,8 @@ impl From<veasna_core::Message> for MessageView {
             }),
             voice: m.voice.map(|v| VoiceView { duration_ms: v.duration_ms, waveform: v.waveform }),
             listened: m.listened,
+            sender_hex: m.sender_hex,
+            sender_name: m.sender_name,
         }
     }
 }

@@ -99,6 +99,9 @@ pub struct Envelope {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub payload_nonce: String,
     pub ciphertext: String,
+    /// The epoch whose key sealed a group envelope (§4.8.3). Present only on group envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_epoch: Option<u64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -193,7 +196,14 @@ pub fn signature_input(
     v
 }
 
-fn payload_aad(kind: Kind, conv: &[u8; 32], mbox: &[u8; 32], hlc: i64, rid: i64, exp: i64) -> Vec<u8> {
+pub(crate) fn payload_aad(
+    kind: Kind,
+    conv: &[u8; 32],
+    mbox: &[u8; 32],
+    hlc: i64,
+    rid: i64,
+    exp: i64,
+) -> Vec<u8> {
     let mut v = header(b"imcloud-env-v1\0", kind.tag(), conv, mbox, hlc, rid);
     v.extend_from_slice(&exp.to_be_bytes());
     v
@@ -366,6 +376,7 @@ pub fn seal_with(s: &Seal<'_>, rnd: &Randomness) -> Result<Envelope> {
         recipients: wraps,
         payload_nonce: hex::encode(rnd.payload_nonce),
         ciphertext: hex::encode(ct),
+        group_epoch: None,
         extra: Default::default(),
     };
     env.id = env.compute_id()?;
@@ -420,6 +431,7 @@ impl Envelope {
             recipients: Vec::new(),
             payload_nonce: String::new(),
             ciphertext: hex::encode(record),
+            group_epoch: None,
             extra: serde_json::Map::new(),
         };
         env.id = env.compute_id()?;
@@ -462,6 +474,9 @@ impl Envelope {
         m.extend_from_slice(self.payload_nonce.as_bytes());
         m.push(0);
         m.extend_from_slice(self.ciphertext.as_bytes());
+        if let Some(epoch) = self.group_epoch {
+            m.extend_from_slice(&crate::group::epoch_suffix(epoch));
+        }
         Ok(hex::encode(sha256(&[&m])))
     }
 
@@ -503,12 +518,28 @@ impl Envelope {
         let nonce: [u8; 12] = hex_n(&self.payload_nonce, "payload_nonce")?;
         let ct = hex::decode(&self.ciphertext).map_err(|_| Error::Malformed("ciphertext"))?;
         let aad = payload_aad(kind, &conv, &mbox, self.hlc_ms, self.random_id, self.expires_at_ms);
+        if self.group_epoch.is_some() {
+            return Err(Error::Malformed("group envelope: open it with the epoch key"));
+        }
         let inner = Zeroizing::new(
             ChaCha20Poly1305::new(Key::from_slice(cek.as_ref()))
                 .decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad })
                 .map_err(|_| Error::DecryptFailed)?,
         );
+        self.finish_open(kind, conv, mbox, &inner, now_ms, revocations)
+    }
 
+    /// §4.4 step 3: parse `inner` keeping the exact body bytes, then check the certificate and
+    /// the signature.
+    pub(crate) fn finish_open(
+        &self,
+        kind: Kind,
+        conv: [u8; 32],
+        mbox: [u8; 32],
+        inner: &[u8],
+        now_ms: i64,
+        revocations: &[Revocation],
+    ) -> Result<Opened> {
         #[derive(Deserialize)]
         struct Inner<'a> {
             sender_cert: &'a str,
@@ -516,7 +547,7 @@ impl Envelope {
             #[serde(borrow)]
             body: &'a RawValue,
         }
-        let inner: Inner<'_> = serde_json::from_slice(&inner).map_err(|_| Error::Malformed("inner JSON"))?;
+        let inner: Inner<'_> = serde_json::from_slice(inner).map_err(|_| Error::Malformed("inner JSON"))?;
         let cert = DeviceCert::verify_hex(inner.sender_cert, now_ms, revocations)?;
         let sig: [u8; 64] = hex_n(inner.sender_sig, "sender_sig")?;
         let body = inner.body.get();

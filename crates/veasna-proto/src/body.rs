@@ -240,6 +240,12 @@ pub struct Body {
     /// The sending device's ML-KEM key record, hex (§2.4). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub pq_key: Option<String>,
+    /// A group key hand-out (§4.8.2). Only in `group_event` envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_event: Option<crate::group::GroupEvent>,
+    /// Lite: group members' devices and relays (§4.8.6). Alone in a `group_event` envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_devices: Option<crate::group::GroupDevices>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub delivery_report: Option<DeliveryReport>,
     /// Blob hashes of a file sent in several parts by another app (§5). Lite only reads it, to

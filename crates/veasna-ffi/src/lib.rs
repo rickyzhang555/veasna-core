@@ -105,6 +105,17 @@ fn root_of(hex_str: &str) -> Res<[u8; 32]> {
     Ok(r)
 }
 
+/// Group errors in plain words.
+fn group_error(e: veasna_core::Error) -> VeasnaError {
+    match e {
+        veasna_core::Error::NotAContact => fail("Only your contacts can be added to a group."),
+        veasna_core::Error::Invalid(m) if !m.is_empty() => {
+            fail(format!("{}{}.", m[..1].to_uppercase(), &m[1..]))
+        }
+        e => plain(e),
+    }
+}
+
 fn check_name(name: &str) -> Res<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -487,6 +498,53 @@ impl Messenger {
     pub async fn accept_contact(&self, root_hex: String) -> Res<()> {
         let node = self.node().await?;
         node.core().accept_contact(&root_of(&root_hex)?, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Groups this account is or was in, newest activity first (PROTOCOL §4.8).
+    pub async fn groups(&self) -> Res<Vec<GroupView>> {
+        let node = self.node().await?;
+        let g = node.core().groups().map_err(plain)?;
+        Ok(g.into_iter().map(GroupView::from).collect())
+    }
+
+    pub async fn group(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().group(&root_of(&uid_hex)?).map_err(plain)?;
+        g.map(GroupView::from).ok_or_else(|| fail("This group is gone."))
+    }
+
+    /// Starts a group with approved contacts (50 people at most, you included).
+    pub async fn create_group(&self, title: String, members: Vec<String>) -> Res<GroupView> {
+        let node = self.node().await?;
+        let roots = members.iter().map(|m| root_of(m)).collect::<Res<Vec<_>>>()?;
+        let g = node.core().create_group(&title, &roots, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Renames a group and/or sets who is in it (a new key goes to the new list).
+    pub async fn update_group(
+        &self,
+        uid_hex: String,
+        title: Option<String>,
+        members: Option<Vec<String>>,
+    ) -> Res<GroupView> {
+        let node = self.node().await?;
+        let roots = members.map(|m| m.iter().map(|r| root_of(r)).collect::<Res<Vec<_>>>()).transpose()?;
+        let g = node
+            .core()
+            .update_group(&root_of(&uid_hex)?, title.as_deref(), roots.as_deref(), now())
+            .map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Leaves a group. The others stop sending to you; the history stays.
+    pub async fn leave_group(&self, uid_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().leave_group(&root_of(&uid_hex)?, now()).map_err(plain)?;
         node.kick();
         Ok(())
     }

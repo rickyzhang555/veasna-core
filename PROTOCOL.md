@@ -35,10 +35,11 @@ offline. No server ever sees who talks to whom, or what they say.
 
 | In v0.1 | Later |
 |---|---|
-| Accounts with several devices (§2, §8) | Groups |
+| Accounts with several devices (§2, §8) | |
 | Adding contacts by link, QR code or 8-digit code (§3) | Voice and video calls |
 | 1:1 messages, replies, edits, deletes, reactions, read receipts, profiles (§4) | Secret chats with a double ratchet |
 | Quantum-safe key wraps (§2.4) | |
+| Groups of up to 50 (§4.8) | |
 | Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4) |
 | Direct QUIC transport, LAN discovery (§6) | |
 | History and contacts on every own device (§7) | |
@@ -686,6 +687,8 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
 | `honour_certs` | [cert hex] | note | Honour badges (§2.6) |
 | `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
+| `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
+| `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
 | `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. |
@@ -916,6 +919,24 @@ work the same way; `read_up_to_ms` isn't used in groups.
   has gone out.
 - **Size:** ImCloud puts no limit. Veasna Lite allows 50 members. Every message is pushed to each
   member's devices, so large groups cost the sender bandwidth.
+
+#### 4.8.6 Members who aren't contacts (Lite)
+
+A member can only push to devices it knows, and members of a group are often not each other's
+contacts. So right after each `init` or `rotate_key` envelope, a Lite app sends each recipient a
+second kind-7 envelope (same addressing) whose body holds only `group_devices`:
+
+```json
+{"group_devices":{"group_uid_hex":"…","members":[
+  {"root_hex":"…","certs_hex":["200-byte certificate hex"],"relays":[["device_sign hex",["https://…"]]]}]}}
+```
+
+`certs_hex` are the device certificates the sender knows for that member (at most 16), and
+`relays` the relays to dial a device through (home relay first, at most 2, never IP addresses).
+A receiver acts on it only when it holds the group and the sender is in its current member list.
+It keeps a certificate only when it verifies (§2.2) and names that member's root, and only for
+members in that list. Apps that don't know the field ignore it, as ImCloud does `group_routes`.
+Members who are still unreachable get the message when the sender reaches them later.
 
 ## 5. Attachments
 
@@ -1462,6 +1483,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 | Date | Change |
 |---|---|
 | 2026-12-13 | §4.8 P2P groups, as ImCloud / Nokor IM speak them: `group_uid` and the group mailbox tag, the `group_event` key hand-out (kind 7) and how it is received, group messages sealed once with the epoch key (`group_epoch`, `msg_key` HKDF, `\0ge` in the AAD and id), delivery without agents, members and rotation. Vector `groups`, opened by ImCloud's own code (the init event's body bytes match ImCloud's encoding). |
+| 2026-12-13 | §4.8.6 `group_devices` (Lite): members' certificates and relays after each key hand-out, so members who aren't contacts reach each other. Lite groups: create (approved contacts, 50 at most), rotate for members and title, leave with a rotation without us, messages kept until their key arrives. The `groups` vector is now checked by `veasna-proto`. |
 | 2026-12-13 | §2.4 post-quantum key wraps: the ML-KEM-768 key derived from each X25519 key, the 1 368-byte key record in `pq_key` notes, pinning, and the hybrid wrap of §4.3 (`ephemeral_pub` = X25519 key ‖ ML-KEM ciphertext). Vector `pq_wrap`. Checked live: ImCloud's loopback account switched to hybrid wraps once Lite published its record, and opened Lite's. ML-DSA signatures stay later. |
 | 2026-12-13 | §5.1 voice messages: `voice_note` (length and 5-bit waveform) next to an audio blob, `voice_played` notes; `waveform` vector. Field names are Lite's own: ImCloud's public spec names none for P2P, so ImCloud apps show these as audio files. |
 | 2026-12-12 | §9.6 dial relay URLs by their base: cut a final `/relay` (found live on n0/n1). |
