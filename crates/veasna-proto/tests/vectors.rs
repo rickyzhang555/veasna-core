@@ -557,3 +557,12 @@ fn endorsement_and_name_records() {
     assert!(file.starts_with("-----BEGIN VEASNA NAME CERTIFICATE-----\n"));
     assert!(file.contains("-----END VEASNA NAME WITNESS-----\n"));
 }
+
+#[test]
+fn waveform() {
+    let v = v();
+    let samples: Vec<u8> = (0..100).map(|i| (i % 32) as u8).collect();
+    let packed = veasna_proto::body::pack_waveform(&samples);
+    assert_eq!(packed.to_vec(), bytes(&v["waveform"]["packed_hex"]));
+    assert_eq!(veasna_proto::body::unpack_waveform(&packed), samples);
+}

@@ -75,6 +75,14 @@ pub struct FileView {
     pub multi_part: bool,
 }
 
+/// A voice message's length and waveform (PROTOCOL §5.1).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VoiceView {
+    pub duration_ms: u64,
+    /// 100 loudness samples of 0..=31.
+    pub waveform: Vec<u8>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Reaction {
     pub emoji: String,
@@ -95,6 +103,10 @@ pub struct MessageView {
     pub read: bool,
     pub reactions: Vec<Reaction>,
     pub file: Option<FileView>,
+    /// A voice message: its file is the recording.
+    pub voice: Option<VoiceView>,
+    /// Played: by the contact (our message) or by us on any device (theirs).
+    pub listened: bool,
 }
 
 impl From<veasna_core::Message> for MessageView {
@@ -118,6 +130,8 @@ impl From<veasna_core::Message> for MessageView {
                 available: f.available,
                 multi_part: f.multi_part,
             }),
+            voice: m.voice.map(|v| VoiceView { duration_ms: v.duration_ms, waveform: v.waveform }),
+            listened: m.listened,
         }
     }
 }

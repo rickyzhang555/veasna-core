@@ -728,6 +728,43 @@ impl Messenger {
         Ok(m.into())
     }
 
+    /// Sends a voice message. `levels`: loudness measured while recording (any scale, e.g. every
+    /// 50 ms); the engine turns them into the waveform. Shorter than 1 s is refused.
+    pub async fn send_voice(
+        &self,
+        root_hex: String,
+        bytes: Vec<u8>,
+        mime_type: String,
+        duration_ms: u64,
+        levels: Vec<f32>,
+    ) -> Res<MessageView> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(fail("That recording is too long to send."));
+        }
+        if duration_ms < 1_000 {
+            return Err(fail("Hold the button a little longer: a voice message needs at least 1 second."));
+        }
+        let wave = veasna_core::resample_waveform(&levels);
+        let node = self.node().await?;
+        let m = node
+            .core()
+            .send_voice(&root_of(&root_hex)?, &bytes, &mime_type, duration_ms, &wave, now())
+            .map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    /// Call when a contact's voice message starts playing: the first time, the contact's app
+    /// shows it was played and our other devices stop showing it as new (PROTOCOL §5.1).
+    pub async fn mark_played(&self, root_hex: String, message_id: i64) -> Res<()> {
+        let node = self.node().await?;
+        if node.core().mark_played(&root_of(&root_hex)?, message_id, now()).map_err(plain)? {
+            node.kick();
+        }
+        Ok(())
+    }
+
     /// A file of a message, once it is on this phone (to save, share or show).
     pub async fn file_bytes(&self, message_id: i64) -> Res<Vec<u8>> {
         let node = self.node().await?;
@@ -759,16 +796,24 @@ impl Messenger {
             Some(f) if !f.available => {
                 return Err(fail("The file hasn't arrived yet, so it can't be sent on."));
             }
-            Some(f) => {
-                Some((c.file_bytes(message_id).map_err(plain)?, f.file_name.clone(), f.mime_type.clone()))
-            }
+            Some(f) => Some((
+                c.file_bytes(message_id).map_err(plain)?,
+                f.file_name.clone(),
+                f.mime_type.clone(),
+                m.voice.clone(),
+            )),
             None => None,
         };
         let mut sent = 0;
         for r in &to {
             let root = root_of(r)?;
             match &file {
-                Some((bytes, name, mime)) => c.send_file(&root, bytes, name, mime, now()).map_err(plain)?,
+                Some((bytes, _, mime, Some(v))) => {
+                    c.send_voice(&root, bytes, mime, v.duration_ms, &v.waveform, now()).map_err(plain)?
+                }
+                Some((bytes, name, mime, None)) => {
+                    c.send_file(&root, bytes, name, mime, now()).map_err(plain)?
+                }
                 None => c.send_text(&root, &m.text, None, now()).map_err(plain)?,
             };
             sent += 1;
@@ -1021,6 +1066,7 @@ impl Messenger {
 /// What a notification says. `text`: the person allowed message text in notifications.
 fn alert_text(name: &str, m: &veasna_core::Message, text: bool) -> (String, String) {
     let body = match (&m.file, text) {
+        (Some(_), _) if m.voice.is_some() => "Voice message".to_string(),
         (Some(f), true) => format!("Sent a file: {}", f.file_name),
         (Some(_), false) => "Sent a file".to_string(),
         (None, true) => m.text.chars().take(200).collect(),

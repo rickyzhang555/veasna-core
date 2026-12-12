@@ -27,6 +27,76 @@ pub struct BlobRef {
     pub file_key_hex: String,
 }
 
+/// A voice message's extra facts, next to its audio `blob`. PROTOCOL §5.1.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceNote {
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// [`WAVE_SAMPLES`] loudness samples of 0..=31, packed 5 bits each, LSB first, as hex.
+    #[serde(default)]
+    pub waveform_hex: String,
+}
+
+/// Samples in a voice waveform (§5.1).
+pub const WAVE_SAMPLES: usize = 100;
+/// Bytes of a packed waveform: 100 × 5 bits, rounded up.
+pub const WAVE_BYTES: usize = (WAVE_SAMPLES * 5).div_ceil(8);
+/// Voice messages last 1 s to 1 h (§5.1).
+pub const VOICE_MIN_MS: u64 = 1_000;
+pub const VOICE_MAX_MS: u64 = 3_600_000;
+/// Played voice messages listed in one `voice_played` note, at most.
+pub const MAX_PLAYED: usize = 100;
+
+/// Packs waveform samples (0..=31; larger values count as 31) 5 bits each, LSB first: sample `i`
+/// starts at bit `5·i`. Always [`WAVE_SAMPLES`] samples: missing ones are 0, extra ones dropped.
+pub fn pack_waveform(samples: &[u8]) -> [u8; WAVE_BYTES] {
+    let mut out = [0u8; WAVE_BYTES];
+    for i in 0..WAVE_SAMPLES {
+        let v = u16::from(samples.get(i).copied().unwrap_or(0).min(31));
+        let bit = i * 5;
+        let (byte, shift) = (bit / 8, bit % 8);
+        let w = v << shift;
+        out[byte] |= (w & 0xff) as u8;
+        if byte + 1 < WAVE_BYTES {
+            out[byte + 1] |= (w >> 8) as u8;
+        }
+    }
+    out
+}
+
+/// Unpacks a waveform: [`WAVE_SAMPLES`] values of 0..=31. Short input reads as zeros.
+pub fn unpack_waveform(packed: &[u8]) -> Vec<u8> {
+    (0..WAVE_SAMPLES)
+        .map(|i| {
+            let bit = i * 5;
+            let (byte, shift) = (bit / 8, bit % 8);
+            let lo = u16::from(packed.get(byte).copied().unwrap_or(0));
+            let hi = u16::from(packed.get(byte + 1).copied().unwrap_or(0));
+            (((lo | hi << 8) >> shift) & 31) as u8
+        })
+        .collect()
+}
+
+/// Reduces loudness levels (any scale) to [`WAVE_SAMPLES`] samples of 0..=31: the loudest level
+/// in each bucket, with the loudest bucket at 31.
+pub fn resample_waveform(levels: &[f32]) -> Vec<u8> {
+    if levels.is_empty() {
+        return vec![0; WAVE_SAMPLES];
+    }
+    let buckets: Vec<f32> = (0..WAVE_SAMPLES)
+        .map(|i| {
+            let a = i * levels.len() / WAVE_SAMPLES;
+            let b = ((i + 1) * levels.len() / WAVE_SAMPLES).max(a + 1).min(levels.len());
+            levels[a.min(levels.len() - 1)..b].iter().copied().filter(|v| v.is_finite()).fold(0f32, f32::max)
+        })
+        .collect();
+    let top = buckets.iter().copied().fold(0f32, f32::max);
+    buckets
+        .iter()
+        .map(|v| if top > 0.0 { ((v / top) * 31.0).round().clamp(0.0, 31.0) as u8 } else { 0 })
+        .collect()
+}
+
 /// A contact request. PROTOCOL §3.3.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRequest {
@@ -182,6 +252,12 @@ pub struct Body {
     /// An endorsement given (§2.7.5).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub endorsement: Option<EndorsementNote>,
+    /// A voice message: duration and waveform of the audio `blob` (§5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub voice_note: Option<VoiceNote>,
+    /// "I played these voice messages" (envelope ids, §5.1). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub voice_played: Option<Vec<String>>,
     /// Contacts on all own devices (§7.1).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub p2p_sync: Option<P2pSync>,
@@ -229,5 +305,20 @@ mod tests {
         let n = Body::note(|b| b.read_up_to_ms = Some(5));
         assert_eq!(n.to_json(), r#"{"p2p_only":true,"read_up_to_ms":5}"#);
         assert_eq!(Body::parse("[1]"), Body::default());
+    }
+
+    #[test]
+    fn waveform_packing() {
+        let s: Vec<u8> = (0..100).map(|i| (i % 32) as u8).collect();
+        let p = pack_waveform(&s);
+        assert_eq!(p.len(), 63);
+        assert_eq!(unpack_waveform(&p), s);
+        // Sample 0 = 31 sets the low 5 bits; sample 1 = 1 sets bit 5.
+        assert_eq!(&pack_waveform(&[31, 1])[..2], &[0x3f, 0x00]);
+        assert_eq!(unpack_waveform(&[]), vec![0; 100]);
+        let r = resample_waveform(&[0.0, 0.5, 1.0, 0.25]);
+        assert_eq!(r.len(), 100);
+        assert_eq!(r.iter().copied().max(), Some(31));
+        assert_eq!(resample_waveform(&[]), vec![0; 100]);
     }
 }

@@ -16,8 +16,10 @@ pub mod net;
 mod own;
 mod people;
 pub use names::{DirSettings, NameView};
+pub use veasna_proto::body::resample_waveform;
 pub mod relays;
 mod store;
+mod voice;
 
 pub use endorse::{EndorseState, Received};
 pub use error::{Error, Result};
@@ -116,6 +118,19 @@ pub struct Message {
     pub reactions: Vec<(String, String)>,
     /// The attached file, if any (PROTOCOL §5).
     pub file: Option<FileInfo>,
+    /// A voice message: its file is the recording (§5.1).
+    pub voice: Option<VoiceInfo>,
+    /// A voice message was played: by the other side for our own, by us (on any own device) for
+    /// theirs (§5.1).
+    pub listened: bool,
+}
+
+/// What a voice message adds to its file (§5.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInfo {
+    pub duration_ms: u64,
+    /// 100 loudness samples of 0..=31.
+    pub waveform: Vec<u8>,
 }
 
 /// A message found by [`Core::search`], with the chat it is in.
@@ -867,6 +882,9 @@ impl Core {
             if let Some(up_to) = body.read_up_to_ms {
                 return self.take_read(&sender, &peer, up_to);
             }
+            if let Some(ids) = &body.voice_played {
+                return self.take_played(&sender, &peer, ids);
+            }
             if let Some(p) = &body.profile {
                 return self.take_profile(&sender, &env.id, p, now_ms);
             }
@@ -1011,7 +1029,7 @@ impl Core {
     // Reading
 
     fn row_to_message(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
-        let body: String = r.get(8)?;
+        let body = Body::parse(&r.get::<_, String>(8)?);
         Ok(Message {
             id: r.get(0)?,
             env_id: r.get(1)?,
@@ -1019,13 +1037,15 @@ impl Core {
             outgoing: r.get(3)?,
             hlc_ms: r.get(4)?,
             text: r.get(5)?,
-            reply_to_id: Body::parse(&body).reply_to_id,
+            reply_to_id: body.reply_to_id,
             edited: r.get(6)?,
             deleted: r.get(7)?,
             delivered: r.get(9)?,
             read: r.get(10)?,
             reactions: Vec::new(),
-            file: self.file_info(&Body::parse(&body)),
+            file: self.file_info(&body),
+            voice: voice::voice_info(&body),
+            listened: r.get(11)?,
         })
     }
 
@@ -1055,7 +1075,7 @@ impl Core {
     }
 
     const MSG_COLS: &'static str =
-        "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read";
+        "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read, listened";
 
     fn message_by_env(&self, env_id: &str) -> Result<Option<Message>> {
         let m = self
@@ -1140,6 +1160,19 @@ impl Core {
         mime_type: &str,
         now_ms: i64,
     ) -> Result<Message> {
+        self.send_blob(to, plain, file_name, mime_type, None, now_ms)
+    }
+
+    /// [`Core::send_file`], with the voice facts of a voice message (§5.1).
+    pub(crate) fn send_blob(
+        &mut self,
+        to: &PublicKey,
+        plain: &[u8],
+        file_name: &str,
+        mime_type: &str,
+        voice: Option<veasna_proto::body::VoiceNote>,
+        now_ms: i64,
+    ) -> Result<Message> {
         self.require_approved(to)?;
         if blob::blob_len(plain.len() as u64) > blob::MAX_BLOB as u64 {
             return Err(Error::Invalid("file is too big (one blob holds at most 64 MiB)"));
@@ -1161,6 +1194,7 @@ impl Core {
             file_name: clean_file_name(file_name),
             file_key_hex: hex::encode(&key[..]),
         });
+        body.voice_note = voice;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
     }

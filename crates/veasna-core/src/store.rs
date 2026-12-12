@@ -137,6 +137,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE TABLE rep_pending (rec BLOB PRIMARY KEY, extra BLOB NOT NULL, added_ms INTEGER NOT NULL);
     "#,
+    // 9: voice messages someone played (§5.1)
+    r#"
+    ALTER TABLE messages ADD COLUMN listened INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// An open store.

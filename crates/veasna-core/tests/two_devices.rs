@@ -314,3 +314,40 @@ fn approved_contacts_learn_each_others_mailbox_and_pass() {
     carry(&mut a, &mut b, T0 + 21);
     assert_eq!(b.contact_mailboxes(&a.root()).expect("q").expect("m").0, vec![addr(5)]);
 }
+
+#[test]
+fn a_voice_message_and_its_played_note() {
+    // PROTOCOL §5.1.
+    let (mut a, mut b) = friends();
+    let wave: Vec<u8> = (0..100).map(|i| (i % 32) as u8).collect();
+    assert!(a.send_voice(&b.root(), b"m4a", "audio/mp4", 900, &wave, T0 + 10).is_err(), "under 1 s");
+    assert!(a.send_voice(&b.root(), b"png", "image/png", 5_000, &wave, T0 + 10).is_err(), "not audio");
+    let sent = a.send_voice(&b.root(), b"m4a bytes", "audio/mp4", 4_250, &wave, T0 + 10).expect("voice");
+    let v = sent.voice.clone().expect("voice info");
+    assert_eq!((v.duration_ms, v.waveform.clone()), (4_250, wave.clone()));
+    assert_eq!(sent.file.as_ref().expect("file").file_name, "Voice message.m4a");
+    assert!(!sent.listened);
+    // Our own voice message is never "played" by us.
+    assert!(!a.mark_played(&b.root(), sent.id, T0 + 10).expect("own"));
+
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    assert_eq!(m.voice.as_ref().map(|v| v.duration_ms), Some(4_250));
+    assert!(!m.listened);
+    assert!(b.mark_played(&a.root(), m.id, T0 + 12).expect("play"));
+    assert!(!b.mark_played(&a.root(), m.id, T0 + 13).expect("only once"));
+    assert!(b.message(m.id).expect("m").expect("m").listened);
+
+    let ev = carry(&mut b, &mut a, T0 + 14);
+    assert!(ev.iter().any(|e| matches!(e, Event::MessagesRead { by_me: false, .. })), "{ev:?}");
+    assert!(a.message(sent.id).expect("m").expect("m").listened);
+
+    // A voice note with a broken waveform reads as a plain audio file.
+    let mut bad = veasna_proto::body::Body::parse(
+        r#"{"voice_note":{"duration_ms":4000,"waveform_hex":"00"},
+        "blob":{"sha256_hex":"00","mime_type":"audio/mp4","file_key_hex":"00"}}"#,
+    );
+    assert!(bad.voice_note.is_some());
+    bad.voice_note = None;
+    assert!(bad.blob.is_some());
+}
