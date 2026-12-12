@@ -30,6 +30,9 @@ are small, self-contained and covered by test vectors.
 **Done when** every vector passes and fuzzing (`cargo fuzz`) of `open`, the card parser and the
 frame decoder has run for an hour without a crash.
 
+✅ 2026-12-12: all three targets ran for an hour each without a crash (envelope_open 131 M runs,
+card_parse 107 M, frame_decode 155 M) on an Apple silicon Mac.
+
 ## M2 — Two devices talk (`veasna-cli`)
 
 - [x] `veasna-cli`: init, restore, phrase, run (link, add, contacts, accept, send, chat, peer)
