@@ -315,6 +315,13 @@ def score(base, b, n, grants=0, flagged=False):
     return base + min(500, earned) + grants
 
 
+def pack_waveform(samples):
+    v = 0
+    for i, x in enumerate(samples[:100]):
+        v |= (min(x, 31) & 31) << (5 * i)
+    return v.to_bytes(63, "little")
+
+
 def main():
     T0 = 1767225600000  # 2026-01-01T00:00:00Z
     DAY = 86_400_000
@@ -408,6 +415,10 @@ def main():
             "ack_1": json_frame({"t": "ack", "accepted": 1}).hex(),
             "need": json_frame({"t": "need", "blobs": [H(empty).hex()]}).hex(),
             "blob_empty_file": blob_frame(empty).hex(),
+        },
+        "waveform": {
+            "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (§5.1)",
+            "packed_hex": pack_waveform([i % 32 for i in range(100)]).hex(),
         },
         "cert_announcement": cert_announcement(A, a_cert, T0),
         "link": link_vectors(),

@@ -643,6 +643,8 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `mailbox_helper` | §9.3 | note | Where my offline mail waits |
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
 | `honour_certs` | [cert hex] | note | Honour badges (§2.6) |
+| `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
+| `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
 | `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. |
 
 A **note** is an `edit` envelope with no `edit_target_id`. Notes carry control data that older
@@ -741,6 +743,28 @@ chunk_i = ChaCha20-Poly1305(file_key, nonce = 0⁴ ‖ u64(i), plain[i·65536 ..
   key rebuilds the identical blob, which own-device sync relies on (§7.2).
 
 Vectors: `blob`, `blob.empty_file_hex`.
+
+### 5.1 Voice messages
+
+A voice message is a `message` whose `blob` is the recording (`mime_type` `audio/…`; apps record
+AAC in MP4, `audio/mp4`, where they can, else Opus in WebM or Ogg) with one more field:
+
+```
+voice_note = { "duration_ms": 4250, "waveform_hex": "…" }
+```
+
+- **Length:** 1 s to 1 h. Senders don't send shorter recordings.
+- **Waveform:** 100 loudness samples of 0..31, the loudest at 31, packed 5 bits each, least
+  significant bit first: sample *i* starts at bit 5·*i*. That is 63 bytes, 126 hex characters.
+  Packing has no length, so senders always pack 100 samples.
+- **Receivers** show a voice message with a player only when the file is audio, the length is in
+  range and the waveform is 63 bytes; anything else shows as an ordinary audio file. An app that
+  doesn't know `voice_note` shows the same file.
+- **Played:** the first time someone plays a contact's voice message, their app sends
+  `voice_played: [envelope id]` alone in a note, to the contact and its own devices. The contact's
+  apps then show that their message was played; the player's other devices stop showing it as new.
+
+Vector: `waveform`.
 
 ## 6. Direct transport
 
@@ -1242,6 +1266,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §5.1 voice messages: `voice_note` (length and 5-bit waveform) next to an audio blob, `voice_played` notes; `waveform` vector. Field names are Lite's own: ImCloud's public spec names none for P2P, so ImCloud apps show these as audio files. |
 | 2026-12-12 | §9.6 dial relay URLs by their base: cut a final `/relay` (found live on n0/n1). |
 | 2026-12-12 | §2.7.5 Lite now keeps name certs and witnesses, witnesses contacts' names (Verified and issuer keys), searches the member directory, hands in its directory profile, holds the task lease and recalculates. Vectors `witness_bob`, `dir_profile` checked from Rust. |
 | 2026-12-12 | §9.6 presence: announce in own mailbox sessions (with `home`), look a contact up with their pass, own home relay first when it offers `presence_mesh`; §6.2 `hint.relays` and §3.1 card tag `0x03` carry two relays (home + second); §6.4 a failed dial asks presence. From veasna-relay's "Presence mesh" (ImCloud nokor #36, #37). Vector `presence_lookup`. |
