@@ -18,6 +18,7 @@ pub mod honour;
 pub mod identity;
 pub mod link;
 pub mod mailbox;
+pub mod mldsa;
 pub mod pairing;
 pub mod pq;
 pub mod relay_list;

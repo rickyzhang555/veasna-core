@@ -223,11 +223,14 @@ saw on a valid list); a list without them is otherwise accepted.
   **first seen after the pin** and has no `pq_cert` yet (v1 or v2) is held: kept, not shown, until
   its record arrives. Devices seen before the pin keep working.
 
-**Lite today.** Lite reads none of this and sends none yet; unknown fields are ignored (§4.5).
-In an account that mixes Lite and ImCloud devices, an ImCloud device with the root seed attests
-the Lite devices with v1 records, so ImCloud contacts never hold their mail. An app that starts
-sending `sender_pq_sig` must announce a v2 record for that device first and then sign **every**
-envelope, because receivers refuse unsigned ones after the pin. Vector: `mldsa` (the records are in
+**Lite.** Every Lite device holds the root seed, so each attests itself with a v2 record and
+signs **every** envelope it seals (1:1, notes and group messages) from its first start; receivers
+that have not pinned its key ignore the extra field. It attests its other own devices as above
+(v1 for a device that sent no claim, or passes on that device's own v2) and sends no claim. It
+receives by the rules above, with one difference: it never holds envelopes from its **own**
+devices, because their certificates carry its own root's signature. Relay lists: Lite pins the
+operator's ML-DSA key from the first valid list that carries one, and from then on refuses lists
+without a valid `pq_sig` under that key. Vector: `mldsa` (the records are in
 `test-vectors/mldsa_records.json`).
 
 ### 2.5 Derived values
@@ -1723,6 +1726,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §2.4.1: what Lite does: it attests itself with v2 and signs every envelope from its first start, never holds its own devices' mail, and pins the relay-list operator's ML-DSA key. |
 | 2026-12-13 | §6.5 Quick Drop, as ImCloud / Nokor IM speaks it: the `IQD1` beacon and `IQDP` probe, LAN-only TCP, `len(u16)` Noise framing, the XX handshake on the device encryption key, the hybrid XXpsk3 + ML-KEM-768 variant and how a responder says it speaks it (`IMPQNX2-capable`), `hello` with its signature over the handshake hash, the control messages and how file bytes are framed. §2.4.1 ML-DSA-65: the root, device and operator keys, `pq_cert` v1/v2, `pq_device_claim`, `sender_pq_sig`, the relay list's `pq_key` / `pq_sig`, and ImCloud's pinning and hold rules. §1: ImCloud's calls need its server, so there is no P2P call format yet. Vectors `quick_drop` and `mldsa`, checked against ImCloud's own code. |
 | 2026-12-13 | §4.8 P2P groups, as ImCloud / Nokor IM speak them: `group_uid` and the group mailbox tag, the `group_event` key hand-out (kind 7) and how it is received, group messages sealed once with the epoch key (`group_epoch`, `msg_key` HKDF, `\0ge` in the AAD and id), delivery without agents, members and rotation. Vector `groups`, opened by ImCloud's own code (the init event's body bytes match ImCloud's encoding). |
 | 2026-12-13 | §4.8.6 `group_devices` (Lite): members' certificates and relays after each key hand-out, so members who aren't contacts reach each other. Lite groups: create (approved contacts, 50 at most), rotate for members and title, leave with a rotation without us, messages kept until their key arrives. The `groups` vector is now checked by `veasna-proto`. |

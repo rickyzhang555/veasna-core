@@ -10,6 +10,8 @@ use veasna_proto::relay_list::{Relay, RelayList, SignedRelayList};
 pub const TRUSTED_RELAY_LIST_KEYS: &[&str] =
     &["34a71cc7f97d061f7dd5033e04701410da066e2f28043418c2e0dede3a283232"];
 
+const META_PQ_KEY: &str = "relay_list_pq_key";
+
 fn trusted() -> Vec<[u8; 32]> {
     TRUSTED_RELAY_LIST_KEYS.iter().filter_map(|k| hex::decode(k).ok()?.try_into().ok()).collect()
 }
@@ -17,6 +19,7 @@ fn trusted() -> Vec<[u8; 32]> {
 /// Checks a signed list fetched by a device with no account yet (§8).
 pub fn verify_list(signed_json: &str, now_ms: i64) -> Option<RelayList> {
     let signed: SignedRelayList = serde_json::from_str(signed_json).ok()?;
+    signed.verify_pq(None).ok()?;
     signed.verify(&trusted(), None, now_ms).ok()
 }
 
@@ -41,6 +44,12 @@ impl Core {
         let current = self.relay_list(now_ms)?.map(|l| l.seq);
         if signed.verify(&trusted(), current, now_ms).is_err() {
             return Ok(false);
+        }
+        // Once a list came with the operator's ML-DSA key, every later list must carry it.
+        let pinned = self.store.meta(META_PQ_KEY)?;
+        let Ok(pq) = signed.verify_pq(pinned.as_deref()) else { return Ok(false) };
+        if let (Some(k), None) = (pq, pinned) {
+            self.store.set_meta(META_PQ_KEY, &k)?;
         }
         let compact = serde_json::to_string(&signed).map_err(|_| Error::Invalid("relay list"))?;
         self.store.set_meta("relay_list", compact.as_bytes())?;

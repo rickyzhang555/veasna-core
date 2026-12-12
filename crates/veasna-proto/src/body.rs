@@ -240,6 +240,12 @@ pub struct Body {
     /// The sending device's ML-KEM key record, hex (§2.4). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub pq_key: Option<String>,
+    /// A root's ML-DSA attestation of one device certificate, hex (§2.4.1). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pq_cert: Option<String>,
+    /// A device's claim to its ML-DSA key, hex (§2.4.1). Alone in a note to own devices.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pq_device_claim: Option<String>,
     /// A group key hand-out (§4.8.2). Only in `group_event` envelopes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub group_event: Option<crate::group::GroupEvent>,

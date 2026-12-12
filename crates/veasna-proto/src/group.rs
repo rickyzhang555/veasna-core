@@ -171,6 +171,8 @@ pub struct GroupSeal<'a> {
     pub body_json: &'a str,
     pub sender: &'a DeviceKeys,
     pub sender_cert: &'a DeviceCert,
+    /// The sending device's ML-DSA key, to add `sender_pq_sig` (§2.4.1).
+    pub pq_signer: Option<&'a crate::mldsa::MlDsaKey>,
 }
 
 /// Seals a group envelope with a fresh nonce.
@@ -198,12 +200,7 @@ pub fn seal_group_with(s: &GroupSeal<'_>, nonce: &[u8; 12]) -> Result<Envelope> 
     let sig_input =
         signature_input(s.kind, &s.group_uid, &mbox, s.hlc_ms, s.random_id, s.body_json.as_bytes());
     let sig = s.sender.signing_key().sign(&sig_input).to_bytes();
-    let inner = Zeroizing::new(format!(
-        "{{\"sender_cert\":\"{}\",\"sender_sig\":\"{}\",\"body\":{}}}",
-        hex::encode(s.sender_cert.to_bytes()),
-        hex::encode(sig),
-        s.body_json
-    ));
+    let inner = crate::envelope::inner_json(s.sender_cert, &sig, s.pq_signer, &sig_input, s.body_json)?;
     let aad = group_aad(s.kind, &s.group_uid, s.hlc_ms, s.random_id, s.expires_at_ms, s.epoch);
     let key = msg_key(s.epoch_key, &s.group_uid, s.epoch, nonce);
     let ct = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()))

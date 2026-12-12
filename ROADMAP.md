@@ -75,7 +75,7 @@ laptop shows the whole chat history.
 
 ## Later
 
-Post-quantum signatures (ML-DSA, PROTOCOL §2.4), calls. Voice messages (PROTOCOL §5.1), quantum-safe key wraps (§2.4) and groups of up to 50 that work with ImCloud and Nokor IM (§4.8) are in the engine.
+Quick Drop (§6.5). Calls wait until ImCloud / Nokor IM have a P2P call format (§1). Voice messages (PROTOCOL §5.1), quantum-safe key wraps (§2.4), post-quantum signatures (§2.4.1) and groups of up to 50 that work with ImCloud and Nokor IM (§4.8) are in the engine.
 
 **Phones**: `crates/veasna-ffi` puts the engine behind one UniFFI object (`Messenger`) for Kotlin
 and Swift, with the same calls the desktop app makes.

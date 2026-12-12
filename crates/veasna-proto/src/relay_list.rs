@@ -18,6 +18,12 @@ pub struct SignedRelayList {
     pub list: String,
     /// Signature, hex.
     pub sig: String,
+    /// The operator's ML-DSA-65 key, hex (§2.4.1). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_key: Option<String>,
+    /// The operator's ML-DSA-65 signature over the same bytes as `sig`, base64. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<String>,
 }
 
 /// The list inside the signed document. Unknown fields are ignored.
@@ -75,6 +81,34 @@ impl SignedRelayList {
             key: hex::encode(k.verifying_key().to_bytes()),
             sig: hex::encode(k.sign(&msg).to_bytes()),
             list: list_json,
+            pq_key: None,
+            pq_sig: None,
+        }
+    }
+
+    /// Adds the operator's ML-DSA key and signature (§2.4.1), from the same seed.
+    pub fn sign_pq(mut self, signing_seed: &[u8; 32]) -> Result<Self> {
+        let pub_key: PublicKey = hex_n(&self.key, "relay list key")?;
+        let k = crate::mldsa::MlDsaKey::operator(signing_seed, &pub_key);
+        self.pq_sig = Some(crate::mldsa::sign_relay_list(&k, &self.list)?);
+        self.pq_key = Some(hex::encode(k.public()));
+        Ok(self)
+    }
+
+    /// The ML-DSA part (§2.4.1). With both fields, the signature must verify and the key must
+    /// be the `pinned` one when there is one; it returns the key to pin. Without them, the list
+    /// is refused only when a key is pinned.
+    pub fn verify_pq(&self, pinned: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        match (&self.pq_key, &self.pq_sig) {
+            (Some(k), Some(s)) => {
+                let key = crate::mldsa::verify_relay_list(k, s, &self.list)?;
+                if pinned.is_some_and(|p| p != key.as_slice()) {
+                    return Err(Error::UntrustedSigner);
+                }
+                Ok(Some(key))
+            }
+            _ if pinned.is_some() => Err(Error::BadSignature),
+            _ => Ok(None),
         }
     }
 

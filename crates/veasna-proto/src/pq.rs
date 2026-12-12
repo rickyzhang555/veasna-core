@@ -221,6 +221,7 @@ mod tests {
             sender_cert: &ac,
             recipients: &[b.enc_public(), c.enc_public()],
             pq_keys: &[(b.enc_public(), &ek_b[..])],
+            pq_signer: None,
         })
         .expect("seals");
         assert_eq!(env.recipients[0].ephemeral_pub.len(), 2 * (32 + CT_LEN));

@@ -327,6 +327,8 @@ pub struct PersonView {
     /// "safe", "partial", "none", or empty for yourself (PROTOCOL §2.4).
     pub pq_status: String,
     pub pq_devices: u32,
+    /// Devices that also sign every message with ML-DSA (PROTOCOL §2.4.1).
+    pub pq_signing: u32,
 }
 
 impl From<veasna_core::Person> for PersonView {
@@ -342,6 +344,7 @@ impl From<veasna_core::Person> for PersonView {
             avatar_ready: p.avatar_ready,
             pq_status: p.pq_status,
             pq_devices: p.pq_devices,
+            pq_signing: p.pq_signing,
             reputation: p.reputation.map(|r| ReputationView {
                 score: r.score,
                 level: r.level,
