@@ -195,15 +195,16 @@ impl Node {
         }
         let mut own_mailboxes = Vec::new();
         for m in cfg.mailboxes.iter().take(veasna_proto::mailbox::MAX_MAILBOXES) {
-            let url: RelayUrl =
-                m.relay_url.parse().map_err(|e| NetError::Bind(format!("mailbox relay: {e}")))?;
+            let url = relay_url(&m.relay_url)
+                .ok_or_else(|| NetError::Bind(format!("mailbox relay: {} is not a URL", m.relay_url)))?;
             let mut id = [0u8; 32];
             hex::decode_to_slice(&m.endpoint_id_hex, &mut id)
                 .map_err(|_| NetError::Bind("mailbox endpoint id must be 64 hex".into()))?;
             if !cfg.relays.contains(&url) {
                 cfg.relays.push(url.clone());
             }
-            own_mailboxes.push((url, id, m.clone()));
+            let m = veasna_proto::mailbox::MailboxAddr { relay_url: url.to_string(), ..m.clone() };
+            own_mailboxes.push((url, id, m));
         }
         let relay_mode = if cfg.relays.is_empty() {
             RelayMode::Disabled
@@ -364,7 +365,7 @@ impl Node {
     /// Adds relay paths to a device (from a hint, a card or a presence answer).
     fn add_relays<'a>(&self, device: &PublicKey, urls: impl IntoIterator<Item = &'a str>) -> usize {
         let set: BTreeSet<TransportAddr> =
-            urls.into_iter().filter_map(|u| u.parse::<RelayUrl>().ok()).map(TransportAddr::Relay).collect();
+            urls.into_iter().filter_map(relay_url).map(TransportAddr::Relay).collect();
         let n = set.len();
         if n > 0 {
             self.addrs.lock().unwrap_or_else(|p| p.into_inner()).entry(*device).or_default().extend(set);
@@ -375,7 +376,7 @@ impl Node {
     fn note_hint(&self, device: &PublicKey, hint: Option<&Hint>) {
         let Some(h) = hint else { return };
         let mut set = BTreeSet::new();
-        for url in h.relay_urls().into_iter().filter_map(|u| u.parse::<RelayUrl>().ok()) {
+        for url in h.relay_urls().into_iter().filter_map(relay_url) {
             set.insert(TransportAddr::Relay(url));
         }
         for a in h.addrs.iter().take(frames::MAX_HINT_ADDRS) {
@@ -750,7 +751,7 @@ impl Node {
         let mut addrs: BTreeSet<TransportAddr> =
             self.addrs.lock().unwrap_or_else(|p| p.into_inner()).get(device).cloned().unwrap_or_default();
         if let Ok(Some((relays, ips))) = self.core().card_hint(device) {
-            addrs.extend(relays.iter().filter_map(|r| r.parse::<RelayUrl>().ok()).map(TransportAddr::Relay));
+            addrs.extend(relays.iter().filter_map(|r| relay_url(r)).map(TransportAddr::Relay));
             addrs.extend(ips.into_iter().map(TransportAddr::Ip));
         }
         Ok(EndpointAddr { id: endpoint_id(device)?, addrs })
@@ -1595,7 +1596,7 @@ impl Node {
     async fn put_mail(&self, out: &crate::MailOut) -> NetResult<Vec<String>> {
         let mut last = NetError::Refused("no mailbox".into());
         for m in &out.mailboxes {
-            let (Ok(url), Ok(id)) = (m.relay_url.parse::<RelayUrl>(), hex::decode(&m.endpoint_id_hex)) else {
+            let (Some(url), Ok(id)) = (relay_url(&m.relay_url), hex::decode(&m.endpoint_id_hex)) else {
                 continue;
             };
             let Ok(id) = <[u8; 32]>::try_from(id) else { continue };
@@ -1680,7 +1681,7 @@ impl Node {
         }
         let pass_pub = hex::encode(mailbox::pass_public(&seed));
         for (url, id) in targets {
-            let Ok(relay) = url.parse::<RelayUrl>() else { continue };
+            let Some(relay) = relay_url(&url) else { continue };
             let at_ms = u64::try_from(now_ms()).unwrap_or(0);
             let ask = mailbox::Frame::Lookup {
                 mailbox: hex::encode(tag),
@@ -2020,6 +2021,12 @@ pub struct Pairing {
     pub code: pairing::Code,
     place: pairing::Place,
     session: RelaySessionV2,
+}
+
+/// A relay URL to dial. iroh adds `/relay` itself, so a URL that already ends in it (a relay's
+/// public URL, as in presence answers and some hints) is cut back to its base.
+fn relay_url(u: &str) -> Option<RelayUrl> {
+    crate::relays::base_url(u.trim()).parse::<RelayUrl>().ok()
 }
 
 fn relay_target(r: &veasna_proto::relay_list::Relay) -> NetResult<(RelayUrl, PublicKey)> {
