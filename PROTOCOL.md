@@ -382,10 +382,14 @@ witnesses, identity moves) to a relay again, about once a day. Flags, quotas, ag
 come from the relays' own records.
 
 **One device per identity** runs these tasks:
-- devices rank themselves, best first: always-on agent or desktop, then desktop, then a phone on
-  Wi-Fi and charging, then any phone
-- ties go to the lowest device key
-- the ranking travels in own-device sync, and the winner holds a 1-hour relay task lease
+- devices rank themselves, best first: always-on desktop, then desktop, then a phone on Wi-Fi and
+  charging, then any phone (a Mini LAN Agent holds no member key: it fetches members' stamps and
+  badges for them instead)
+- each device asks the relay for the identity's 1-hour task lease with its rank (`rep_lease`
+  `{"rank": n}`, 0 pinned, 1 a desktop on mains power, 2 another desktop, 3 a phone on Wi-Fi and
+  charging, 4 any other phone); a free lease goes to the asker, a better (lower) rank takes a live
+  one over, and the holder renews 15 minutes before it ends. A device that sends no rank only takes
+  a free lease. Devices without the lease skip the tasks and refresh their own stamp about daily.
 
 **Member directory:**
 - Every listed relay rebuilds it from the synced ledger. It lists people at Trusted or higher with
