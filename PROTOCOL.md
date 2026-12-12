@@ -120,7 +120,9 @@ whenever its own or that contact's device set changes.
 **Receiving.** A receiver that hasn't blocked the sender keeps a record only when it verifies
 and names the very device that signed the envelope (root, signing key and encryption key all
 match its certificate). The newer `issued_at_ms` wins. Records are **never dropped**, so wraps to
-that device stay hybrid (pinning).
+that device stay hybrid (pinning). Apps send a record again only when a device set changes, so an
+app that starts reading records after an update SHOULD look once through the notes it already
+stored.
 
 **Sending.** A wrap to a device whose record is known is hybrid (§4.3). Other devices get classic
 wraps, because an app without ML-KEM can't open a hybrid wrap. The account sync key (§7.2) is

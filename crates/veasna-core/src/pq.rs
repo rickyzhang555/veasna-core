@@ -10,6 +10,9 @@ use veasna_proto::pq::{KeyRecord, ek_of};
 
 const META_OWN: &str = "pq_own_record";
 const META_SENT: &str = "pq_announced:";
+const META_RESCANNED: &str = "pq_rescanned";
+/// The most notes a one-time rescan opens.
+const RESCAN_MAX: i64 = 5000;
 
 /// How much of a person's devices take quantum-safe key wraps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -117,6 +120,7 @@ impl Core {
     /// Sends this device's record to our other devices and to each approved contact, again
     /// whenever their devices or ours change. Returns true when something was sent.
     pub fn announce_pq(&mut self, now_ms: i64) -> Result<bool> {
+        self.rescan_pq_records(now_ms)?;
         let me = self.root();
         let rec = self.own_pq_record(now_ms)?;
         let hex_rec = hex::encode(&rec.raw);
@@ -149,6 +153,39 @@ impl Core {
             self.store.set_meta(&key, fp.as_bytes())?;
         }
         Ok(sent)
+    }
+
+    /// Once: finds key records in notes that arrived before this version understood them.
+    /// Other apps send a record only when a device set changes, so existing contacts would
+    /// otherwise never get hybrid wraps from us.
+    fn rescan_pq_records(&mut self, now_ms: i64) -> Result<()> {
+        if self.store.meta(META_RESCANNED)?.is_some() {
+            return Ok(());
+        }
+        let jsons: Vec<String> = {
+            let mut st = self.store.db.prepare(
+                "SELECT json FROM envelopes WHERE json LIKE '%\"kind\":\"edit\"%' ORDER BY hlc_ms DESC LIMIT ?1",
+            )?;
+            st.query_map(params![RESCAN_MAX], |r| r.get(0))?.filter_map(|r| r.ok()).collect()
+        };
+        for json in jsons {
+            let Ok(env) = veasna_proto::envelope::Envelope::from_json(&json) else { continue };
+            let opened = match env.open(&self.dev, now_ms, &[]) {
+                Ok(o) => o,
+                Err(_) => match env.open(&self.sync_keys(), now_ms, &[]) {
+                    Ok(o) => o,
+                    Err(_) => continue,
+                },
+            };
+            if opened.sender_cert.user_root_pub == self.root() && opened.sender_cert == *self.cert() {
+                continue;
+            }
+            if let Some(rec) = Body::parse(&opened.body_json).pq_key {
+                let _ = self.take_pq_key(&opened.sender_cert, &rec);
+            }
+        }
+        self.store.set_meta(META_RESCANNED, b"1")?;
+        Ok(())
     }
 
     fn device_set_fp(&self, root: &PublicKey, now_ms: i64) -> Result<String> {
@@ -188,5 +225,54 @@ impl Core {
             )
             .optional()?;
         Ok(raw.and_then(|r| KeyRecord::parse(&r).ok()).map(|r| r.ek))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Core, Store};
+
+    const T0: i64 = 1_767_225_600_000;
+
+    fn carry(from: &mut Core, to: &mut Core, now: i64) {
+        for o in from.due(now).expect("due") {
+            let mut ids = Vec::new();
+            for e in &o.envelopes {
+                if o.device_sign_pub == to.cert().device_sign_pub {
+                    let _ = to.receive(e, now);
+                    ids.push(e.id.clone());
+                }
+            }
+            from.delivered(&o.device_sign_pub, &ids).expect("delivered");
+        }
+    }
+
+    #[test]
+    fn records_from_before_an_upgrade_are_found_once() {
+        let core =
+            |n| Core::create(Store::open(":memory:", &[7; 32]).expect("store"), n, T0).expect("account");
+        let (mut a, mut b) = (core("Alice"), core("Bob"));
+        let link = b.card_link("", &[], T0).expect("link");
+        a.add_contact(&link, "", T0).expect("add");
+        carry(&mut a, &mut b, T0 + 1);
+        b.accept_contact(&a.root(), T0 + 2).expect("accept");
+        carry(&mut b, &mut a, T0 + 3);
+        b.announce_pq(T0 + 4).expect("announce");
+        carry(&mut b, &mut a, T0 + 5);
+        // As if this version had not understood the note when it came: the record is gone, the
+        // note is stored.
+        a.store
+            .db
+            .execute("DELETE FROM pq_keys WHERE root = ?1", rusqlite::params![&b.root()[..]])
+            .expect("forget");
+        assert_eq!(a.pq_status(&b.root(), T0 + 6).expect("st").1, 0);
+        a.announce_pq(T0 + 6).expect("rescan");
+        assert_eq!(a.pq_status(&b.root(), T0 + 6).expect("st").1, 1, "found in the stored note");
+        a.store
+            .db
+            .execute("DELETE FROM pq_keys WHERE root = ?1", rusqlite::params![&b.root()[..]])
+            .expect("forget");
+        a.announce_pq(T0 + 7).expect("again");
+        assert_eq!(a.pq_status(&b.root(), T0 + 7).expect("st").1, 0, "only once");
     }
 }
