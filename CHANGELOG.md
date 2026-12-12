@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Contacts added before the update get quantum-safe wraps too: the engine looks once through stored notes for key records it didn't read before.
 - Quantum-safe key wraps (PROTOCOL §2.4): each device publishes an ML-KEM-768 key record to its own devices and contacts, and messages to a device whose record is known are wrapped with X25519 and ML-KEM together. Records are pinned. `Person` (and FFI `PersonView`) gain `pq_status` (`safe`, `partial`, `none`) and `pq_devices`. Works with ImCloud and Nokor IM apps.
 - Voice messages (PROTOCOL §5.1): `Core::send_voice` sends a recording with its length and waveform, `Core::mark_played` tells the sender it was played, and messages carry `voice` and `listened`. FFI `send_voice`, `mark_played`, `voice_waveform`.
 - Fix: relay addresses that end in `/relay` (as presence answers can give them) are dialled by their base address, because iroh adds `/relay` itself. Before, such a path never connected.
