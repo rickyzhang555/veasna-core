@@ -205,6 +205,8 @@ impl Core {
         let mut enc: Vec<PublicKey> = mine.iter().map(|c| c.device_enc_pub).collect();
         enc.push(self.cert().device_enc_pub);
         enc.push(self.sync_keys().enc_public());
+        let pq = self.pq_keys_with_sync(&[], &mine, true)?;
+        let pq: Vec<(PublicKey, &[u8])> = pq.iter().map(|(k, ek)| (*k, ek.as_slice())).collect();
         let hlc = self.next_hlc(now_ms)?;
         let conv = dm_conv_uid(&me, &me);
         let env = seal(&Seal {
@@ -218,6 +220,7 @@ impl Core {
             sender: &self.dev,
             sender_cert: self.cert(),
             recipients: &enc,
+            pq_keys: &pq,
         })?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(

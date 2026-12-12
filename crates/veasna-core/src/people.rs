@@ -64,6 +64,11 @@ pub struct Person {
     pub reputation: Option<Reputation>,
     /// When their profile last changed (0: never sent one).
     pub profile_updated_ms: i64,
+    /// Quantum-safe key wraps to their devices (§2.4): "safe" (every device), "partial", "none";
+    /// empty for yourself.
+    pub pq_status: String,
+    /// How many of their devices published a key record.
+    pub pq_devices: u32,
 }
 
 fn avatar_ok(a: &BlobRef) -> bool {
@@ -527,6 +532,8 @@ impl Core {
             fingerprint: identity::identity_fingerprint(root),
             safety_number: if own { String::new() } else { identity::safety_number(&me, root) },
             badges: self.badges(root)?,
+            pq_status: if own { String::new() } else { self.pq_status(root, now_ms)?.0.as_str().to_owned() },
+            pq_devices: if own { 0 } else { self.pq_status(root, now_ms)?.1 },
             avatar_ready: avatar.as_ref().is_some_and(|s| self.has_blob(s)),
             avatar,
             reputation: self.reputation(root, now_ms)?,

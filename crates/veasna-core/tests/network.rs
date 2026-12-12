@@ -74,7 +74,7 @@ async fn request_accept_and_chat_over_quic() {
 
     a.core().send_text(&b_root, "over QUIC", None, now()).expect("send");
     a.kick();
-    assert!(matches!(next(&mut b_rx).await, Event::MessageAdded { .. }));
+    assert!(matches!(next_shown(&mut b_rx).await, Event::MessageAdded { .. }));
     assert_eq!(b.core().messages(&a_root, 5).expect("m")[0].text, "over QUIC");
 
     // The sender learns it was delivered once the ack is in.
@@ -127,7 +127,7 @@ async fn dial_back_and_delivery_report() {
     // Bob's device reports Alice's message back to her as a note (§4.5).
     a.core().send_text(&b_root, "hi", None, now()).expect("send");
     a.kick();
-    assert!(matches!(next(&mut b_rx).await, Event::MessageAdded { .. }));
+    assert!(matches!(next_shown(&mut b_rx).await, Event::MessageAdded { .. }));
     assert!(matches!(next(&mut a_rx).await, Event::Ignored));
     a.shutdown().await;
     b.shutdown().await;
@@ -151,8 +151,8 @@ async fn a_file_crosses_with_need_and_blob_frames() {
     let plain: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i.wrapping_mul(7) % 253) as u8).collect();
     a.core().send_file(&b_root, &plain, "big.bin", "", now()).expect("send");
     a.kick();
-    assert!(matches!(next(&mut b_rx).await, Event::MessageAdded { .. }));
-    let Event::FileReady { message_id, .. } = next(&mut b_rx).await else { panic!("file") };
+    assert!(matches!(next_shown(&mut b_rx).await, Event::MessageAdded { .. }));
+    let Event::FileReady { message_id, .. } = next_shown(&mut b_rx).await else { panic!("file") };
     assert_eq!(&b.core().file_bytes(message_id).expect("open")[..], &plain[..]);
     a.shutdown().await;
     b.shutdown().await;

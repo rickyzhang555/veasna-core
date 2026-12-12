@@ -21,8 +21,9 @@ use zeroize::Zeroizing;
 pub const MAX_ENVELOPE: usize = 64 * 1024;
 /// Lite marks expiry as `hlc_ms + 30 days`.
 pub const DEFAULT_TTL_MS: i64 = 30 * 86_400_000;
-/// Length of a hybrid (post-quantum) `ephemeral_pub`, which Lite v0.1 does not accept (§4.3).
-pub const HYBRID_EPHEMERAL_LEN: usize = 1120;
+/// Length of a hybrid (post-quantum) `ephemeral_pub`: the X25519 key, then the ML-KEM-768
+/// ciphertext (§4.3).
+pub const HYBRID_EPHEMERAL_LEN: usize = 32 + crate::pq::CT_LEN;
 
 /// The kind of an envelope. The number is the kind tag used in hashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +120,9 @@ pub struct Seal<'a> {
     /// Encryption keys of every receiving device: every device of every recipient root, plus
     /// every other device of the sender's own account. Duplicates are removed.
     pub recipients: &'a [PublicKey],
+    /// ML-KEM-768 keys from verified key records (§2.4), by the device encryption key they
+    /// belong to. A recipient found here gets a hybrid wrap; the others a classic one.
+    pub pq_keys: &'a [(PublicKey, &'a [u8])],
 }
 
 /// The random values a seal uses. Only tests fix them; real code uses [`seal`].
@@ -128,6 +132,8 @@ pub struct Randomness {
     pub payload_nonce: [u8; 12],
     /// One `(ephemeral X25519 secret, wrap nonce)` per distinct recipient, in order.
     pub wraps: Vec<([u8; 32], [u8; 12])>,
+    /// One ML-KEM message per recipient that gets a hybrid wrap, in recipient order.
+    pub kem: Vec<[u8; 32]>,
 }
 
 /// A successfully opened envelope.
@@ -203,6 +209,8 @@ fn kek(shared: &[u8; 32], eph_pub: &PublicKey, recipient: &PublicKey) -> Zeroizi
     out
 }
 
+/// Wraps the CEK for one device: classic, or hybrid when `pq` holds the device's ML-KEM key
+/// and the ML-KEM message (§4.3).
 fn wrap(
     cek: &[u8; 32],
     recipient: &PublicKey,
@@ -210,6 +218,7 @@ fn wrap(
     nonce: [u8; 12],
     conv: &[u8; 32],
     mbox: &[u8; 32],
+    pq: Option<(&[u8], &[u8; 32])>,
 ) -> Result<Recipient> {
     let eph = StaticSecret::from(eph_sk);
     let eph_pub = XPublic::from(&eph).to_bytes();
@@ -217,7 +226,15 @@ fn wrap(
     if !ss.was_contributory() {
         return Err(Error::BadSignature);
     }
-    let kek = kek(ss.as_bytes(), &eph_pub, recipient);
+    let mut eph_field = eph_pub.to_vec();
+    let kek = match pq {
+        None => kek(ss.as_bytes(), &eph_pub, recipient),
+        Some((ek, m)) => {
+            let (ct, ss_pq) = crate::pq::encaps(ek, m)?;
+            eph_field.extend_from_slice(&ct);
+            crate::pq::hybrid_kek(&ss_pq, ss.as_bytes(), &eph_pub, recipient, &ct)
+        }
+    };
     let enc_id = device_enc_id(recipient);
     let mut aad = Vec::with_capacity(72);
     aad.extend_from_slice(conv);
@@ -228,7 +245,7 @@ fn wrap(
         .map_err(|_| Error::DecryptFailed)?;
     Ok(Recipient {
         device_enc_id: hex::encode(enc_id),
-        ephemeral_pub: hex::encode(eph_pub),
+        ephemeral_pub: hex::encode(eph_field),
         nonce: hex::encode(nonce),
         wrapped_cek: hex::encode(wrapped),
     })
@@ -240,10 +257,13 @@ fn unwrap(
     conv: &[u8; 32],
     mbox: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if r.ephemeral_pub.len() == HYBRID_EPHEMERAL_LEN * 2 {
-        return Err(Error::Unsupported("hybrid post-quantum key wrap"));
+    let hybrid = r.ephemeral_pub.len() == HYBRID_EPHEMERAL_LEN * 2;
+    let field = hex::decode(&r.ephemeral_pub).map_err(|_| Error::Malformed("ephemeral_pub"))?;
+    if field.len() != 32 && !hybrid {
+        return Err(Error::Malformed("ephemeral_pub"));
     }
-    let eph_pub: PublicKey = hex_n(&r.ephemeral_pub, "ephemeral_pub")?;
+    let mut eph_pub = [0u8; 32];
+    eph_pub.copy_from_slice(&field[..32]);
     let nonce: [u8; 12] = hex_n(&r.nonce, "wrap nonce")?;
     let wrapped = hex::decode(&r.wrapped_cek).map_err(|_| Error::Malformed("wrapped_cek"))?;
     let own_pub = XPublic::from(own).to_bytes();
@@ -251,7 +271,13 @@ fn unwrap(
     if !ss.was_contributory() {
         return Err(Error::DecryptFailed);
     }
-    let kek = kek(ss.as_bytes(), &eph_pub, &own_pub);
+    let kek = if hybrid {
+        let ct = &field[32..];
+        let ss_pq = crate::pq::KemKeys::derive(own.as_bytes(), &own_pub).decaps(ct)?;
+        crate::pq::hybrid_kek(&ss_pq, ss.as_bytes(), &eph_pub, &own_pub, ct)
+    } else {
+        kek(ss.as_bytes(), &eph_pub, &own_pub)
+    };
     let mut aad = Vec::with_capacity(72);
     aad.extend_from_slice(conv);
     aad.extend_from_slice(mbox);
@@ -269,6 +295,12 @@ fn unwrap(
     Ok(out)
 }
 
+/// Unwraps one recipient entry's CEK with this device's key. For test vectors.
+#[doc(hidden)]
+pub fn unwrap_entry(r: &Recipient, own: &DeviceKeys, conv: &[u8; 32], mbox: &[u8; 32]) -> Result<[u8; 32]> {
+    Ok(*unwrap(r, own.enc_secret_ref(), conv, mbox)?)
+}
+
 /// Seals an envelope with fresh random keys and nonces. PROTOCOL §4.2.
 pub fn seal(s: &Seal<'_>) -> Result<Envelope> {
     let n = dedup(s.recipients).len();
@@ -276,6 +308,7 @@ pub fn seal(s: &Seal<'_>) -> Result<Envelope> {
         cek: random_bytes(),
         payload_nonce: random_bytes(),
         wraps: (0..n).map(|_| (random_bytes(), random_bytes())).collect(),
+        kem: (0..n).map(|_| random_bytes()).collect(),
     };
     let out = seal_with(s, &rnd);
     let mut cek = rnd.cek;
@@ -311,8 +344,15 @@ pub fn seal_with(s: &Seal<'_>, rnd: &Randomness) -> Result<Envelope> {
         .encrypt(Nonce::from_slice(&rnd.payload_nonce), Payload { msg: inner.as_bytes(), aad: &aad })
         .map_err(|_| Error::DecryptFailed)?;
     let mut wraps = Vec::with_capacity(recipients.len());
+    let mut kem = rnd.kem.iter();
     for (r, (eph, nonce)) in recipients.iter().zip(&rnd.wraps) {
-        wraps.push(wrap(&rnd.cek, r, *eph, *nonce, &s.conv_uid, &s.mailbox_tag)?);
+        let pq = match s.pq_keys.iter().find(|(k, _)| k == r) {
+            Some((_, ek)) => {
+                Some((*ek, kem.next().ok_or(Error::Malformed("one ML-KEM message per hybrid wrap"))?))
+            }
+            None => None,
+        };
+        wraps.push(wrap(&rnd.cek, r, *eph, *nonce, &s.conv_uid, &s.mailbox_tag, pq)?);
     }
     let mut env = Envelope {
         v: 1,
@@ -498,14 +538,28 @@ impl Envelope {
     /// Adds a wrap of the **same** CEK for another device, so it can open an envelope it was
     /// not first addressed to. The id, ciphertext and signature stay unchanged. PROTOCOL §7.2.
     /// Does nothing if the device already has a wrap.
-    pub fn rewrap(&mut self, own: &DeviceKeys, target_enc_pub: &PublicKey) -> Result<()> {
+    pub fn rewrap(
+        &mut self,
+        own: &DeviceKeys,
+        target_enc_pub: &PublicKey,
+        target_ek: Option<&[u8]>,
+    ) -> Result<()> {
         let (_, conv, mbox) = self.check_structure()?;
         let target_id = hex::encode(device_enc_id(target_enc_pub));
         if self.recipients.iter().any(|r| r.device_enc_id.eq_ignore_ascii_case(&target_id)) {
             return Ok(());
         }
         let cek = self.own_cek(own, &conv, &mbox)?;
-        let r = wrap(&cek, target_enc_pub, random_bytes(), random_bytes(), &conv, &mbox)?;
+        let m: [u8; 32] = random_bytes();
+        let r = wrap(
+            &cek,
+            target_enc_pub,
+            random_bytes(),
+            random_bytes(),
+            &conv,
+            &mbox,
+            target_ek.map(|ek| (ek, &m)),
+        )?;
         self.recipients.push(r);
         Ok(())
     }

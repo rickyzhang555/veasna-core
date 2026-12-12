@@ -237,6 +237,9 @@ pub struct Body {
     pub contact_accept: Option<ContactAccept>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub honour_certs: Option<Vec<String>>,
+    /// The sending device's ML-KEM key record, hex (§2.4). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pq_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub delivery_report: Option<DeliveryReport>,
     /// Blob hashes of a file sent in several parts by another app (§5). Lite only reads it, to

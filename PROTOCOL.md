@@ -38,7 +38,8 @@ offline. No server ever sees who talks to whom, or what they say.
 | Accounts with several devices (§2, §8) | Groups |
 | Adding contacts by link, QR code or 8-digit code (§3) | Voice and video calls |
 | 1:1 messages, replies, edits, deletes, reactions, read receipts, profiles (§4) | Secret chats with a double ratchet |
-| Files and pictures up to 64 MiB (§5) | Post-quantum keys and signatures (§2.4) |
+| Quantum-safe key wraps (§2.4) | |
+| Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4) |
 | Direct QUIC transport, LAN discovery (§6) | |
 | History and contacts on every own device (§7) | |
 | Offline mail on a relay (§9) | |
@@ -94,12 +95,41 @@ checked against the clock, so a device with a slow clock still accepts new certi
 A revocation is **sticky**: it never expires, and it beats every certificate for that device,
 whatever their dates. Vector: `device_revocation`.
 
-### 2.4 Post-quantum keys (not in v0.1)
+### 2.4 Post-quantum keys
 
-Other apps may attach ML-KEM-768 key records and ML-DSA-65 signatures. Lite v0.1 does **not**
-publish them. Because of that, peers send Lite only classic key wraps (§4.3) and never require a
-post-quantum signature from Lite. A Lite v0.1 receiver ignores the `sender_pq_sig` field. Support
-is planned for v0.2, and this section will then define the key record and the attestations.
+Every X25519 key has an **ML-KEM-768** (FIPS 203) key derived from it, so the 24 words still
+recover everything:
+
+```
+seed64   = HKDF-SHA256(salt = "imcloud-mlkem-seed-v1", ikm = x25519_sk, info = x25519_pub) → 64
+(ek, dk) = ML-KEM-768.KeyGen_internal(d = seed64[0..32], z = seed64[32..64])
+```
+
+(`seed64` is the 64-byte seed form of FIPS 203.) A device publishes its encapsulation key in a
+**key record** of 1 368 bytes:
+
+```
+"imcloud-pqkey-v1"(16) ‖ user_root_pub(32) ‖ device_sign_pub(32) ‖ device_enc_pub(32)
+‖ mlkem768_ek(1184) ‖ issued_at_ms(8, BE) ‖ Ed25519(device_sign_sk, all preceding bytes)(64)
+```
+
+**Announcing.** A device makes its record once and sends it hex in the body field `pq_key`,
+alone in a note (§4.5), to its own other devices and to every approved contact. It sends it again
+whenever its own or that contact's device set changes.
+
+**Receiving.** A receiver that hasn't blocked the sender keeps a record only when it verifies
+and names the very device that signed the envelope (root, signing key and encryption key all
+match its certificate). The newer `issued_at_ms` wins. Records are **never dropped**, so wraps to
+that device stay hybrid (pinning).
+
+**Sending.** A wrap to a device whose record is known is hybrid (§4.3). Other devices get classic
+wraps, because an app without ML-KEM can't open a hybrid wrap. The account sync key (§7.2) is
+held by every own device, so its wrap is hybrid only while every own device has a record.
+
+**What it covers.** Hybrid wraps keep message keys safe from a future quantum computer that
+records traffic today. The signatures are still Ed25519. Other apps may also send ML-DSA-65
+records (`pq_cert`, `pq_device_claim`) and a `sender_pq_sig` in the sealed payload; Lite ignores
+them and sends none yet (planned). Vector: `pq_wrap`.
 
 ### 2.5 Derived values
 
@@ -607,9 +637,19 @@ KEK = HKDF-SHA256(salt = "imcloud-env-wrap-v1", ikm = ss, info = eph_pub ‖ rec
 wrapped_cek = ChaCha20-Poly1305(KEK, nonce = random 12, CEK, aad = conv_uid ‖ mailbox_tag ‖ device_enc_id)
 ```
 
-*Note:* other apps may send a hybrid wrap, in which `ephemeral_pub` is 1 120 bytes long (it adds
-an ML-KEM-768 ciphertext). Lite v0.1 publishes no ML-KEM key, so it never receives one. A
-receiver MUST tell the two kinds apart by length and MAY reject the long kind.
+**Hybrid wrap** (to a device with a key record, §2.4):
+
+```
+(mlkem_ct, ss_pq) = ML-KEM-768.Encaps(recipient_ek)                  mlkem_ct is 1 088 bytes
+ss_ec = X25519(eph_sk, recipient_enc_pub)                            reject if all-zero
+KEK   = HKDF-SHA256(salt = H("imcloud-wrap-pq-v1" ‖ eph_pub ‖ recipient_enc_pub ‖ mlkem_ct),
+                    ikm = ss_pq ‖ ss_ec, info = "imcloud-wrap-pq-v1") → 32
+ephemeral_pub = hex(eph_pub ‖ mlkem_ct)                              1 120 bytes, 2 240 hex
+```
+
+The nonce, AAD and `wrapped_cek` are as for a classic wrap. The ciphertext rides inside
+`ephemeral_pub` so relays and apps that pass envelopes on keep it. A receiver tells the two kinds
+apart by the length of `ephemeral_pub`. Vector: `pq_wrap`.
 
 ### 4.4 Opening
 
@@ -643,6 +683,7 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `mailbox_helper` | §9.3 | note | Where my offline mail waits |
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
 | `honour_certs` | [cert hex] | note | Honour badges (§2.6) |
+| `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
 | `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. |
@@ -1419,6 +1460,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 | Date | Change |
 |---|---|
 | 2026-12-13 | §4.8 P2P groups, as ImCloud / Nokor IM speak them: `group_uid` and the group mailbox tag, the `group_event` key hand-out (kind 7) and how it is received, group messages sealed once with the epoch key (`group_epoch`, `msg_key` HKDF, `\0ge` in the AAD and id), delivery without agents, members and rotation. Vector `groups`, opened by ImCloud's own code (the init event's body bytes match ImCloud's encoding). |
+| 2026-12-13 | §2.4 post-quantum key wraps: the ML-KEM-768 key derived from each X25519 key, the 1 368-byte key record in `pq_key` notes, pinning, and the hybrid wrap of §4.3 (`ephemeral_pub` = X25519 key ‖ ML-KEM ciphertext). Vector `pq_wrap`. Checked live: ImCloud's loopback account switched to hybrid wraps once Lite published its record, and opened Lite's. ML-DSA signatures stay later. |
 | 2026-12-13 | §5.1 voice messages: `voice_note` (length and 5-bit waveform) next to an audio blob, `voice_played` notes; `waveform` vector. Field names are Lite's own: ImCloud's public spec names none for P2P, so ImCloud apps show these as audio files. |
 | 2026-12-12 | §9.6 dial relay URLs by their base: cut a final `/relay` (found live on n0/n1). |
 | 2026-12-12 | §2.7.5 Lite now keeps name certs and witnesses, witnesses contacts' names (Verified and issuer keys), searches the member directory, hands in its directory profile, holds the task lease and recalculates. Vectors `witness_bob`, `dir_profile` checked from Rust. |

@@ -141,6 +141,18 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE messages ADD COLUMN listened INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 10: devices' ML-KEM key records (§2.4). Rows are never dropped: a device that once had one
+    // keeps getting hybrid wraps (pinning).
+    r#"
+    CREATE TABLE pq_keys (
+        device_sign BLOB PRIMARY KEY,
+        root BLOB NOT NULL,
+        enc_pub BLOB NOT NULL,
+        record BLOB NOT NULL,
+        issued_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX pq_keys_enc ON pq_keys (enc_pub);
+    "#,
 ];
 
 /// An open store.

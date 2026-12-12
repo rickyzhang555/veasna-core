@@ -646,6 +646,9 @@ impl Node {
             if let Err(e) = self.core().sync_contacts(now_ms()) {
                 tracing::debug!("contact snapshot: {e}");
             }
+            if let Err(e) = self.core().announce_pq(now_ms()) {
+                tracing::debug!("post-quantum key record: {e}");
+            }
             self.start_pushes();
             self.start_mailbox_puts();
             tokio::select! {

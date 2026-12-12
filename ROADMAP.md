@@ -75,7 +75,7 @@ laptop shows the whole chat history.
 
 ## Later
 
-Post-quantum keys (PROTOCOL §2.4), groups, calls. Voice messages are in the engine (PROTOCOL §5.1).
+Post-quantum signatures (ML-DSA, PROTOCOL §2.4), groups, calls. Voice messages (PROTOCOL §5.1) and quantum-safe key wraps (§2.4) are in the engine.
 
 **Phones**: `crates/veasna-ffi` puts the engine behind one UniFFI object (`Messenger`) for Kotlin
 and Swift, with the same calls the desktop app makes.

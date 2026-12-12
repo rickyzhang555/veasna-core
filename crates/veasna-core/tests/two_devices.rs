@@ -351,3 +351,31 @@ fn a_voice_message_and_its_played_note() {
     bad.voice_note = None;
     assert!(bad.blob.is_some());
 }
+
+#[test]
+fn key_records_turn_wraps_hybrid() {
+    // PROTOCOL §2.4: once a contact's device published its ML-KEM record, our wraps to it are
+    // hybrid; before that they stay classic, so an older app can still open them.
+    let (mut a, mut b) = friends();
+    let wrap_len = |c: &Core, to: &Core| -> usize {
+        let o = c.due(T0 + 20).expect("due");
+        let e = o.iter().find(|o| o.device_sign_pub == to.cert().device_sign_pub).expect("for them");
+        e.envelopes.last().expect("env").recipients.iter().map(|r| r.ephemeral_pub.len()).max().unwrap_or(0)
+    };
+    a.send_text(&b.root(), "before", None, T0 + 10).expect("text");
+    assert_eq!(wrap_len(&a, &b), 64, "classic before any record");
+    carry(&mut a, &mut b, T0 + 11);
+    assert_eq!(b.person(&a.root(), T0 + 11).expect("p").pq_status, "none");
+
+    assert!(b.announce_pq(T0 + 12).expect("announce"));
+    assert!(!b.announce_pq(T0 + 13).expect("once"), "sent only when something changed");
+    carry(&mut b, &mut a, T0 + 14);
+    let p = a.person(&b.root(), T0 + 14).expect("p");
+    assert_eq!((p.pq_status.as_str(), p.pq_devices), ("safe", 1));
+
+    a.send_text(&b.root(), "after", None, T0 + 15).expect("text");
+    assert_eq!(wrap_len(&a, &b), 2 * 1120, "hybrid once they have a record");
+    carry(&mut a, &mut b, T0 + 16);
+    let m = b.messages(&a.root(), 5).expect("m");
+    assert_eq!(m.last().map(|m| m.text.as_str()), Some("after"));
+}

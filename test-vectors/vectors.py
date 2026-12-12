@@ -343,6 +343,47 @@ def score(base, b, n, grants=0, flagged=False):
     return base + min(500, earned) + grants
 
 
+def pq_vectors():
+    """Hybrid key wrap (§2.4, §4.3). The ML-KEM ciphertext is fixed bytes, not a real
+    encapsulation: ML-KEM's implicit rejection still gives a fixed shared secret, so the
+    vector checks the key derivation, decapsulation, KEK and wrap without a random step."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+    rx_sk = bytes([0x21] * 32)
+    rx_pub = x_pub(rx_sk)
+    seed = hkdf(b"imcloud-mlkem-seed-v1", rx_sk, rx_pub, 64)
+    dk = mlkem.MLKEM768PrivateKey.from_seed_bytes(seed)
+    ek = dk.public_key().public_bytes_raw()
+    ct = b"".join(H(b"veasna-pq-vector-ct", bytes([i])) for i in range(34))[:1088]
+    ss_pq = dk.decapsulate(ct)
+    eph_sk = bytes([0x22] * 32)
+    eph_pub = x_pub(eph_sk)
+    ss_ec = x_dh(eph_sk, rx_pub)
+    kek = hkdf(H(b"imcloud-wrap-pq-v1", eph_pub, rx_pub, ct), ss_pq + ss_ec, b"imcloud-wrap-pq-v1")
+    conv, mbox = bytes([0x31] * 32), bytes([0x32] * 32)
+    enc_id = H(rx_pub)[:8]
+    cek, nonce = bytes([0x33] * 32), bytes([0x34] * 12)
+    wrapped = ChaCha20Poly1305(kek).encrypt(nonce, cek, conv + mbox + enc_id)
+    return {
+        "input": {
+            "recipient_x25519_sk": rx_sk.hex(),
+            "ephemeral_sk": eph_sk.hex(),
+            "conv_uid": conv.hex(),
+            "mailbox_tag": mbox.hex(),
+            "cek": cek.hex(),
+            "nonce": nonce.hex(),
+        },
+        "mlkem_ek_sha256": H(ek).hex(),
+        "ss_pq": ss_pq.hex(),
+        "kek": kek.hex(),
+        "recipient": {
+            "device_enc_id": enc_id.hex(),
+            "ephemeral_pub": (eph_pub + ct).hex(),
+            "nonce": nonce.hex(),
+            "wrapped_cek": wrapped.hex(),
+        },
+    }
+
+
 def pack_waveform(samples):
     v = 0
     for i, x in enumerate(samples[:100]):
@@ -470,6 +511,7 @@ def main():
             "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (§5.1)",
             "packed_hex": pack_waveform([i % 32 for i in range(100)]).hex(),
         },
+        "pq_wrap": pq_vectors(),
         "cert_announcement": cert_announcement(A, a_cert, T0),
         "link": link_vectors(),
     }

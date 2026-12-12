@@ -121,6 +121,7 @@ fn vector_seal(v: &Value) -> (Party, Party, DeviceCert, DeviceCert, Envelope) {
         sender: &a.dev,
         sender_cert: &ac,
         recipients: &[b.dev.enc_public(), a.dev.enc_public(), b.dev.enc_public()],
+        pq_keys: &[],
     };
     let rnd = Randomness {
         cek: h32(&input["cek"]),
@@ -131,6 +132,7 @@ fn vector_seal(v: &Value) -> (Party, Party, DeviceCert, DeviceCert, Envelope) {
             .iter()
             .map(|w| (h32(&w["ephemeral_sk"]), h12(&w["nonce"])))
             .collect(),
+        kem: vec![],
     };
     let sig_input =
         envelope::signature_input(Kind::Message, &seal.conv_uid, &seal.mailbox_tag, hlc, 42, body.as_bytes());
@@ -164,7 +166,7 @@ fn envelope_open_by_both_devices() {
     let c = DeviceKeys::generate();
     assert_eq!(env.open(&c, T0, &[]).err(), Some(Error::NotForThisDevice));
     let mut synced = env.clone();
-    synced.rewrap(&a.dev, &c.enc_public()).expect("rewraps");
+    synced.rewrap(&a.dev, &c.enc_public(), None).expect("rewraps");
     assert_eq!(synced.id, env.id);
     assert_eq!(
         synced.open(&c, T0, &[]).expect("opens after rewrap").body_json,
@@ -207,6 +209,7 @@ fn envelope_keeps_unknown_fields_and_body_bytes() {
         sender: &a.dev,
         sender_cert: &ac,
         recipients: &[b.dev.enc_public()],
+        pq_keys: &[],
     })
     .expect("seals");
     let mut json: Value = serde_json::from_str(&env.to_json()).expect("json");
@@ -565,4 +568,24 @@ fn waveform() {
     let packed = veasna_proto::body::pack_waveform(&samples);
     assert_eq!(packed.to_vec(), bytes(&v["waveform"]["packed_hex"]));
     assert_eq!(veasna_proto::body::unpack_waveform(&packed), samples);
+}
+
+#[test]
+fn pq_wrap() {
+    use veasna_proto::envelope::{Recipient, unwrap_entry};
+    use veasna_proto::identity::DeviceKeys;
+    let v = v();
+    let p = &v["pq_wrap"];
+    let i = &p["input"];
+    let sk = h32(&i["recipient_x25519_sk"]);
+    let keys = DeviceKeys::from_secrets(&[7; 32], &sk);
+    let ek = veasna_proto::pq::ek_of(&keys);
+    assert_eq!(veasna_proto::sha256(&[&ek]).to_vec(), bytes(&p["mlkem_ek_sha256"]));
+    let r: Recipient = serde_json::from_value(p["recipient"].clone()).expect("recipient");
+    let (conv, mbox) = (h32(&i["conv_uid"]), h32(&i["mailbox_tag"]));
+    assert_eq!(unwrap_entry(&r, &keys, &conv, &mbox).expect("hybrid unwrap").to_vec(), bytes(&i["cek"]));
+    // A changed ciphertext gives another ML-KEM secret, so the wrap no longer opens.
+    let mut bad = r.clone();
+    bad.ephemeral_pub.replace_range(100..102, if &bad.ephemeral_pub[100..102] == "00" { "01" } else { "00" });
+    assert!(unwrap_entry(&bad, &keys, &conv, &mbox).is_err());
 }

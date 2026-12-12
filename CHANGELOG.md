@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Quantum-safe key wraps (PROTOCOL §2.4): each device publishes an ML-KEM-768 key record to its own devices and contacts, and messages to a device whose record is known are wrapped with X25519 and ML-KEM together. Records are pinned. `Person` (and FFI `PersonView`) gain `pq_status` (`safe`, `partial`, `none`) and `pq_devices`. Works with ImCloud and Nokor IM apps.
 - Voice messages (PROTOCOL §5.1): `Core::send_voice` sends a recording with its length and waveform, `Core::mark_played` tells the sender it was played, and messages carry `voice` and `listened`. FFI `send_voice`, `mark_played`, `voice_waveform`.
 - Fix: relay addresses that end in `/relay` (as presence answers can give them) are dialled by their base address, because iroh adds `/relay` itself. Before, such a path never connected.
 - Reputation, the rest (§2.7.3, §2.7.5): `@@name` certificates and their witnesses are kept and passed on, a name shows only once someone besides the registrar vouches for it, Verified members witness their contacts' names, the member directory can be searched (`Node::dir_search`, `dir_thumb`) and joined (`Core::set_dir_profile`), and one device per account holds the task lease and resends its evidence once a day. `veasna-ffi`: `name_cert` (with the `.veasna-cert` file), `dir_search`, `dir_thumb`, `dir_settings`, `set_dir_profile`, `set_lease_rank`.

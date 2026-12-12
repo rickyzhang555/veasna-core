@@ -62,8 +62,9 @@ impl Core {
         if env.recipients.is_empty() {
             return Ok(Some(env));
         }
-        if env.rewrap(&self.dev, &to.device_enc_pub).is_err() {
-            env.rewrap(&self.sync_keys(), &to.device_enc_pub)?;
+        let ek = self.pq_ek_of_device(&to.device_sign_pub, &to.device_enc_pub)?;
+        if env.rewrap(&self.dev, &to.device_enc_pub, ek.as_deref()).is_err() {
+            env.rewrap(&self.sync_keys(), &to.device_enc_pub, ek.as_deref())?;
         }
         Ok(Some(env))
     }
