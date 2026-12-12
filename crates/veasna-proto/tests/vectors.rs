@@ -540,4 +540,20 @@ fn endorsement_and_name_records() {
     let mut bad = bytes(&r["name_cert_sok77"]);
     bad[16] ^= 1;
     assert!(NameCert::verify(&bad).is_err());
+    // A name witness by bob (a Verified member, say) and alice's directory profile.
+    use veasna_proto::rep::{DirProfile, NameWitness, armor_name_cert};
+    let w = NameWitness::sign(&bob, &nc.raw, t);
+    assert_eq!(w.raw, bytes(&r["witness_bob"]));
+    assert_eq!(hex::encode(w.cert_sha), r["name_cert_sha256"].as_str().expect("sha"));
+    let back = NameWitness::verify(&w.raw).expect("witness");
+    assert!(back.is_for(&nc.raw) && back.witness == bob.public());
+    let mut bad = w.raw.clone();
+    bad[30] ^= 1;
+    assert!(NameWitness::verify(&bad).is_err());
+    let d = DirProfile::sign(&alice, 1, "Sokha", [9; 32], t).expect("profile");
+    assert_eq!(d.raw, bytes(&r["dir_profile"]));
+    assert_eq!(DirProfile::verify(&d.raw).expect("dir").display, "Sokha");
+    let file = armor_name_cert(&nc.raw, &[w.raw]);
+    assert!(file.starts_with("-----BEGIN VEASNA NAME CERTIFICATE-----\n"));
+    assert!(file.contains("-----END VEASNA NAME WITNESS-----\n"));
 }

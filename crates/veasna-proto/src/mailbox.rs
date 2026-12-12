@@ -357,9 +357,78 @@ pub enum Frame {
         #[serde(default)]
         devices: Vec<SeenDevice>,
     },
+    /// Signed records for the relay to check and keep (`reputation`): name witnesses, directory
+    /// profiles (with the thumbnail in `extra`), and, with `recalc`, all the holder's evidence.
+    RepSubmit {
+        recs: Vec<RepRec>,
+        #[serde(default)]
+        recalc: bool,
+    },
+    /// A person's name certificate and its witnesses.
+    RepCert {
+        root: String,
+    },
+    RepCertOk {
+        #[serde(default)]
+        cert: String,
+        #[serde(default)]
+        witnesses: Vec<String>,
+    },
+    /// The member directory: an exact `@@name`.
+    RepLookup {
+        name: String,
+    },
+    /// The member directory: a search (≥ 3 characters; a leading `@@` searches names only).
+    RepSearch {
+        q: String,
+    },
+    RepDir {
+        #[serde(default)]
+        results: Vec<DirEntry>,
+    },
+    /// A public thumbnail by its SHA-256.
+    RepThumb {
+        sha: String,
+    },
+    RepThumbOk {
+        #[serde(default)]
+        data: String,
+    },
+    /// The device vote: take or keep this identity's task lease (§2.7.5).
+    RepLease {
+        rank: u8,
+    },
+    RepLeaseOk {
+        #[serde(default)]
+        device: String,
+        #[serde(default)]
+        until: i64,
+        #[serde(default)]
+        mine: bool,
+    },
     /// A frame this version doesn't know (another feature of the relay). Never sent.
     #[serde(skip_serializing)]
     Unknown,
+}
+
+/// One record in a `rep_submit`, hex.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepRec {
+    pub rec: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra: String,
+}
+
+/// One person in a directory answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirEntry {
+    pub root: String,
+    pub name: String,
+    pub level: u8,
+    pub display: String,
+    /// SHA-256 of their public thumbnail, hex; empty when none.
+    pub thumb: String,
 }
 
 /// What a relay tells the holder about their own reputation (`rep_standing_ok`).

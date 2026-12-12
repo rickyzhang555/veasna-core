@@ -121,6 +121,22 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE TABLE unblocked (root BLOB PRIMARY KEY, at_ms INTEGER NOT NULL);
     "#,
+    // 8: name certificates with witnesses, names we witnessed, records for the relays (§2.7.3)
+    r#"
+    CREATE TABLE name_certs (
+        holder BLOB PRIMARY KEY,
+        cert BLOB NOT NULL,
+        witnesses TEXT NOT NULL DEFAULT '[]',
+        updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE witnessed (
+        holder BLOB NOT NULL,
+        cert_sha BLOB NOT NULL,
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (holder, cert_sha)
+    );
+    CREATE TABLE rep_pending (rec BLOB PRIMARY KEY, extra BLOB NOT NULL, added_ms INTEGER NOT NULL);
+    "#,
 ];
 
 /// An open store.

@@ -25,7 +25,7 @@ are small, self-contained and covered by test vectors.
 - [x] §2.6 honour certificates (verify, the deciding certificate)
 - [x] §2.7 score stamps (verify; Lite reads stamps and badges from the relays)
 - [x] §2.7 endorsing contacts and picking a `@@name` (standing, `rep_pow`, `endorsement` notes)
-- [ ] §2.7 witnessing names, the member directory, `recalc`, the task lease
+- [x] §2.7 witnessing names, the member directory, `recalc`, the task lease
 
 **Done when** every vector passes and fuzzing (`cargo fuzz`) of `open`, the card parser and the
 frame decoder has run for an hour without a crash.
