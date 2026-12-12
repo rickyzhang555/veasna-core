@@ -668,3 +668,93 @@ fn groups() {
     wrong.group_epoch = Some(2);
     assert!(wrong.group_of().is_err(), "the epoch is in the id");
 }
+
+const MLDSA_RECORDS: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-vectors/mldsa_records.json"));
+
+fn ed_verify(public: &[u8; 32], msg: &[u8], sig: &[u8]) {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let sig = Signature::from_slice(sig).expect("64-byte signature");
+    VerifyingKey::from_bytes(public).expect("key").verify(msg, &sig).expect("signature verifies");
+}
+
+#[test]
+fn quick_drop() {
+    use base64::Engine as _;
+    let v = v();
+    let q = &v["quick_drop"];
+    let alice = party(&v, "alice");
+    // §6.5.1 beacon
+    let day = q["beacon"]["utc_day"].as_i64().expect("day");
+    let tag =
+        veasna_proto::sha256(&[b"ImCloud-QuickDrop-v1\0", &alice.dev.sign_public(), &day.to_be_bytes()]);
+    let mut dgram = b"IQD1".to_vec();
+    dgram.extend_from_slice(&tag[..16]);
+    dgram.extend_from_slice(&50000u16.to_be_bytes());
+    assert_eq!(dgram, bytes(&q["beacon"]["datagram"]));
+    // §6.5.3 hello: the certificate and the signature over the handshake hash
+    let hello: Value =
+        serde_json::from_str(q["classic"]["hello_alice_json"].as_str().expect("json")).expect("hello");
+    assert_eq!(hello["t"], "hello");
+    let b64 = base64::engine::general_purpose::STANDARD;
+    assert_eq!(
+        b64.decode(hello["cert"].as_str().expect("cert")).expect("b64"),
+        bytes(&v["device_certificate"]["hex"])
+    );
+    let mut msg = b"ImCloud Quick Drop v1 hello\0I".to_vec();
+    msg.extend_from_slice(&bytes(&q["classic"]["handshake_hash"]));
+    ed_verify(&alice.dev.sign_public(), &msg, &b64.decode(hello["sig"].as_str().expect("sig")).expect("b64"));
+    // §6.5.2 framing: every Noise message is len(u16 BE) ‖ message; a control message starts with a
+    // 4-byte length (one 20-byte transport message)
+    for f in q["classic"]["drop"].as_array().expect("drop") {
+        let w = bytes(&f["wire"]);
+        let first = u16::from_be_bytes([w[0], w[1]]) as usize;
+        assert!(2 + first <= w.len());
+        if f["what"] != "file bytes" {
+            assert_eq!(first, 4 + 16, "{}", f["what"]);
+        }
+    }
+    assert_eq!(q["hybrid"]["msg1_len"], 32 + 16 + 8 + 1184);
+}
+
+#[test]
+fn mldsa_records() {
+    let v = v();
+    let m = &v["mldsa"];
+    let recs: Value = serde_json::from_str(MLDSA_RECORDS).expect("records");
+    let alice = party(&v, "alice");
+    let cert = bytes(&v["device_certificate"]["hex"]);
+    let sha = |b: &[u8]| hex::encode(veasna_proto::sha256(&[b]));
+    // §2.4.1 pq_cert v1 and v2: layout and the root's Ed25519 binding of its ML-DSA key
+    for (name, magic, v2) in
+        [("pq_cert_v1", b"imcloud-pqcert-1", false), ("pq_cert_v2", b"imcloud-pqcert-2", true)]
+    {
+        let r = bytes(&recs[name]);
+        assert_eq!(r.len(), if v2 { 7501 } else { 5549 });
+        assert_eq!(&r[..16], magic);
+        assert_eq!(&r[16..216], &cert[..]);
+        let root_pk = &r[216..2168];
+        assert_eq!(sha(root_pk), m["root_mldsa_pub_sha256"].as_str().expect("sha"));
+        let mut at = 2168;
+        if v2 {
+            assert_eq!(sha(&r[at..at + 1952]), m["device_mldsa_pub_sha256"].as_str().expect("sha"));
+            at += 1952;
+        }
+        let issued = i64::from_be_bytes(r[at..at + 8].try_into().expect("8 bytes"));
+        assert_eq!(issued, v["device_certificate"]["issued_at_ms"].as_i64().expect("t0") + 5000);
+        let bind = &r[at + 8..at + 72];
+        assert_eq!(hex::encode(bind), m["root_bind_sig"].as_str().expect("bind"));
+        let mut msg = b"imcloud-pqroot-v1\0".to_vec();
+        msg.extend_from_slice(&alice.root.public());
+        msg.extend_from_slice(root_pk);
+        ed_verify(&alice.root.public(), &msg, bind);
+        assert_eq!(sha(&r[..at + 72]), m[name]["signed_sha256"].as_str().expect("sha"));
+        assert_eq!(sha(&r), m[name]["sha256"].as_str().expect("sha"));
+    }
+    // §2.4.1 device claim
+    let c = bytes(&recs["pq_device_claim"]);
+    assert_eq!(c.len(), 5309);
+    assert_eq!(&c[..16], b"imcloud-pqdev-1\0");
+    assert_eq!(&c[16..48], &alice.dev.sign_public());
+    assert_eq!(sha(&c[48..2000]), m["device_mldsa_pub_sha256"].as_str().expect("sha"));
+}

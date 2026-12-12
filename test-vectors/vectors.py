@@ -411,6 +411,206 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
         "message": {"body_json": msg_body.decode(), "msg_key": key.hex(), "aad_hex": aad.hex(), "envelope": env},
     }
 
+# ---------------------------------------------------------------- Noise (§6.5.3)
+
+def noise_hkdf(ck, ikm, n):
+    temp = hmac.new(ck, ikm, hashlib.sha256).digest()
+    out, prev = [], b""
+    for i in range(1, n + 1):
+        prev = hmac.new(temp, prev + bytes([i]), hashlib.sha256).digest()
+        out.append(prev)
+    return out
+
+
+def noise_nonce(n):
+    return b"\0" * 4 + n.to_bytes(8, "little")
+
+
+class NoiseState:
+    """The Noise symmetric state (Noise spec §5.2), enough for XX and XXpsk3."""
+
+    def __init__(self, name, prologue):
+        n = name.encode()
+        self.h = n.ljust(32, b"\0") if len(n) <= 32 else H(n)
+        self.ck, self.k, self.n = self.h, None, 0
+        self.mix_hash(prologue)
+
+    def mix_hash(self, data):
+        self.h = H(self.h, data)
+
+    def mix_key(self, ikm):
+        self.ck, self.k = noise_hkdf(self.ck, ikm, 2)
+        self.n = 0
+
+    def mix_key_and_hash(self, ikm):
+        self.ck, th, self.k = noise_hkdf(self.ck, ikm, 3)
+        self.mix_hash(th)
+        self.n = 0
+
+    def encrypt_and_hash(self, plain):
+        if self.k is None:
+            c = plain
+        else:
+            c = ChaCha20Poly1305(self.k).encrypt(noise_nonce(self.n), plain, self.h)
+            self.n += 1
+        self.mix_hash(c)
+        return c
+
+
+def noise_xx(i_s, r_s, i_e, r_e, prologue, p1, p2, p3, psk=None):
+    """One XX (or XXpsk3 when psk is given) handshake with fixed keys: (m1, m2, m3, hash, k_i2r, k_r2i)."""
+    st = NoiseState("Noise_XXpsk3_25519_ChaChaPoly_SHA256" if psk else "Noise_XX_25519_ChaChaPoly_SHA256", prologue)
+    ie, re, rs = x_pub(i_e), x_pub(r_e), x_pub(r_s)
+    st.mix_hash(ie)
+    if psk:
+        st.mix_key(ie)
+    m1 = ie + st.encrypt_and_hash(p1)
+    st.mix_hash(re)
+    if psk:
+        st.mix_key(re)
+    st.mix_key(x_dh(i_e, re))
+    m2 = re + st.encrypt_and_hash(rs)
+    st.mix_key(x_dh(i_e, rs))
+    m2 += st.encrypt_and_hash(p2)
+    m3 = st.encrypt_and_hash(x_pub(i_s))
+    st.mix_key(x_dh(i_s, re))
+    if psk:
+        st.mix_key_and_hash(psk)
+    m3 += st.encrypt_and_hash(p3)
+    k1, k2 = noise_hkdf(st.ck, b"", 2)
+    return m1, m2, m3, st.h, k1, k2
+
+
+class NoiseSender:
+    def __init__(self, k):
+        self.k, self.n = k, 0
+
+    def frame(self, plain):
+        """One Noise transport message on the TCP stream: u16 BE length ‖ ciphertext."""
+        c = ChaCha20Poly1305(self.k).encrypt(noise_nonce(self.n), plain, b"")
+        self.n += 1
+        return struct.pack(">H", len(c)) + c
+
+    def control(self, obj):
+        """A Quick Drop control message: a frame with its u32 BE length, then the JSON in frames."""
+        data = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+        out = self.frame(struct.pack(">I", len(data)))
+        for i in range(0, len(data), 65519):
+            out += self.frame(data[i:i + 65519])
+        return out
+
+
+def qd_tag(sign_pub, day):
+    return H(b"ImCloud-QuickDrop-v1\0", sign_pub, be8(day))[:16]
+
+
+def quick_drop_vectors(T0, a_sign, a_enc, a_cert, b_sign, b_enc, b_cert):
+    """Quick Drop (§6.5): beacon, a classic and a hybrid handshake, and a whole one-file drop."""
+    import base64
+    b64 = lambda b: base64.b64encode(b).decode()
+    DAY = 86_400_000
+    prologue = b"ImCloud Quick Drop v1"
+    a_e, b_e = b"\x61" * 32, b"\x62" * 32
+    capable = b"IMPQNX2-capable"
+    m1, m2, m3, hh, k1, k2 = noise_xx(a_enc, b_enc, a_e, b_e, prologue, b"", capable, b"")
+
+    def hello(sign_seed, cert_raw, role, name, hh=hh):
+        sig = ed_sign(sign_seed, b"ImCloud Quick Drop v1 hello\0" + role + hh)
+        return {"t": "hello", "v": 1, "cert": b64(cert_raw), "sig": b64(sig), "device": name}
+
+    a_out, b_out = NoiseSender(k1), NoiseSender(k2)
+    content = b"hello"
+    offer = {"t": "offer", "id": "0102030405060708090a0b0c",
+             "items": [{"p": "Photos/hello.txt", "s": len(content)}, {"p": "Photos/empty", "s": 0, "d": True}]}
+    a_hello, b_hello = hello(a_sign, a_cert, b"I", "Alice's Mac"), hello(b_sign, b_cert, b"R", "Bob's phone")
+    drop = [
+        ("alice", "hello", a_out.control(a_hello)),
+        ("bob", "hello", b_out.control(b_hello)),
+        ("alice", "offer", a_out.control(offer)),
+        ("bob", "answer", b_out.control({"t": "answer", "accept": True, "reason": ""})),
+        ("alice", "file bytes", a_out.frame(content)),
+        ("alice", "fileEnd", a_out.control({"t": "fileEnd", "sha256": H(content).hex()})),
+        ("bob", "done", b_out.control({"t": "done"})),
+    ]
+    # Hybrid (v2): the initiator's one-off ML-KEM key, a fixed ciphertext (implicit rejection still
+    # gives a fixed shared secret, as in pq_wrap), the shared secret as the psk.
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+    kem_secret = b"\x63" * 32
+    dk = mlkem.MLKEM768PrivateKey.from_seed_bytes(hkdf(b"imcloud-mlkem-seed-v1", kem_secret, x_pub(kem_secret), 64))
+    ek = dk.public_key().public_bytes_raw()
+    ct = b"".join(H(b"veasna-qd-vector-ct", bytes([i])) for i in range(34))[:1088]
+    ss = dk.decapsulate(ct)
+    q1, q2, q3, qh, qk1, _ = noise_xx(a_enc, b_enc, a_e, b_e, prologue, b"IMPQNX2\0" + ek, ct, b"", psk=ss)
+    day = T0 // DAY
+    return {
+        "input": "alice dials bob on the LAN at T0. Noise static keys = device_enc_sk (alice 03 x 32, bob 13 x 32); "
+                 "ephemeral keys alice 61 x 32, bob 62 x 32. Hybrid: ML-KEM key from secret 63 x 32, fixed ciphertext.",
+        "beacon": {"device_sign_pub": ed_pub(a_sign).hex(), "utc_day": day, "tcp_port": 50000,
+                   "tag": qd_tag(ed_pub(a_sign), day).hex(),
+                   "datagram": (b"IQD1" + qd_tag(ed_pub(a_sign), day) + struct.pack(">H", 50000)).hex()},
+        "classic": {"msg1": m1.hex(), "msg2": m2.hex(), "msg3": m3.hex(), "handshake_hash": hh.hex(),
+                    "hello_alice_json": json.dumps(a_hello, separators=(",", ":"), ensure_ascii=False),
+                    "drop": [{"from": f, "what": w, "wire": b.hex()} for f, w, b in drop]},
+        "hybrid": {"mlkem_secret": kem_secret.hex(), "mlkem_ek_sha256": H(ek).hex(), "ciphertext_sha256": H(ct).hex(),
+                   "psk": ss.hex(), "msg1_len": len(q1), "msg1": q1.hex(), "msg2": q2.hex(), "msg3": q3.hex(),
+                   "handshake_hash": qh.hex(),
+                   "hello_alice_wire": NoiseSender(qk1).control(hello(a_sign, a_cert, b"I", "Alice's Mac", qh)).hex()},
+    }
+
+
+# ---------------------------------------------------------------- ML-DSA-65 (§2.4.1)
+
+def mldsa_key(salt, seed, info):
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+    return mldsa.MLDSA65PrivateKey.from_seed_bytes(hkdf(salt, seed, info))
+
+
+def mldsa_vectors(T0, a_root, a_sign, a_cert, env_sig_input, rl_seed, rl_msg):
+    """ML-DSA-65 records (§2.4.1). The public keys and every signed byte are rebuilt here; the
+    records themselves were made by ImCloud's own code (`mldsa_records.json`, deterministic ML-DSA
+    signing), because `cryptography` signs with fresh randomness. Each signature is verified here."""
+    import base64, os
+    recs = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mldsa_records.json")))
+    root_k = mldsa_key(b"imcloud-mldsa-root-v1", a_root, ed_pub(a_root))
+    dev_k = mldsa_key(b"imcloud-mldsa-device-v1", a_sign, ed_pub(a_sign))
+    op_k = mldsa_key(b"imcloud-mldsa-operator-v1", rl_seed, ed_pub(rl_seed))
+    root_pk, dev_pk, op_pk = (k.public_key().public_bytes_raw() for k in (root_k, dev_k, op_k))
+    bind = ed_sign(a_root, b"imcloud-pqroot-v1\0" + ed_pub(a_root) + root_pk)
+    issued = T0 + 5000
+    signed = {
+        "pq_cert_v1": (b"imcloud-pqcert-1" + a_cert + root_pk + be8(issued) + bind, root_pk, b"imcloud-pqcert-v1"),
+        "pq_cert_v2": (b"imcloud-pqcert-2" + a_cert + root_pk + dev_pk + be8(issued) + bind, root_pk, b"imcloud-pqcert-v1"),
+        "pq_device_claim": (b"imcloud-pqdev-1\0" + ed_pub(a_sign) + dev_pk, dev_pk, b"imcloud-pqdev-v1"),
+    }
+    out = {}
+    for name, (body, pk, ctx) in signed.items():
+        raw = bytes.fromhex(recs[name])
+        assert raw[:len(body)] == body and len(raw) == len(body) + 3309, name
+        mldsa_verify(pk, raw[len(body):], body, ctx)
+        out[name] = {"length": len(raw), "signed_length": len(body), "signed_sha256": H(body).hex(), "sha256": H(raw).hex()}
+    env_sig = base64.b64decode(recs["sender_pq_sig"])
+    mldsa_verify(dev_pk, env_sig, env_sig_input, b"imcloud-env-sig-pq-v1")
+    assert bytes.fromhex(recs["relay_list_pq_key"]) == op_pk
+    rl_sig = base64.b64decode(recs["relay_list_pq_sig"])
+    mldsa_verify(op_pk, rl_sig, rl_msg, b"imcloud-operator-pq-v1")
+    out.update({
+        "input": "alice's root and device (§2.1 test keys), records issued at T0 + 5000; sender_pq_sig over the "
+                 "envelope vector's signature input; the relay list vector signed with its operator seed (55 x 32)",
+        "root_mldsa_pub_sha256": H(root_pk).hex(),
+        "device_mldsa_pub_sha256": H(dev_pk).hex(),
+        "operator_mldsa_pub_sha256": H(op_pk).hex(),
+        "root_bind_sig": bind.hex(),
+        "sender_pq_sig_sha256": H(env_sig).hex(),
+        "relay_list_pq_sig_sha256": H(rl_sig).hex(),
+        "verified": True,
+    })
+    return out
+
+
+def mldsa_verify(pk, sig, msg, ctx):
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+    mldsa.MLDSA65PublicKey.from_public_bytes(pk).verify(sig, msg, ctx)
+
 
 def main():
     T0 = 1767225600000  # 2026-01-01T00:00:00Z
@@ -514,6 +714,9 @@ def main():
         "pq_wrap": pq_vectors(),
         "cert_announcement": cert_announcement(A, a_cert, T0),
         "link": link_vectors(),
+        "quick_drop": quick_drop_vectors(T0, a_sign, a_enc, a_cert, b_sign, b_enc, b_cert),
+        "mldsa": mldsa_vectors(T0, a_root, a_sign, a_cert, sig_input, rl_seed,
+                               b"imcloud-relay-list-v1\0" + list_str.encode()),
     }
     print(json.dumps(out, indent=2))
 

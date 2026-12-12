@@ -40,10 +40,15 @@ offline. No server ever sees who talks to whom, or what they say.
 | 1:1 messages, replies, edits, deletes, reactions, read receipts, profiles (§4) | Secret chats with a double ratchet |
 | Quantum-safe key wraps (§2.4) | |
 | Groups of up to 50 (§4.8) | |
-| Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4) |
-| Direct QUIC transport, LAN discovery (§6) | |
+| Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4.1) |
+| Direct QUIC transport, LAN discovery (§6) | Quick Drop: files and folders on the LAN (§6.5) |
 | History and contacts on every own device (§7) | |
 | Offline mail on a relay (§9) | |
+
+**Calls.** ImCloud's 1:1 voice and video calls are WebRTC, signalled through its Main Server's
+WebSocket (with the server's STUN/TURN), and its group meetings use a LiveKit server. Neither has
+a server-free form, so there is no P2P call protocol to match yet; Lite's calls will be specified
+here when they are designed.
 
 A receiver MUST ignore envelope kinds and body fields that it does not know (§4.5). So a Lite
 device can sit in the same conversation as a richer app: it reads what it understands and skips
@@ -130,9 +135,100 @@ wraps, because an app without ML-KEM can't open a hybrid wrap. The account sync 
 held by every own device, so its wrap is hybrid only while every own device has a record.
 
 **What it covers.** Hybrid wraps keep message keys safe from a future quantum computer that
-records traffic today. The signatures are still Ed25519. Other apps may also send ML-DSA-65
-records (`pq_cert`, `pq_device_claim`) and a `sender_pq_sig` in the sealed payload; Lite ignores
-them and sends none yet (planned). Vector: `pq_wrap`.
+records traffic today. Vector: `pq_wrap`.
+
+#### 2.4.1 Post-quantum signatures (ML-DSA-65)
+
+ImCloud / Nokor IM apps sign with **ML-DSA-65** (FIPS 204) **next to** Ed25519. The Ed25519
+signatures and the 200-byte certificate stay exactly as they are, so an app that knows nothing of
+ML-DSA keeps working; the ML-DSA records travel beside them.
+
+**Keys.** Each key comes from a 32-byte seed `ξ`, as `ML-DSA-65.KeyGen_internal(ξ)` (the 32-byte
+seed form of FIPS 204). Public keys are 1 952 bytes, signatures 3 309 bytes.
+
+```
+root key      ξ = HKDF-SHA256(salt = "imcloud-mldsa-root-v1",     ikm = root_seed,        info = root_pub)
+device key    ξ = HKDF-SHA256(salt = "imcloud-mldsa-device-v1",   ikm = device_sign_seed, info = device_sign_pub)
+operator key  ξ = HKDF-SHA256(salt = "imcloud-mldsa-operator-v1", ikm = operator seed,    info = operator Ed25519 pub)
+```
+
+Every ML-DSA signature below is pure ML-DSA (no pre-hash) with the FIPS 204 context string `ctx`
+named next to it. ImCloud signs deterministically; receivers only verify, so a hedged
+(randomised) signature is just as valid.
+
+**Certificate attestation (`pq_cert`).** The root's ML-DSA key attests one device certificate.
+Version 2 also names the key that signs that device's envelopes:
+
+```
+v1 (5 549 bytes) = "imcloud-pqcert-1"(16) ‖ cert(200) ‖ root_mldsa_pub(1952)
+                   ‖ issued_at_ms(8, BE) ‖ bind(64) ‖ sig(3309)
+v2 (7 501 bytes) = "imcloud-pqcert-2"(16) ‖ cert(200) ‖ root_mldsa_pub(1952) ‖ device_mldsa_pub(1952)
+                   ‖ issued_at_ms(8, BE) ‖ bind(64) ‖ sig(3309)
+
+bind = Ed25519(root_seed, "imcloud-pqroot-v1\0" ‖ root_pub ‖ root_mldsa_pub)
+sig  = ML-DSA-65.Sign(root ML-DSA key, every preceding byte, ctx = "imcloud-pqcert-v1")   (v1 and v2)
+```
+
+`bind` ties the ML-DSA root key to the Ed25519 root, so only the 24 words can make it. A reader
+picks the version by length and magic, then checks, in order: the certificate (§2.2: signed by its
+root, inside its validity window), `bind` with the certificate's `user_root_pub`, and `sig` with
+`root_mldsa_pub`.
+
+**Device claim (`pq_device_claim`, 5 309 bytes).** A device without the root seed asks a device
+with it to attest its ML-DSA key:
+
+```
+"imcloud-pqdev-1\0"(16) ‖ device_sign_pub(32) ‖ device_mldsa_pub(1952)
+‖ ML-DSA-65.Sign(device ML-DSA key, every preceding byte, ctx = "imcloud-pqdev-v1")(3309)
+```
+
+The claim proves possession of the key only. A receiver keeps it only when `device_sign_pub`
+equals the certificate of the envelope that carried it, and the first claim for a device stays.
+
+**Envelope signature (`sender_pq_sig`).** The sealed inner payload (§4.2 step 2, and group
+messages in §4.8) may carry a third field after `sender_sig`:
+
+```
+{"sender_cert": "…", "sender_sig": "…", "sender_pq_sig": "<base64>", "body": {…}}
+sender_pq_sig = base64(ML-DSA-65.Sign(device ML-DSA key, sig_input, ctx = "imcloud-env-sig-pq-v1"))
+```
+
+`sig_input` is the very same byte string Ed25519 signs (§4.2 step 1). base64 is the standard
+alphabet with padding. The field is left out when empty.
+
+**Relay list (§10).** A list may carry `pq_key` (hex of the operator's ML-DSA key, derived from
+the same seed as `key`) and `pq_sig` (base64 of ML-DSA-65.Sign(operator key,
+`"imcloud-relay-list-v1\0" ‖ list`, ctx = `"imcloud-operator-pq-v1"`)), over the same bytes as
+`sig`. ImCloud requires both once it knows the operator's ML-DSA key (built in, or the first one it
+saw on a valid list); a list without them is otherwise accepted.
+
+**Sending.** `pq_cert` and `pq_device_claim` are body fields (hex), each **alone** in a note
+(§4.5), like `pq_key`:
+- A device holding the root seed attests itself with a v2 record, and every other own device: v2
+  once that device's claim arrived, v1 until then (an app that sends no claim, such as Lite, gets
+  v1). It sends each record to its own other devices and to every approved contact, and again when
+  its own or that contact's device set changes.
+- A device without the root seed sends its claim to its own other devices (when there are any),
+  and again when the own device set changes.
+
+**Receiving (what ImCloud does).**
+- A `pq_cert` counts only when it verifies and its certificate's root is the root of the envelope
+  that carried it. The **first** root ML-DSA key verified for an account is pinned; a record under
+  another root ML-DSA key is refused. A v2 record also pins the device's ML-DSA key (first one
+  wins). For one device, the newer `issued_at_ms` replaces the stored record.
+- Once a device's ML-DSA key is pinned (a v2 record), **every** envelope from that device MUST
+  carry a valid `sender_pq_sig`, or it is refused. From devices without a pinned key,
+  `sender_pq_sig` is optional and not checked.
+- Once an account's root ML-DSA key is pinned, an envelope from a device of that account that was
+  **first seen after the pin** and has no `pq_cert` yet (v1 or v2) is held: kept, not shown, until
+  its record arrives. Devices seen before the pin keep working.
+
+**Lite today.** Lite reads none of this and sends none yet; unknown fields are ignored (§4.5).
+In an account that mixes Lite and ImCloud devices, an ImCloud device with the root seed attests
+the Lite devices with v1 records, so ImCloud contacts never hold their mail. An app that starts
+sending `sender_pq_sig` must announce a v2 record for that device first and then sign **every**
+envelope, because receivers refuse unsigned ones after the pin. Vector: `mldsa` (the records are in
+`test-vectors/mldsa_records.json`).
 
 ### 2.5 Derived values
 
@@ -1075,6 +1171,149 @@ When a device dials in from an address none of its open connections came from, i
 close its older connections. Otherwise iroh keeps routing your own dials to it through a dead
 connection until that times out, and mail for it stalls.
 
+### 6.5 Quick Drop: files and folders on the LAN
+
+ImCloud's **Quick Drop** sends files and whole folders from one device straight to another on
+the same local network: no relay, no internet path, no size limit. Files go to the sender's own
+devices at once, and to an approved contact after the person accepts. It is separate from
+§6.1–6.4: its own beacon, its own TCP port and a Noise channel. Lite doesn't have it yet; this is
+what an app needs to drop files to or from an ImCloud device. Vector: `quick_drop`.
+
+**LAN only.** Dial and accept only private IPv4 (10/8, 172.16/12, 192.168/16), link-local,
+loopback, IPv6 ULA (fc00::/7) and IPv6 link-local (fe80::/10) addresses, including IPv4 mapped
+into IPv6. CGNAT space (100.64/10, which VPN overlays use) does not count.
+
+#### 6.5.1 Beacon
+
+Every 10 s, to UDP multicast `239.255.73.77:49738` on every interface, and also to each subnet
+broadcast and to 255.255.255.255:
+
+```
+"IQD1" ‖ tag(16) ‖ tcp_port(u16, BE)                                   (22 bytes)
+tag = H("ImCloud-QuickDrop-v1\0" ‖ device_sign_pub ‖ i64_BE(floor(now_ms / 86 400 000)))[0..16]
+```
+
+As in §6.3, only a device that knows that signing key (your own devices, your contacts) recognises
+the tag; receivers also try the day before and after, and ignore a datagram that isn't exactly
+22 bytes or has port 0. The 4-byte probe `"IQDP"` asks every device to answer at once with a
+beacon sent straight back to the prober. A device not heard for 45 s has left. ImCloud pings
+(§6.5.4) a device it hears for the first time, at a new address, or not checked for 10 minutes,
+to learn its name and whether it admits us; after a refusal it waits 5 minutes.
+
+#### 6.5.2 Channel
+
+Plain TCP to the port in the beacon. **Every** Noise message on the stream, handshake or
+transport, is framed as:
+
+```
+len(u16, BE) ‖ noise_message          (≤ 65 535 bytes, so ≤ 65 519 bytes of plaintext)
+```
+
+**Classic handshake** (every device speaks it):
+
+```
+Noise_XX_25519_ChaChaPoly_SHA256, prologue = "ImCloud Quick Drop v1"
+-> e                                   (32 bytes, empty payload)
+<- e, ee, s, es, payload               payload = "IMPQNX2-capable" (15 bytes) if the responder also
+                                       speaks the hybrid handshake, else empty
+-> s, se                               (empty payload)
+```
+
+The Noise **static key is the device's X25519 encryption key**, `device_enc_sk`, whose public key
+is `device_enc_pub` in its certificate (§2.2). It is not the account-sync key. Each handshake step
+times out after 10 s.
+
+**Hybrid handshake** (ML-KEM-768 inside the same three messages):
+
+```
+Noise_XXpsk3_25519_ChaChaPoly_SHA256, prologue = "ImCloud Quick Drop v1"
+-> e, payload = "IMPQNX2\0" ‖ ek(1184)       ek: a fresh ML-KEM-768 key of the initiator
+<- e, ee, s, es, payload = ct(1088)          the responder encapsulates to ek
+-> s, se, psk                                psk = the ML-KEM shared secret
+```
+
+Because of the psk modifier, `e` is also mixed into the key, so the first payload is encrypted and
+message 1 is exactly 1 240 bytes. ImCloud makes `ek` from a random 32-byte secret as in §2.4; any
+fresh ML-KEM-768 key works. The responder sets the psk after writing message 2, the initiator
+after reading it.
+
+**Who uses which.** The initiator starts a hybrid handshake only with a responder whose static
+key it has already seen answer `"IMPQNX2-capable"` in a classic message 2 (it remembers that key,
+across restarts too). So the first connection to a device is always classic. The responder tells
+them apart by message 1: exactly 1 240 bytes that open as XXpsk3 and start with `"IMPQNX2\0"` is
+hybrid; anything else is read as classic. When a hybrid message 2 fails to open, the initiator
+forgets that key and uses classic next time.
+
+**Transport.** After message 3 the Noise split gives the initiator's sending key first. Nonces
+count from 0, with no associated data. A **control message** is a JSON object tagged by `"t"`
+(camelCase): first one transport message holding its byte length (u32, BE, at most 32 MiB),
+then the JSON in transport messages of at most 65 519 bytes. **File bytes** are plain transport
+messages with no header. Every read times out after 30 s.
+
+#### 6.5.3 Hello
+
+Right after the handshake the dialler sends `hello`; the responder checks it and answers with its
+own `hello`, or `refused` and closes.
+
+```
+{"t":"hello","v":1,"cert":"<base64 of the 200-byte certificate>","sig":"<base64>","device":"<name>"}
+sig = Ed25519(device_sign_sk, "ImCloud Quick Drop v1 hello\0" ‖ role ‖ handshake_hash)
+```
+
+`role` is one byte: `I` (0x49) in the dialler's hello, `R` (0x52) in the responder's.
+`handshake_hash` is the 32-byte Noise handshake hash after message 3. base64 is the standard
+alphabet with padding. The signature binds the device key to this channel; ImCloud does not also
+compare the Noise static key with the certificate's `device_enc_pub`.
+
+A receiver checks: `v` is 1; the certificate verifies (§2.2) now; `sig` verifies with its
+`device_sign_pub`; and the dialler checks it is the device whose beacon it dialled. Then it
+**admits** the other side only when the certificate's root is its own (a device not revoked) or
+an approved contact's (not blocked, no identity change waiting, §3.3). Otherwise it answers
+`refused`. `device` is the device's name: control characters removed, at most 64 characters,
+"Device" if empty.
+
+#### 6.5.4 A drop
+
+| Message (`t`) | Fields |
+|---|---|
+| `hello` | above |
+| `refused` | `reason`: a sentence for people |
+| `ping`, `pong` | none: `{"t":"ping"}`. After the hellos the dialler sends `ping`, the other answers `pong`, and the connection closes |
+| `offer` | `id`: 24 lowercase hex characters (12 random bytes) · `items`: [{`p`, `s`, `d`?}] |
+| `answer` | `accept`: bool · `reason`: a sentence for people, `""` when accepted |
+| `fileEnd` | `sha256`: lowercase hex of the file's bytes |
+| `done` | none |
+
+In `items`, `p` is the path relative to the drop, with `/` between parts; `s` is the size in
+bytes (always present, 0 for a folder); `d` is `true` for an empty folder and left out otherwise.
+Folders that hold files appear only in their files' paths. At most 100 000 items and 64 levels.
+
+```
+dialler                                  receiver
+hello                    →
+                         ←  hello | refused
+offer {id, items}        →
+                         ←  answer {accept, reason}
+for each file, in offer order (not folders):
+  its s bytes in transport messages,
+  fileEnd {sha256}       →
+                         ←  done | refused {reason}
+```
+
+**Receiver rules.**
+- Own device: accept at once. Contact: ask the person; decline after 60 s. The sender waits 75 s.
+- Every path part is made safe before anything is written, or the whole offer is declined: no
+  empty, `.` or `..` part and no leading `/`; control characters and `<>:"/\|?*` become `_`;
+  trailing dots and spaces and leading spaces are removed; a part whose name before the first dot
+  is `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9` or `LPT0`–`LPT9` (any case) gets a leading `_`;
+  at most 240 bytes.
+- Decline when the free space is under the total size plus 64 MiB.
+- A top-level name that already exists in the save folder gets ` (2)`, ` (3)`… before its
+  extension.
+- Write each file to `<name>.qdpart` and rename it only when the hash in `fileEnd` matches. More
+  bytes than `s` is an error. A stopped or damaged drop leaves no partial files.
+- Either side stops a drop by closing the connection.
+
 ## 7. Own-device sync
 
 ### 7.1 Contacts
@@ -1461,6 +1700,8 @@ stays.
 | `@@username` | 32 characters |
 | Directory thumbnail | 128×128 WebP, 16 KiB |
 | Relay file, open intros, request inbox | by level (§2.7.1) |
+| Quick Drop control message | 32 MiB |
+| Quick Drop offer | 100 000 items, 64 path levels |
 
 ## 12. Time
 
@@ -1482,6 +1723,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §6.5 Quick Drop, as ImCloud / Nokor IM speaks it: the `IQD1` beacon and `IQDP` probe, LAN-only TCP, `len(u16)` Noise framing, the XX handshake on the device encryption key, the hybrid XXpsk3 + ML-KEM-768 variant and how a responder says it speaks it (`IMPQNX2-capable`), `hello` with its signature over the handshake hash, the control messages and how file bytes are framed. §2.4.1 ML-DSA-65: the root, device and operator keys, `pq_cert` v1/v2, `pq_device_claim`, `sender_pq_sig`, the relay list's `pq_key` / `pq_sig`, and ImCloud's pinning and hold rules. §1: ImCloud's calls need its server, so there is no P2P call format yet. Vectors `quick_drop` and `mldsa`, checked against ImCloud's own code. |
 | 2026-12-13 | §4.8 P2P groups, as ImCloud / Nokor IM speak them: `group_uid` and the group mailbox tag, the `group_event` key hand-out (kind 7) and how it is received, group messages sealed once with the epoch key (`group_epoch`, `msg_key` HKDF, `\0ge` in the AAD and id), delivery without agents, members and rotation. Vector `groups`, opened by ImCloud's own code (the init event's body bytes match ImCloud's encoding). |
 | 2026-12-13 | §4.8.6 `group_devices` (Lite): members' certificates and relays after each key hand-out, so members who aren't contacts reach each other. Lite groups: create (approved contacts, 50 at most), rotate for members and title, leave with a rotation without us, messages kept until their key arrives. The `groups` vector is now checked by `veasna-proto`. |
 | 2026-12-13 | §2.4 post-quantum key wraps: the ML-KEM-768 key derived from each X25519 key, the 1 368-byte key record in `pq_key` notes, pinning, and the hybrid wrap of §4.3 (`ephemeral_pub` = X25519 key ‖ ML-KEM ciphertext). Vector `pq_wrap`. Checked live: ImCloud's loopback account switched to hybrid wraps once Lite published its record, and opened Lite's. ML-DSA signatures stay later. |
