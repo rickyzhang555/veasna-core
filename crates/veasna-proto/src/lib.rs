@@ -21,6 +21,8 @@ pub mod mailbox;
 pub mod mldsa;
 pub mod pairing;
 pub mod pq;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod quickdrop;
 pub mod relay_list;
 pub mod rep;
 mod util;

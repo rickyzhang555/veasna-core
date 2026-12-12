@@ -5,6 +5,7 @@
 //! What stays in the app: the key that locks the database (kept in the platform keystore and
 //! passed in), pictures (decoding, resizing, QR codes), notifications and file pickers.
 
+mod drop;
 mod settings;
 mod views;
 
@@ -198,6 +199,7 @@ impl Messenger {
             device_name: self.device_name.clone(),
             relay_list_urls: self.relay_list_urls.clone(),
             lease_rank: Some(self.lease_rank),
+            quick_drop: s.lan.then(|| self.data.join("Quick Drop")),
         })
     }
 
@@ -213,6 +215,21 @@ impl Messenger {
         let node = Node::start(core, self.net_config()?)
             .await
             .map_err(|e| fail(format!("Could not start the network: {e}.")))?;
+        if let Some(q) = node.quick_drop() {
+            let mut qe = q.subscribe();
+            let me = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    let ev = qe.recv().await;
+                    let Some(this) = me.upgrade() else { break };
+                    match ev {
+                        Ok(ev) => this.emit(drop::ui_event(ev)),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
         let mut rx = node.subscribe();
         let me = Arc::downgrade(self);
         tokio::spawn(async move {

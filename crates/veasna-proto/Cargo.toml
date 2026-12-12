@@ -32,3 +32,7 @@ workspace = true
 # Browsers: take randomness from crypto.getRandomValues.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+
+# Quick Drop is LAN TCP, which a browser can't do.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+snow.workspace = true
