@@ -875,3 +875,115 @@ fn envelopes_carry_and_check_sender_pq_sig() {
     assert!(plain.sender_pq_sig.is_none());
     assert!(plain.verify_pq(key.public()).is_err(), "missing");
 }
+
+#[test]
+fn quick_drop_vectors() {
+    use veasna_proto::quickdrop::{self as qd, Control, Initiator, Responder, Role};
+    let v = v();
+    let q = &v["quick_drop"];
+    let (a, b, ac, _) = certs(&v);
+    let enc_sk = |who: &str| h32(&v["keys"][who]["device_enc_sk"]);
+    let (ask, bsk) = (enc_sk("alice"), enc_sk("bob"));
+    let (ea, eb) = ([0x61u8; 32], [0x62u8; 32]);
+
+    // Beacon.
+    let bq = &q["beacon"];
+    let dev = h32(&bq["device_sign_pub"]);
+    let port = bq["tcp_port"].as_u64().expect("port") as u16;
+    assert_eq!(qd::utc_day(T0), bq["utc_day"].as_i64().expect("day"));
+    assert_eq!(hex::encode(qd::beacon_tag(&dev, T0)), bq["tag"].as_str().expect("tag"));
+    let datagram = qd::beacon(&dev, port, T0);
+    assert_eq!(hex::encode(datagram), bq["datagram"].as_str().expect("d"));
+    let (tag, p) = qd::parse_beacon(&datagram).expect("parses");
+    assert_eq!(p, port);
+    assert!(qd::tag_matches(&tag, &dev, T0 + DAY_MS) && qd::tag_matches(&tag, &dev, T0 - DAY_MS));
+    assert!(!qd::tag_matches(&tag, &dev, T0 + 2 * DAY_MS));
+    assert!(qd::parse_beacon(&datagram[..21]).is_none());
+
+    // Classic handshake, both sides.
+    let c = &q["classic"];
+    let (mut i, m1) = Initiator::start(&ask, false, &[0; 32], Some(&ea)).expect("start");
+    assert_eq!(hex::encode(&m1), c["msg1"].as_str().expect("m1"));
+    let mut r = Responder::read_msg1(&bsk, &m1, Some(&eb)).expect("read m1");
+    assert!(!r.is_hybrid());
+    let theirs_m2 = bytes(&c["msg2"]);
+    let capable = theirs_m2.len() > 32 + 48 + 16;
+    let m2 = r.write_msg2(capable, &[0; 32]).expect("m2");
+    assert_eq!(m2, theirs_m2);
+    assert_eq!(i.read_msg2(&m2).expect("read m2"), capable);
+    let (m3, mut ci) = i.finish().expect("m3");
+    assert_eq!(hex::encode(&m3), c["msg3"].as_str().expect("m3"));
+    let mut cr = r.finish(&m3).expect("finish");
+    assert_eq!(hex::encode(ci.handshake_hash), c["handshake_hash"].as_str().expect("hh"));
+    assert_eq!(cr.handshake_hash, ci.handshake_hash);
+    assert_eq!(cr.remote_static, a.dev.enc_public());
+    assert_eq!(ci.remote_static, b.dev.enc_public());
+
+    // Alice's hello, byte for byte, and the rest of the drop as Bob and Alice read it.
+    let hello = qd::hello(&a.dev, &ac, "Alice's Mac", Role::Dialler, &ci.handshake_hash);
+    let json = c["hello_alice_json"].as_str().expect("json");
+    assert_eq!(serde_json::to_string(&hello).expect("json"), json);
+    let read = |ch: &mut veasna_proto::quickdrop::Channel, wire: &[u8]| -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        let mut at = 0;
+        while at < wire.len() {
+            let n = u16::from_be_bytes([wire[at], wire[at + 1]]) as usize;
+            out.push(ch.open(&wire[at + 2..at + 2 + n]).expect("opens").to_vec());
+            at += 2 + n;
+        }
+        out
+    };
+    let mut seen = vec![];
+    for step in c["drop"].as_array().expect("drop") {
+        let wire = bytes(&step["wire"]);
+        let what = step["what"].as_str().expect("what");
+        let from_alice = step["from"] == "alice";
+        if from_alice && what == "hello" {
+            assert_eq!(ci.seal_control(&hello).expect("seal"), wire);
+        }
+        let (ch, role) = if from_alice { (&mut cr, Role::Dialler) } else { (&mut ci, Role::Responder) };
+        let msgs = read(ch, &wire);
+        if what == "file bytes" {
+            seen.push(format!("bytes {}", msgs.iter().map(|m| m.len()).sum::<usize>()));
+            continue;
+        }
+        let parts = msgs;
+        let n = qd::control_len(&parts[0]).expect("len");
+        let body: Vec<u8> = parts[1..].concat();
+        assert_eq!(body.len(), n, "{what}");
+        let ctl = Control::parse(&body).expect("parses");
+        if let Control::Hello { .. } = ctl {
+            let (cert, name) = qd::check_hello(&ctl, role, &cr.handshake_hash, T0).expect("valid hello");
+            assert_eq!(
+                cert.device_sign_pub,
+                if from_alice { a.dev.sign_public() } else { b.dev.sign_public() }
+            );
+            assert!(!name.is_empty());
+            assert!(
+                qd::check_hello(
+                    &ctl,
+                    if from_alice { Role::Responder } else { Role::Dialler },
+                    &cr.handshake_hash,
+                    T0
+                )
+                .is_err()
+            );
+        }
+        seen.push(format!("{what} {}", serde_json::to_string(&ctl).expect("json")));
+    }
+    assert_eq!(seen.len(), 7, "{seen:?}");
+    assert!(seen[2].starts_with("offer ") && seen[3].contains("\"accept\":true"), "{seen:?}");
+
+    // Hybrid handshake, from the dialler's side (the responder's ciphertext is fixed).
+    let h = &q["hybrid"];
+    let secret = h32(&h["mlkem_secret"]);
+    let (mut i, m1) = Initiator::start(&ask, true, &secret, Some(&ea)).expect("start");
+    assert_eq!(m1.len() as u64, h["msg1_len"].as_u64().expect("len"));
+    assert_eq!(hex::encode(&m1), h["msg1"].as_str().expect("m1"));
+    let r = Responder::read_msg1(&bsk, &m1, Some(&eb)).expect("read m1");
+    assert!(r.is_hybrid());
+    assert!(i.read_msg2(&bytes(&h["msg2"])).expect("m2"));
+    let (m3, ci) = i.finish().expect("m3");
+    assert_eq!(hex::encode(&m3), h["msg3"].as_str().expect("m3"));
+    assert_eq!(hex::encode(ci.handshake_hash), h["handshake_hash"].as_str().expect("hh"));
+}

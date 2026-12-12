@@ -20,6 +20,7 @@ pub use veasna_proto::body::resample_waveform;
 mod groups;
 mod pq;
 mod pqsig;
+pub mod quickdrop;
 pub mod relays;
 mod store;
 mod voice;

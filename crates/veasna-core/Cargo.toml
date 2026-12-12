@@ -24,6 +24,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 tokio.workspace = true
 tracing.workspace = true
 socket2.workspace = true
+fs4 = { version = "0.13", features = ["sync"] }
 
 [dev-dependencies]
 tempfile.workspace = true

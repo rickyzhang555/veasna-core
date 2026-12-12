@@ -57,6 +57,8 @@ pub struct NetConfig {
     /// This device's rank in the identity's task lease (§2.7.5): 1 always-on desktop, 2 desktop,
     /// 3 phone on Wi-Fi and charging, 4 other phone. `None`: take only a free lease.
     pub lease_rank: Option<u8>,
+    /// Quick Drop on the LAN (§6.5): where taken drops are saved. `None`: off.
+    pub quick_drop: Option<std::path::PathBuf>,
 }
 
 /// An open connection a device made to us, and the addresses it came from.
@@ -90,6 +92,7 @@ pub struct Node {
     device_name: String,
     /// The task-lease rank (§2.7.5), 0 = none. Phones change it as they charge or leave Wi-Fi.
     lease_rank: std::sync::atomic::AtomicU8,
+    quick_drop: std::sync::OnceLock<Arc<crate::quickdrop::QuickDrop>>,
 }
 
 /// Why a network step failed. Delivery failures are retried; they never reach the UI as errors.
@@ -264,6 +267,7 @@ impl Node {
             located: Mutex::new(HashMap::new()),
             device_name: cfg.device_name,
             lease_rank: std::sync::atomic::AtomicU8::new(cfg.lease_rank.unwrap_or(0)),
+            quick_drop: std::sync::OnceLock::new(),
         });
         let list: Vec<_> = own_mailboxes.iter().map(|(_, _, m)| m.clone()).collect();
         node.core().set_own_mailboxes(&list, now_ms()).map_err(|e| NetError::Bind(e.to_string()))?;
@@ -275,6 +279,14 @@ impl Node {
         tokio::spawn(Self::relay_list_loop(node.clone(), cfg.relay_list_urls.clone()));
         tokio::spawn(Self::reputation_loop(node.clone()));
         tokio::spawn(Self::history_loop(node.clone()));
+        if let Some(dir) = cfg.quick_drop {
+            match crate::quickdrop::QuickDrop::start(&node, dir).await {
+                Ok(q) => {
+                    let _ = node.quick_drop.set(q);
+                }
+                Err(e) => tracing::warn!("Quick Drop off: {e}"),
+            }
+        }
         if cfg.beacon {
             match beacon_socket() {
                 Ok(sock) => {
@@ -286,6 +298,16 @@ impl Node {
             }
         }
         Ok(node)
+    }
+
+    /// Quick Drop (§6.5), when it is on.
+    pub fn quick_drop(&self) -> Option<Arc<crate::quickdrop::QuickDrop>> {
+        self.quick_drop.get().cloned()
+    }
+
+    /// This device's name in plain words.
+    pub fn device_name(&self) -> String {
+        self.device_name.clone()
     }
 
     /// The engine. Hold the guard briefly: the network tasks share it.

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use veasna_core::net::{NetConfig, Node};
+use veasna_core::quickdrop::QdEvent;
 use veasna_core::{Contact, Core, Event, Store};
 use zeroize::Zeroizing;
 
@@ -68,6 +69,10 @@ enum Cmd {
         /// app has a list, it uses its relays, mailboxes and pairing slots.
         #[arg(long = "relay-list")]
         relay_list_urls: Vec<String>,
+        /// Take Quick Drops (files and folders from own devices and contacts on the LAN) into
+        /// this folder. Without it Quick Drop is off.
+        #[arg(long = "drop-dir")]
+        drop_dir: Option<PathBuf>,
     },
 }
 
@@ -173,7 +178,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let core = Core::load(store(&cli.data, false)?).map_err(|e| e.to_string())?;
             println!("{}", core.phrase().as_str());
         }
-        Cmd::Run { relays, port, no_beacon, mailboxes, relay_list_urls } => {
+        Cmd::Run { relays, port, no_beacon, mailboxes, relay_list_urls, drop_dir } => {
             let core = Core::load(store(&cli.data, false)?).map_err(|e| e.to_string())?;
             let relays = relays
                 .iter()
@@ -198,6 +203,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .collect::<Result<Vec<_>, String>>()?,
                 device_name: "Veasna Lite (command line)".into(),
                 relay_list_urls,
+                quick_drop: drop_dir,
             };
             let node = Node::start(core, cfg).await.map_err(|e| e.to_string())?;
             repl(node).await;
@@ -235,6 +241,10 @@ commands:
   search WORDS            messages with these words, in every chat
   devices                 this account's devices
   rep [ROOT]              reputation level and badges (yours, or anyone's by root key), from a relay
+  nearby                  devices on this LAN that take Quick Drops (numbered)
+  drop <n> <path>...      Quick Drop files or folders to nearby device n
+  drop-yes <id> / drop-no <id>  take or decline a contact's Quick Drop
+  drops                   Quick Drops sent and taken
   waiting                 messages not yet delivered, per device
   whoami                  your name, fingerprint, root key and device
   quit";
@@ -254,6 +264,31 @@ fn root_of(c: &Contact) -> Option<[u8; 32]> {
 }
 
 async fn repl(node: Arc<Node>) {
+    if let Some(q) = node.quick_drop() {
+        let mut qe = q.subscribe();
+        tokio::spawn(async move {
+            while let Ok(ev) = qe.recv().await {
+                match ev {
+                    QdEvent::Offer(d) => println!(
+                        "* Quick Drop from {}: {} ({} files, {} bytes) · drop-yes {id} / drop-no {id}",
+                        d.device_name,
+                        d.names.join(", "),
+                        d.files,
+                        d.total,
+                        id = d.id
+                    ),
+                    QdEvent::Finished(d) => println!(
+                        "* Quick Drop {} {}: {}{}",
+                        d.id,
+                        d.state,
+                        d.names.join(", "),
+                        if d.reason.is_empty() { String::new() } else { format!(" ({})", d.reason) }
+                    ),
+                    _ => {}
+                }
+            }
+        });
+    }
     let mut events = node.subscribe();
     let n2 = node.clone();
     tokio::spawn(async move {
@@ -630,6 +665,53 @@ async fn repl(node: Arc<Node>) {
                     }
                     node.kick();
                     println!("* {cmd}ed {}", c.name);
+                }
+                "nearby" | "drop" | "drop-yes" | "drop-no" | "drops" => {
+                    let q = node.quick_drop().ok_or("Quick Drop is off: run with --drop-dir")?;
+                    match cmd {
+                        "nearby" => {
+                            for (i, d) in q.nearby().iter().enumerate() {
+                                let who = if d.own {
+                                    "your device".to_owned()
+                                } else {
+                                    format!("contact {}", &d.root_hex[..8])
+                                };
+                                println!(
+                                    "{}. {} · {who}",
+                                    i + 1,
+                                    if d.device_name.is_empty() { "…" } else { &d.device_name }
+                                );
+                            }
+                        }
+                        "drop" => {
+                            let mut words = rest.split_whitespace();
+                            let n: usize =
+                                words.next().and_then(|w| w.parse().ok()).ok_or("drop <n> <path>...")?;
+                            let d =
+                                q.nearby().into_iter().nth(n.saturating_sub(1)).ok_or("no such device")?;
+                            let paths: Vec<PathBuf> = words.map(PathBuf::from).collect();
+                            println!("* Quick Drop {} started", q.send(&d.device_hex, paths)?);
+                        }
+                        "drops" => {
+                            for d in q.history() {
+                                println!(
+                                    "{} {} {} · {} · {} files, {} bytes · {}",
+                                    d.id,
+                                    if d.incoming { "from" } else { "to" },
+                                    d.device_name,
+                                    d.names.join(", "),
+                                    d.files,
+                                    d.total,
+                                    d.state
+                                );
+                            }
+                        }
+                        _ => {
+                            if !q.answer(rest.trim(), cmd == "drop-yes") {
+                                return Err("no such Quick Drop waiting".into());
+                            }
+                        }
+                    }
                 }
                 "search" => {
                     for h in node.core().search(rest, 20).map_err(|e| e.to_string())? {
