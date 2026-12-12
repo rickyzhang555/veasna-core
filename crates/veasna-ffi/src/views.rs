@@ -1,0 +1,366 @@
+//! What the app shows: plain records UniFFI can pass to Kotlin and Swift.
+
+use veasna_core::{ContactState, Event};
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AppStatus {
+    /// An account exists on this phone.
+    pub account: bool,
+    /// It is open and the device is running.
+    pub open: bool,
+    pub name: String,
+    pub fingerprint: String,
+    /// The 24 words were shown and checked.
+    pub backed_up: bool,
+}
+
+/// One change for the app. `kind`: `request`, `accepted`, `message`, `updated`, `file`, `read`,
+/// `profile`, `badges`, `refresh`, `devices`, or for a code this phone showed `paired` (with the
+/// new contact) or `pair_failed` (with `error`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiEvent {
+    pub kind: String,
+    pub contact_hex: String,
+    /// The message id, for `message` and `file`.
+    pub id: i64,
+    /// The name and note of a contact request.
+    pub name: String,
+    pub note: String,
+    pub error: String,
+}
+
+impl UiEvent {
+    pub(crate) fn simple(kind: &str, contact_hex: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            contact_hex: contact_hex.into(),
+            id: 0,
+            name: String::new(),
+            note: String::new(),
+            error: String::new(),
+        }
+    }
+
+    pub(crate) fn of(ev: Event) -> Option<Self> {
+        Some(match ev {
+            Event::ContactRequest { root_hex, name, note } => {
+                Self { name, note, ..Self::simple("request", &root_hex) }
+            }
+            Event::ContactAccepted { root_hex } => Self::simple("accepted", &root_hex),
+            Event::MessageAdded { contact_hex, message_id } => {
+                Self { id: message_id, ..Self::simple("message", &contact_hex) }
+            }
+            Event::MessageUpdated { contact_hex, .. } => Self::simple("updated", &contact_hex),
+            Event::FileReady { contact_hex, message_id } => {
+                Self { id: message_id, ..Self::simple("file", &contact_hex) }
+            }
+            Event::MessagesRead { contact_hex, .. } => Self::simple("read", &contact_hex),
+            Event::ProfileChanged { root_hex } => Self::simple("profile", &root_hex),
+            Event::BadgesChanged { root_hex } => Self::simple("badges", &root_hex),
+            Event::ContactsChanged | Event::HistoryAdded { .. } => Self::simple("refresh", ""),
+            Event::DevicesChanged { root_hex } => Self::simple("devices", &root_hex),
+            Event::Duplicate | Event::Ignored | Event::RelaysChanged => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FileView {
+    pub file_name: String,
+    pub mime_type: String,
+    pub size: u64,
+    /// On this phone: it can be opened, saved or shown.
+    pub available: bool,
+    /// Sent in several parts by another app; Lite can't fetch it.
+    pub multi_part: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Reaction {
+    pub emoji: String,
+    pub by_hex: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MessageView {
+    pub id: i64,
+    pub env_id: String,
+    pub outgoing: bool,
+    pub hlc_ms: i64,
+    pub text: String,
+    pub reply_to_id: Option<i64>,
+    pub edited: bool,
+    pub deleted: bool,
+    pub delivered: bool,
+    pub read: bool,
+    pub reactions: Vec<Reaction>,
+    pub file: Option<FileView>,
+}
+
+impl From<veasna_core::Message> for MessageView {
+    fn from(m: veasna_core::Message) -> Self {
+        Self {
+            id: m.id,
+            env_id: m.env_id,
+            outgoing: m.outgoing,
+            hlc_ms: m.hlc_ms,
+            text: m.text,
+            reply_to_id: m.reply_to_id,
+            edited: m.edited,
+            deleted: m.deleted,
+            delivered: m.delivered,
+            read: m.read,
+            reactions: m.reactions.into_iter().map(|(emoji, by_hex)| Reaction { emoji, by_hex }).collect(),
+            file: m.file.map(|f| FileView {
+                file_name: f.file_name,
+                mime_type: f.mime_type,
+                size: f.size,
+                available: f.available,
+                multi_part: f.multi_part,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ContactView {
+    pub root_hex: String,
+    pub name: String,
+    /// `approved`, `requested_in`, `requested_out` or `blocked`.
+    pub state: String,
+    pub note: String,
+    pub fingerprint: String,
+    pub safety_number: String,
+    pub unread: u32,
+    pub avatar: Option<String>,
+    pub badges: u32,
+    pub last: Option<MessageView>,
+}
+
+impl ContactView {
+    pub(crate) fn of(c: veasna_core::Contact, last: Option<MessageView>) -> Self {
+        Self {
+            state: state_name(c.state).into(),
+            root_hex: c.root_hex,
+            name: c.name,
+            note: c.note,
+            fingerprint: c.fingerprint,
+            safety_number: c.safety_number,
+            unread: c.unread,
+            avatar: c.avatar,
+            badges: c.badges,
+            last,
+        }
+    }
+}
+
+fn state_name(s: ContactState) -> &'static str {
+    match s {
+        ContactState::Approved => "approved",
+        ContactState::RequestedIn => "requested_in",
+        ContactState::RequestedOut => "requested_out",
+        ContactState::Blocked => "blocked",
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SearchHitView {
+    pub root_hex: String,
+    pub name: String,
+    pub message: MessageView,
+}
+
+impl From<veasna_core::SearchHit> for SearchHitView {
+    fn from(h: veasna_core::SearchHit) -> Self {
+        Self { root_hex: h.root_hex, name: h.name, message: h.message.into() }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Connection {
+    /// Connected to a home relay: contacts on other networks can reach this phone.
+    pub online: bool,
+    pub home_relay: Option<String>,
+    pub relays: u32,
+    pub mailboxes: u32,
+    /// Messages waiting to go out.
+    pub waiting: u32,
+    pub relay_list_seq: Option<u64>,
+}
+
+impl From<veasna_core::net::NetStatus> for Connection {
+    fn from(s: veasna_core::net::NetStatus) -> Self {
+        Self {
+            online: s.online,
+            home_relay: s.home_relay,
+            relays: s.relays as u32,
+            mailboxes: s.mailboxes as u32,
+            waiting: s.waiting as u32,
+            relay_list_seq: s.relay_list_seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DeviceView {
+    pub id: String,
+    pub name: String,
+    pub this_device: bool,
+    pub since_ms: i64,
+}
+
+/// The 4 pictures of the link check, and their names for screen readers.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Check {
+    pub emoji: Vec<String>,
+    pub names: Vec<String>,
+}
+
+impl Check {
+    pub(crate) fn of(sas: [u8; 4]) -> Self {
+        let pick = |i: &u8| veasna_proto::link::EMOJI[usize::from(*i) % 64];
+        Self {
+            emoji: sas.iter().map(|i| pick(i).0.to_string()).collect(),
+            names: sas.iter().map(|i| pick(i).1.to_string()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkAsk {
+    pub device_name: String,
+    pub check: Check,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Alert {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Picture {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ReputationView {
+    pub score: u32,
+    pub level: u8,
+    pub level_name: String,
+    pub username: String,
+    pub witnesses: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PersonView {
+    pub root_hex: String,
+    pub name: String,
+    pub own: bool,
+    pub fingerprint: String,
+    pub safety_number: String,
+    pub badges: u32,
+    pub avatar: Option<String>,
+    pub avatar_ready: bool,
+    pub reputation: Option<ReputationView>,
+}
+
+impl From<veasna_core::Person> for PersonView {
+    fn from(p: veasna_core::Person) -> Self {
+        Self {
+            root_hex: p.root_hex,
+            name: p.name,
+            own: p.own,
+            fingerprint: p.fingerprint,
+            safety_number: p.safety_number,
+            badges: p.badges,
+            avatar: p.avatar,
+            avatar_ready: p.avatar_ready,
+            reputation: p.reputation.map(|r| ReputationView {
+                score: r.score,
+                level: r.level,
+                level_name: r.level_name,
+                username: r.username,
+                witnesses: r.witnesses,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EndorseView {
+    /// `not_contact`, `too_soon`, `done`, `need_trusted` or `yes`.
+    pub state: String,
+    /// For `too_soon`: from when.
+    pub from_ms: i64,
+}
+
+impl From<veasna_core::EndorseState> for EndorseView {
+    fn from(s: veasna_core::EndorseState) -> Self {
+        use veasna_core::EndorseState as S;
+        let (state, from_ms) = match s {
+            S::NotContact => ("not_contact", 0),
+            S::TooSoon { from_ms } => ("too_soon", from_ms),
+            S::Done => ("done", 0),
+            S::NeedTrusted => ("need_trusted", 0),
+            S::Yes => ("yes", 0),
+        };
+        Self { state: state.into(), from_ms }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StandingView {
+    pub score: u32,
+    pub level: u8,
+    pub endorsements_left: Option<u32>,
+    pub can_endorse: bool,
+    pub name: Option<String>,
+    /// `first`, `change`, `repick` or "" (can't pick a name now).
+    pub may_pick: String,
+}
+
+impl From<veasna_proto::mailbox::RepStanding> for StandingView {
+    fn from(s: veasna_proto::mailbox::RepStanding) -> Self {
+        Self {
+            score: s.score,
+            level: s.level,
+            endorsements_left: s.endorsements_left,
+            can_endorse: s.can_endorse,
+            name: s.name,
+            may_pick: s.may_pick,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EndorsementView {
+    pub root_hex: String,
+    pub name: String,
+    pub reason: String,
+    pub issued_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SettingsView {
+    pub relays: Vec<String>,
+    pub mailboxes: Vec<String>,
+    pub lan: bool,
+    pub backed_up: bool,
+    pub notify: bool,
+    pub notify_text: bool,
+}
+
+impl From<crate::settings::Settings> for SettingsView {
+    fn from(s: crate::settings::Settings) -> Self {
+        Self {
+            relays: s.relays,
+            mailboxes: s.mailboxes,
+            lan: s.lan,
+            backed_up: s.backed_up,
+            notify: s.notify,
+            notify_text: s.notify_text,
+        }
+    }
+}

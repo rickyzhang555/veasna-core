@@ -75,7 +75,13 @@ laptop shows the whole chat history.
 
 ## Later
 
-Post-quantum keys (PROTOCOL §2.4), groups, Android and iOS (UniFFI), voice messages, calls.
+Post-quantum keys (PROTOCOL §2.4), groups, voice messages, calls.
+
+**Phones**: `crates/veasna-ffi` puts the engine behind one UniFFI object (`Messenger`) for Kotlin
+and Swift, with the same calls the desktop app makes.
+- [x] Mobile layer (UniFFI), builds for Android
+- [ ] Android app ([veasna-android](https://github.com/veasna-im/veasna-android))
+- [ ] iOS app
 
 **Quick Drop**: send files and folders to your own devices (accepted automatically) and to
 contacts (who are asked first), over the local network only, like AirDrop. It will be specced in
