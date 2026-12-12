@@ -1,6 +1,7 @@
 [bindings.kotlin]
 package_name = "im.veasna.core"
 cdylib_name = "veasna_ffi"
+android = true
 
 [bindings.swift]
 module_name = "VeasnaCore"

@@ -19,8 +19,10 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
-/// What a call failed with, in words a person can act on.
+/// What a call failed with, in words a person can act on. Flat: Kotlin and Swift get the words as
+/// the exception's message.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum VeasnaError {
     #[error("{message}")]
     Failed { message: String },
