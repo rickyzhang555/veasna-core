@@ -278,6 +278,9 @@ pub struct PersonView {
     pub avatar: Option<String>,
     pub avatar_ready: bool,
     pub reputation: Option<ReputationView>,
+    /// "safe", "partial", "none", or empty for yourself (PROTOCOL §2.4).
+    pub pq_status: String,
+    pub pq_devices: u32,
 }
 
 impl From<veasna_core::Person> for PersonView {
@@ -291,6 +294,8 @@ impl From<veasna_core::Person> for PersonView {
             badges: p.badges,
             avatar: p.avatar,
             avatar_ready: p.avatar_ready,
+            pq_status: p.pq_status,
+            pq_devices: p.pq_devices,
             reputation: p.reputation.map(|r| ReputationView {
                 score: r.score,
                 level: r.level,

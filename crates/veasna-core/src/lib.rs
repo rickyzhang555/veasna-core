@@ -17,9 +17,11 @@ mod own;
 mod people;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
+mod pq;
 pub mod relays;
 mod store;
 mod voice;
+pub use pq::PqStatus;
 
 pub use endorse::{EndorseState, Received};
 pub use error::{Error, Result};
@@ -638,6 +640,8 @@ impl Core {
         let mut enc: Vec<PublicKey> = theirs.iter().map(|c| c.device_enc_pub).collect();
         enc.extend(mine.iter().map(|c| c.device_enc_pub));
         enc.push(self.cert.device_enc_pub);
+        let pq = self.pq_keys_with_sync(&theirs, &mine, false)?;
+        let pq: Vec<(PublicKey, &[u8])> = pq.iter().map(|(k, ek)| (*k, ek.as_slice())).collect();
         let hlc = self.next_hlc(now_ms)?;
         let body_json = body.to_json();
         let conv = dm_conv_uid(&me, to);
@@ -652,6 +656,7 @@ impl Core {
             sender: &self.dev,
             sender_cert: &self.cert,
             recipients: &enc,
+            pq_keys: &pq,
         })?;
         let tx = self.store.db.unchecked_transaction()?;
         tx.execute(
@@ -897,6 +902,10 @@ impl Core {
                     .first()
                     .map(|r| Event::BadgesChanged { root_hex: hex::encode(r) })
                     .unwrap_or(Event::Ignored));
+            }
+            if let Some(rec) = &body.pq_key {
+                self.take_pq_key(&opened.sender_cert, rec)?;
+                return Ok(Event::Ignored);
             }
             if let Some(n) = &body.endorsement {
                 return self.take_endorsement(&sender, n, now_ms);

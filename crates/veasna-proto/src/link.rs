@@ -263,7 +263,7 @@ impl LinkGrant {
         let grant = Self {
             t: "link_grant".into(),
             cert_hex: hex::encode(cert.to_bytes()),
-            root_seed_hex: hex::encode(root.seed().as_ref()),
+            root_seed_hex: hex::encode(&root.seed()[..]),
             name: clip(name),
         };
         Ok((grant, cert))

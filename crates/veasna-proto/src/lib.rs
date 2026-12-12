@@ -18,6 +18,7 @@ pub mod identity;
 pub mod link;
 pub mod mailbox;
 pub mod pairing;
+pub mod pq;
 pub mod relay_list;
 pub mod rep;
 mod util;

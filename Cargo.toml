@@ -25,6 +25,7 @@ zeroize = "1"
 thiserror = "2"
 base64 = "0.22"
 spake2 = "0.4"
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 veasna-proto = { path = "crates/veasna-proto", version = "0.0.1" }
 rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
