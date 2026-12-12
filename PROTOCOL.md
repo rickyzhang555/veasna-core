@@ -1155,7 +1155,9 @@ through this: it only finds a path to dial.
   empty `seen`, and too many lookups with `error {code: "rate_limited"}`; Lite asks at most once
   every 20 s per contact.
 - **Dialing.** For each device in `seen` (`device` is its signing key), add `home` and `relay` as
-  relay paths and dial at once.
+  relay paths and dial at once. `home` and `relay` may be a relay's public URL ending in `/relay`
+  or the base URL; iroh adds `/relay` itself, so cut a final `/relay` off before dialing (the same
+  for every relay URL a device dials: hints, cards, mailboxes).
 
 Vector: `presence_lookup`.
 
@@ -1240,6 +1242,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-12 | §9.6 dial relay URLs by their base: cut a final `/relay` (found live on n0/n1). |
 | 2026-12-12 | §2.7.5 Lite now keeps name certs and witnesses, witnesses contacts' names (Verified and issuer keys), searches the member directory, hands in its directory profile, holds the task lease and recalculates. Vectors `witness_bob`, `dir_profile` checked from Rust. |
 | 2026-12-12 | §9.6 presence: announce in own mailbox sessions (with `home`), look a contact up with their pass, own home relay first when it offers `presence_mesh`; §6.2 `hint.relays` and §3.1 card tag `0x03` carry two relays (home + second); §6.4 a failed dial asks presence. From veasna-relay's "Presence mesh" (ImCloud nokor #36, #37). Vector `presence_lookup`. |
 | 2026-12-12 | §7.1 how an unblock reaches the other own devices: an all-false entry for 30 days; older blocking entries are ignored. |
