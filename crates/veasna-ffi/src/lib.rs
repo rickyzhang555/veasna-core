@@ -890,7 +890,8 @@ impl Messenger {
             .iter()
             .filter(|c| c.state == ContactState::Approved)
             .map(|c| c.unread)
-            .sum()
+            .sum::<u32>()
+            + c.groups().unwrap_or_default().iter().filter(|g| !g.left).map(|g| g.unread).sum::<u32>()
     }
 
     /// What a notification for this message says. `with_text`: the person allowed message text.
@@ -899,6 +900,19 @@ impl Messenger {
         let node = self.node().await.ok()?;
         let c = node.core();
         let m = c.message(message_id).ok().flatten().filter(|m| !m.outgoing && !m.deleted)?;
+        // In a group: "Dara in Trip".
+        if let Some(g) = c.groups().ok()?.into_iter().find(|g| g.uid_hex == contact_hex && !g.left) {
+            let who = g
+                .members
+                .iter()
+                .find(|p| p.root_hex == m.sender_hex)
+                .map(|p| p.name.clone())
+                .filter(|n| !n.is_empty())
+                .or_else(|| Some(m.sender_name.clone()).filter(|n| !n.is_empty()))
+                .unwrap_or_else(|| "Someone".into());
+            let (title, body) = alert_text(&format!("{who} in {}", g.title), &m, with_text);
+            return Some(Alert { title, body });
+        }
         let contact = c
             .contacts()
             .ok()?
