@@ -205,7 +205,7 @@ impl From<veasna_core::net::NetStatus> for Connection {
 pub struct DeviceView {
     pub id: String,
     pub name: String,
-    pub this: bool,
+    pub this_device: bool,
     pub since_ms: i64,
 }
 

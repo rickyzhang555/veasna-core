@@ -561,7 +561,7 @@ impl Messenger {
             .map(|d| DeviceView {
                 name: names.get(&d.device_hex).cloned().unwrap_or_default(),
                 id: d.device_hex,
-                this: d.this,
+                this_device: d.this,
                 since_ms: d.issued_ms,
             })
             .collect())
