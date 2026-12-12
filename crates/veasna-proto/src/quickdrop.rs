@@ -504,22 +504,24 @@ mod tests {
 
     #[test]
     fn lan_addresses() {
-        for ip in [
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.86.16",
-            "169.254.1.1",
-            "127.0.0.1",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:192.168.1.2",
-            "::1",
-        ] {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let mapped = |a, b, c, d| IpAddr::V6(Ipv4Addr::new(a, b, c, d).to_ipv6_mapped());
+        for ip in
+            [v4(10, 0, 0, 1), v4(172, 16, 0, 1), v4(192, 168, 0, 1), v4(169, 254, 1, 1), v4(127, 0, 0, 1)]
+        {
+            assert!(is_lan(ip), "{ip}");
+        }
+        for ip in [mapped(192, 168, 0, 1), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            assert!(is_lan(ip), "{ip}");
+        }
+        for ip in ["fd00::1", "fe80::1"] {
             assert!(is_lan(ip.parse().expect("ip")), "{ip}");
         }
-        for ip in ["100.64.0.1", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8", "172.32.0.1"] {
-            assert!(!is_lan(ip.parse().expect("ip")), "{ip}");
+        for ip in [v4(100, 64, 0, 1), v4(8, 8, 8, 8), v4(172, 32, 0, 1), mapped(8, 8, 8, 8)] {
+            assert!(!is_lan(ip), "{ip}");
         }
+        assert!(!is_lan("2001:db8::1".parse().expect("ip")));
     }
 
     #[test]
