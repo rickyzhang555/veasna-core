@@ -565,7 +565,7 @@ mailboxes store and forward envelopes without being able to read them.
 
 | Field | Meaning |
 |---|---|
-| `kind` | `message`=1, `edit`=2, `delete`=3, `reaction`=4, `cert`=5, `revocation`=6, `group_event`=7. The number is the **kind tag**, used in hashes. Lite v0.1 sends 1–5 (5 only as an announcement, §4.7). |
+| `kind` | `message`=1, `edit`=2, `delete`=3, `reaction`=4, `cert`=5, `revocation`=6, `group_event`=7. The number is the **kind tag**, used in hashes. Lite v0.1 sends 1–5 (5 only as an announcement, §4.7); groups add 7 (§4.8). |
 | `conv_uid` | The conversation (§2.5) |
 | `mailbox_tag` | The recipient's mailbox (§2.5). For an own-device note it is the sender's own mailbox. |
 | `hlc_ms` | A hybrid logical clock: `max(now_ms, last_hlc_ms + 1)` |
@@ -721,6 +721,158 @@ clear**, in an envelope with no recipients:
 
 A device also learns another device of its own account from any envelope that device signed.
 Vector: `cert_announcement`.
+
+### 4.8 Groups
+
+A P2P group is a set of accounts that share an **epoch key**. Group messages are encrypted once with
+that key, so one envelope serves every member. The key itself travels to each member in a 1:1
+envelope (`group_event`). There is no server and no relay that knows the members.
+This section is how ImCloud and Nokor IM P2P groups work today, so apps that follow it share groups
+with them. Vector: `groups`.
+
+#### 4.8.1 Group id and mailbox tag
+
+| Value | Formula |
+|---|---|
+| `group_uid` | 32 random bytes, chosen once by the creator. It never changes. |
+| Group mailbox tag | `H("imcloud-group-mbox-v1\0" ‖ group_uid)`. Vector: `groups.group_mailbox_tag`. |
+
+*Note:* ImCloud groups that also exist on its Main Server use `H("imcloud-hybrid-group-v1\0" ‖
+server_url ‖ "\0" ‖ chat_id)` instead, and set `cloud_chat_id` (§4.8.2). A P2P-only app never makes
+one, but MUST accept its envelopes the same way.
+
+#### 4.8.2 Handing out the key: `group_event` (kind 7)
+
+The creator, and later any member who changes the key, sends **one envelope per member account**,
+sealed and wrapped as in §4.2–4.3:
+
+| Field | Value |
+|---|---|
+| `kind` | `group_event` (tag 7) |
+| `conv_uid` | `group_uid` |
+| `mailbox_tag` | that member's own mailbox tag (§2.5), so it travels like any 1:1 envelope |
+| `random_id` | 0 |
+| `expires_at_ms` | 0 (sticky) |
+| `recipients` | every device of that member. The sender's own account is a member too: its copy goes to its own mailbox. Apps SHOULD wrap it to all their own devices. ImCloud wraps its `init` copy to the sending device only, and its other devices get the key through ImCloud's own-device sync. |
+
+The body holds one field, `group_event`, plus the optional `sender_name` (and `text: ""`, which
+ImCloud always writes):
+
+```json
+{"text":"","group_event":{"action":"init","group_uid_hex":"…","title":"Trip",
+  "epoch":1,"group_key_hex":"…","member_root_pubs_hex":["…","…"]},"sender_name":"Dara"}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `action` | string | `init` (epoch 1, a new group) or `rotate_key` (a new key). `add_member` and `remove_member` are defined, but no app sends them: membership changes are a `rotate_key` with the new list (§4.8.5). A receiver treats all four the same way. |
+| `group_uid_hex` | 64 hex | The group |
+| `cloud_chat_id` | i64, optional | Only ImCloud server-backed groups. P2P apps leave it out. |
+| `title` | string | The group's name, ≤ 128 characters. Empty means "unchanged". |
+| `epoch` | u64 | 1 for `init`, then +1 for each new key |
+| `group_key_hex` | 64 hex | The 32-byte epoch key, random |
+| `member_root_pubs_hex` | [64 hex] | Every member's root key in this epoch, the sender included, **sorted** as hex text |
+| `readable_by` | [64 hex], optional | ImCloud only: set on a copy sealed to a Mini LAN Agent. Members never see it. |
+
+Field order above is the order ImCloud writes, which the vector uses. Receivers verify the exact
+bytes (§4.4), so order doesn't matter to them.
+
+**Receiving a `group_event`:**
+
+1. Open it as a 1:1 envelope (§4.4).
+2. Ignore it unless your own root key is in `member_root_pubs_hex`.
+3. For a group without `cloud_chat_id`, ignore it unless the sender is an approved contact or your own
+   account. ImCloud checks nothing more. Apps SHOULD also require the sender to be in the member list
+   of the epoch they hold, if they hold one.
+4. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
+5. If `epoch` is at least the newest one held, make it current: take its member list, and its title
+   unless the title is empty. A lower epoch never replaces a higher one.
+
+**Agent routes.** ImCloud also sends each member a second kind-7 envelope after the key, whose body
+holds only `group_routes` (`{group_uid_hex, routes:[{root_hex, hints_hex}]}`): the members' Mini LAN
+Agent hints. P2P-only apps ignore it. Because of the one-field rule (§4.5), it never shares an
+envelope with `group_event`.
+
+#### 4.8.3 Group messages
+
+`message`, `edit`, `delete` and `reaction` envelopes for a group are sealed **once**, with the epoch
+key, not wrapped per device:
+
+| Field | Value |
+|---|---|
+| `conv_uid` | `group_uid` |
+| `mailbox_tag` | the group mailbox tag (§4.8.1) |
+| `group_epoch` | u64, the epoch whose key sealed it. Present only on group envelopes. |
+| `recipients` | none (left out) |
+| `expires_at_ms` | `hlc_ms + 30 days`, as for 1:1 |
+
+```
+1. sig_input, sender_sig and inner: exactly as §4.2 steps 1–2, with conv_uid = group_uid and
+   mailbox_tag = the group mailbox tag. The epoch is NOT signed.
+2. payload_nonce = random 12 bytes
+   msg_key = HKDF-SHA256(salt = payload_nonce, ikm = epoch_key,
+                         info = "imcloud-grp-msg-v1\0" ‖ group_uid ‖ u64(epoch)) → 32 bytes
+3. aad = "imcloud-env-v1\0" ‖ kind_tag ‖ group_uid ‖ group_mbox ‖ hlc_ms ‖ random_id ‖ expires_at_ms
+         ‖ "\0ge" ‖ u64(epoch)
+   ciphertext = ChaCha20-Poly1305(msg_key, payload_nonce, inner, aad)
+4. id: as §4.1, then ‖ "\0ge" ‖ u64(epoch) at the end
+```
+
+`"\0ge"` is three bytes: zero, `g`, `e`. `inner` is the same JSON as §4.2:
+`{"sender_cert": hex, "sender_sig": hex, "body": …}`. It may also carry `sender_pq_sig` (§2.4),
+which a receiver without post-quantum keys ignores. Vector: `groups.message` (with `msg_key` and
+`aad_hex`).
+
+**Body.** The same fields as a 1:1 message (§4.5): `text`, `reply_to_id`, `blob`,
+`edit_target_id`, `delete_target_id`, `reaction_target_id`, `reaction_emoji`. ImCloud also sets
+`p2p_only: true` and `sender_name` on every P2P group envelope. Notes (an `edit` with no target)
+work the same way; `read_up_to_ms` isn't used in groups.
+
+**Opening a group envelope:**
+
+1. Check the structure (§4.4 step 1, with the id from step 4 above). `mailbox_tag` must equal the
+   group mailbox tag of `conv_uid`.
+2. Find the key for `group_epoch`. If you don't hold it yet, **keep the envelope** and try again when
+   a `group_event` brings that epoch. ImCloud applies the `group_event`s of a batch before it opens
+   the messages in it, and senders send the key first, but envelopes from different senders can
+   still arrive in any order.
+3. Derive `msg_key`, decrypt, parse `inner` keeping the exact `body` bytes, and verify `sender_cert`
+   with no expected root (any root may have signed it).
+4. Refuse it if the sender's root is not in the current member list, if the device is revoked, or if
+   `hlc_ms` is past the certificate's expiry. Then verify `sender_sig` over the exact body bytes.
+
+#### 4.8.4 Delivery without agents
+
+- **Group messages** go over the direct transport (§6): the sender pushes each envelope to every
+  device it knows of every member in the current list, and to its own other devices. Blobs travel
+  with the push as for 1:1 (`need` / `blob` frames, §6.2): the receiver asks the device that pushed.
+- They do **not** go to relay mailboxes (§9). A relay mailbox holds mail for one person's mailbox
+  tag, and a group envelope carries the group's tag. A member who is offline gets the message when
+  the sender, or any member's device that holds it, reaches them later. ImCloud keeps retrying from
+  its outbound queue until the envelope expires (30 days).
+- **`group_event` envelopes** carry a member's own mailbox tag, so they go like 1:1 envelopes:
+  pushed directly **and** put in that member's relay mailbox (§9.4).
+- A receiver stores group envelopes by id, so the same envelope arriving twice (directly and from
+  another member) is applied once.
+
+#### 4.8.5 Members and keys
+
+- **Creating:** pick `group_uid` and a key, set epoch 1, list yourself and the members (approved
+  contacts only, each with at least one known device), and send `init` to everyone, yourself
+  included.
+- **Changing members:** send `rotate_key` with a new random key, `epoch + 1` and the new list, to the
+  members of the new list only. A removed member never gets the new key, so they can't read what
+  follows. A new member gets only the new key, so they can't read what came before.
+- **Leaving:** ImCloud removes the group on the leaving device only and tells no one. The others keep
+  sending to that member until someone rotates the key without them. Apps MAY send a `rotate_key`
+  without themselves before leaving.
+- **Who may rotate:** any member. There are no admins in P2P groups. When two members rotate at the
+  same time, the higher epoch wins everywhere. Two rotations to the **same** epoch leave members with
+  different keys for it (ImCloud opens that epoch with the first key it got, and sends with the last).
+  So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until your own rotation
+  has gone out.
+- **Size:** ImCloud puts no limit. Veasna Lite allows 50 members. Every message is pushed to each
+  member's devices, so large groups cost the sender bandwidth.
 
 ## 5. Attachments
 
@@ -1266,6 +1418,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §4.8 P2P groups, as ImCloud / Nokor IM speak them: `group_uid` and the group mailbox tag, the `group_event` key hand-out (kind 7) and how it is received, group messages sealed once with the epoch key (`group_epoch`, `msg_key` HKDF, `\0ge` in the AAD and id), delivery without agents, members and rotation. Vector `groups`, opened by ImCloud's own code (the init event's body bytes match ImCloud's encoding). |
 | 2026-12-13 | §5.1 voice messages: `voice_note` (length and 5-bit waveform) next to an audio blob, `voice_played` notes; `waveform` vector. Field names are Lite's own: ImCloud's public spec names none for P2P, so ImCloud apps show these as audio files. |
 | 2026-12-12 | §9.6 dial relay URLs by their base: cut a final `/relay` (found live on n0/n1). |
 | 2026-12-12 | §2.7.5 Lite now keeps name certs and witnesses, witnesses contacts' names (Verified and issuer keys), searches the member directory, hands in its directory profile, holds the task lease and recalculates. Vectors `witness_bob`, `dir_profile` checked from Rust. |

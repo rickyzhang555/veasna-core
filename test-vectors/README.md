@@ -26,6 +26,7 @@ python3 test-vectors/vectors.py | diff - test-vectors/vectors.json && echo OK
 | `reputation` | §2.7 (every record, the score formula; cross-checked against ImCloud's `reputation_v1.json`) |
 | `cards` | §3.1 (a v1 and a v2 card for the same device) |
 | `frames` | §6.2 (frame header, compact JSON frames, a blob frame with its hex hash) |
+| `groups` | §4.8 (group mailbox tag; an `init` key hand-out to Bob; a group message with its `msg_key` and AAD). Opened by ImCloud's own code. |
 | `mailbox` | §9.1–9.2 (a pass derived for one contact, its public key and signature over an envelope id, a registration signature, the `hello` v2 frame) |
 
 Cross-checked on 2026-12-10: a second, independent implementation of the protocol reproduces every
