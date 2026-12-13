@@ -12,6 +12,7 @@ mod error;
 mod history;
 pub mod loopback;
 mod names;
+pub mod nearby;
 pub mod net;
 mod own;
 mod people;

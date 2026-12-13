@@ -19,6 +19,8 @@ pub mod identity;
 pub mod link;
 pub mod mailbox;
 pub mod mldsa;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod nearby;
 pub mod pairing;
 pub mod pq;
 #[cfg(not(target_arch = "wasm32"))]

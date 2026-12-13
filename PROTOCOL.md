@@ -1324,6 +1324,71 @@ for each file, in offer order (not folders):
   bytes than `s` is an error. A stopped or damaged drop leaves no partial files.
 - Either side stops a drop by closing the connection.
 
+### 6.6 Nearby: chat with people on the same network
+
+**Nearby** lets people on one local network who have it open chat with each other, with no relay
+and no account. It is how Nokor IM's Nearby works on the wire, written here from Nokor IM's public
+description and checked against a running Nokor IM; Lite and Nokor IM see each other. Nothing in
+it reveals an identity: each run makes a **fresh X25519 session key**, and only a chosen name
+(≤ 40 characters) and emoji are sent. Nothing is stored: chats live in memory and end when
+Nearby stops.
+
+- **Opt-in.** Nothing is sent until the person turns Nearby on (*Be visible*). It stays on while
+  its screen is open, or up to 30 minutes after with *Stay visible*. You see others only while
+  you are visible.
+- **LAN only**, the addresses of §6.5.
+
+#### 6.6.1 Beacon
+
+UDP to `239.255.73.77:49739` (multicast on every interface, plus broadcast) every 5 s:
+
+```
+"INB1" ‖ session_pub (32) ‖ tcp_port (u16 BE)        38 bytes
+```
+
+`"INBP"` asks for beacons now; answer it by unicast. Dial a newly heard key once (`hi`) for its
+card. Someone unheard for 20 s has left; a `bye` says so at once.
+
+#### 6.6.2 Channel
+
+One short TCP connection per command. `Noise_XX_25519_ChaChaPoly_SHA256`, prologue
+`"Nokor Nearby v1"`, static key = the session key; handshake payloads are empty. The dialler
+checks that the responder's static key is the one in its beacon. Framing as §6.5.2: each Noise
+message has a u16 BE length. A JSON message is its u32 BE length in one transport message, then
+the JSON (≤ 16 KiB) in one more.
+
+#### 6.6.3 Messages
+
+After the handshake each side sends its card, `{"t":"card","v":1,"name":"…","emoji":"…"}` (a
+blocked dialler gets `{"t":"refused"}` instead). Write your card before reading theirs. The dialler
+then sends one command and the receiver answers `{"t":"ok"}`, `{"t":"busy"}` or
+`{"t":"refused"}`:
+
+| Command | Meaning |
+|---|---|
+| `{"t":"hi"}` | Just the cards. |
+| `{"t":"wave","id","text"}` | The first message to someone, ≤ 300 characters. |
+| `{"t":"accept"}` | Takes the other side's wave: the chat is open. |
+| `{"t":"msg","id","text"}` | A message in an open chat, ≤ 1 000 characters; `refused` before. |
+| `{"t":"contact","card"}` | *Add as contact*: the sender's contact link (§3.1) as a string. |
+| `{"t":"bye"}` | Leaving Nearby: forget the chat. |
+
+Unknown fields are ignored. Text is plain: no files, photos, typing or read receipts. `id` is
+random (32 hex in Lite) and repeats are dropped.
+
+#### 6.6.4 Rules
+
+- **Consent.** Until a wave is accepted nothing more is taken from its sender, and the sender
+  can't write again. If both wave, the chat opens. A wave nobody answers lapses after 10 minutes.
+- **Ignore** is silent: the sender isn't told, and their waves are dropped for 10 minutes.
+  **Block** forgets the chat and refuses that session key **and its address** for 24 h.
+- **Spam limits.** At most 3 waves shown at once (the rest wait); at most 10 waves a minute from
+  everyone together (more get `busy`); per person a bucket of 5 messages refilled one a second
+  (more are dropped). At most 500 messages a chat.
+- **Add as contact needs both.** Each side sends `contact` with its card; only when both have
+  does each add the other (§3), and then the normal contact rules apply. That is the first time
+  anything about an account is shared. One tap alone adds no one.
+
 ## 7. Own-device sync
 
 ### 7.1 Contacts
@@ -1712,6 +1777,7 @@ stays.
 | Relay file, open intros, request inbox | by level (§2.7.1) |
 | Quick Drop control message | 32 MiB |
 | Quick Drop offer | 100 000 items, 64 path levels |
+| Nearby name / wave / message | 40 / 300 / 1 000 characters; JSON 16 KiB |
 
 ## 12. Time
 
@@ -1733,6 +1799,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §6.6 (new): Nearby chat on the LAN, the wire of Nokor IM's Nearby: beacon `INB1` on `239.255.73.77:49739`, Noise XX with a per-run session key and prologue `"Nokor Nearby v1"`, JSON cards and commands (`hi`, `wave`, `accept`, `msg`, `contact`, `bye`; answers `ok`, `busy`, `refused`), waves need accepting, Ignore / Block, spam limits, Add as contact by both. §11 limits. |
 | 2026-12-13 | §6.5: Quick Drop is only between one account's own devices, as in Nokor IM: anyone else's offer is answered `accept:false` with the reason "Quick Drop only works between your own devices."; a failed check for a network reason is retried after 15 s. No wire change. |
 | 2026-12-13 | §6.5: Lite has Quick Drop, and checks the Noise static key against the hello's certificate. |
 | 2026-12-13 | §2.4.1: what Lite does: it attests itself with v2 and signs every envelope from its first start, never holds its own devices' mail, and pins the relay-list operator's ML-DSA key. |

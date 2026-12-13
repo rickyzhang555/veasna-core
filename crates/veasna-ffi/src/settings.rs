@@ -23,6 +23,9 @@ pub struct Settings {
     pub notify_text: bool,
     /// What devices linked from here are called, by signing key (hex). Only shown here.
     pub device_names: std::collections::BTreeMap<String, String>,
+    /// The name and emoji Nearby shows (empty: the account's first name, 👋).
+    pub nearby_name: String,
+    pub nearby_emoji: String,
 }
 
 impl Default for Settings {
@@ -35,6 +38,8 @@ impl Default for Settings {
             notify: true,
             notify_text: false,
             device_names: Default::default(),
+            nearby_name: String::new(),
+            nearby_emoji: String::new(),
         }
     }
 }

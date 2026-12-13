@@ -15,7 +15,7 @@ pub struct AppStatus {
 }
 
 /// One change for the app. `kind`: `request`, `accepted`, `message`, `updated`, `file`, `read`,
-/// `profile`, `badges`, `refresh`, `devices`, or for a code this phone showed `paired` (with the
+/// `profile`, `badges`, `refresh`, `devices`, `nearby` (Nearby changed: read `nearby_state`), or for a code this phone showed `paired` (with the
 /// new contact) or `pair_failed` (with `error`).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct UiEvent {
