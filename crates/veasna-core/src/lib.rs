@@ -22,6 +22,7 @@ mod groups;
 mod pq;
 mod pqsig;
 pub mod quickdrop;
+pub mod relay_admin;
 pub mod relays;
 mod store;
 mod voice;

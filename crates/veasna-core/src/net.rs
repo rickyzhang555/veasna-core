@@ -19,6 +19,9 @@ use veasna_proto::mailbox;
 use veasna_proto::pairing;
 use zeroize::Zeroizing;
 
+mod relay_admin;
+pub use relay_admin::AdminActionDone;
+
 /// The ALPN of the direct transport (PROTOCOL §6.1).
 pub const ALPN: &[u8] = b"imcloud/p2p/1";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);

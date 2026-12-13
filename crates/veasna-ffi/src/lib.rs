@@ -7,6 +7,7 @@
 
 mod drop;
 mod nearby;
+mod relay_admin;
 mod settings;
 mod views;
 

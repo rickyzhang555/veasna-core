@@ -1729,6 +1729,36 @@ through this: it only finds a path to dial.
 
 Vector: `presence_lookup`.
 
+### 9.7 Relay admin
+
+Whoever runs a veasna-relay can link this app to it and see its stats, each account's mail usage
+and its audit log, and run its maintenance actions. The relay's side, every frame field and the
+limits are in veasna-relay PROTOCOL.md, "Relay admin (`admin`)". A relay never shows an admin mail
+content, senders or contact passes; usage rows give an account's root key, counts, sizes and ages.
+
+- **Invite.** The relay's host runs `veasna-relay admin invite` and gets a one-time link (and QR
+  code), valid 15 minutes:
+  `veasna://relay-admin?relay=<percent-encoded relay URL>&id=<relay endpoint id, 64 hex>&code=<64 hex>`.
+  `imcloud://relay-admin?…` reads the same.
+- **Admin key.** Each device makes one random iroh key for relay admin, kept in its database and
+  used for nothing else, so the relay never learns the device's messaging key. Admin calls dial
+  the relay from an endpoint of their own under this key, over the relay URL only.
+- **Link.** `→ admin_redeem {code, label}` `← admin_linked {admin, endpoint_id, public_url, version}`.
+  The relay pins the admin key; access stays until it is revoked. The app keeps the relay URL and
+  id (no secret).
+- **Calls.** Each call is a short `imcloud/relay/1` session: `hello` at the mailbox version, any
+  `welcome` (admin is never advertised), one request, one answer of up to 1 MiB. Requests:
+  `admin_stats {history: none|day|month}`, `admin_usage {sort, offset, limit ≤ 200}`,
+  `admin_audit {limit, before_ms?}`, `admin_admins {}`, `admin_action {action, target, label}`
+  with actions `clear_mailbox`, `drop_mailbox`, `block_endpoint`, `unblock_endpoint`,
+  `block_root`, `unblock_root`, `reload`, `prune`, `invite`, `revoke`.
+- **Errors.** `forbidden`: this device is no longer an admin (or the invite was used or expired).
+  An older relay answers `unknown`: it has no admin.
+- **Unlink.** The app asks the relay to `revoke` its own admin key, then forgets the relay, even
+  when the relay can't be reached.
+- **Names.** A usage row's root is shown as "You", a contact's name, or an `@@name` from a
+  certificate this device holds or fetched from the reputation relays (§2.7.5); otherwise the key.
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra

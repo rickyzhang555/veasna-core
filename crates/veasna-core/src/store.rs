@@ -189,6 +189,17 @@ const MIGRATIONS: &[&str] = &[
         env_id TEXT PRIMARY KEY, device_sign BLOB NOT NULL, json TEXT NOT NULL, stored_ms INTEGER NOT NULL
     );
     "#,
+    // 13: relays this device is an admin of (§9.7). No secret is kept: the device's endpoint key
+    // is the credential.
+    r#"
+    CREATE TABLE relay_admin (
+        relay_url TEXT PRIMARY KEY,
+        relay_id BLOB NOT NULL,
+        label TEXT NOT NULL,
+        added_ms INTEGER NOT NULL,
+        version TEXT NOT NULL DEFAULT ''
+    );
+    "#,
 ];
 
 /// An open store.

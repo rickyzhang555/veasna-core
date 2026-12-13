@@ -237,6 +237,79 @@ pub enum Frame {
         #[serde(default)]
         message: String,
     },
+    /// Relay admin (§9.7): redeem a one-time invite; this endpoint becomes an admin.
+    AdminRedeem {
+        code: String,
+        label: String,
+    },
+    AdminLinked {
+        #[serde(default)]
+        admin: Box<crate::relay_admin::AdminInfo>,
+        #[serde(default)]
+        endpoint_id: String,
+        #[serde(default)]
+        public_url: String,
+        #[serde(default)]
+        version: String,
+    },
+    /// `history`: `none`, `day` or `month`.
+    AdminStats {
+        history: String,
+    },
+    AdminStatsOk {
+        #[serde(default)]
+        stats: Box<crate::relay_admin::AdminStats>,
+        #[serde(default)]
+        history: Vec<crate::relay_admin::StatsSample>,
+    },
+    /// One page of mail usage per account; `sort` is one of `relay_admin::USAGE_SORTS`.
+    AdminUsage {
+        sort: String,
+        offset: u32,
+        limit: u32,
+    },
+    AdminUsageOk {
+        #[serde(default)]
+        total: u64,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        items: Vec<crate::relay_admin::UsageRow>,
+    },
+    AdminAudit {
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_ms: Option<i64>,
+    },
+    AdminAuditOk {
+        #[serde(default)]
+        entries: Vec<crate::relay_admin::AuditEntry>,
+    },
+    AdminAdmins {},
+    AdminAdminsOk {
+        #[serde(default)]
+        admins: Vec<crate::relay_admin::AdminInfo>,
+        #[serde(default)]
+        blocks: crate::relay_admin::Blocks,
+    },
+    /// `action` is one of `relay_admin::action::ALL`.
+    AdminAction {
+        action: String,
+        target: String,
+        label: String,
+    },
+    AdminActionOk {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        changed: u64,
+        #[serde(default)]
+        bytes: u64,
+        #[serde(default)]
+        invite: String,
+    },
     /// Opens a pairing slot (veasna-relay PROTOCOL.md, version 3).
     RdvOpen {},
     RdvSlot {
