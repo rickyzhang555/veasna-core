@@ -1177,8 +1177,10 @@ connection until that times out, and mail for it stalls.
 ### 6.5 Quick Drop: files and folders on the LAN
 
 ImCloud's **Quick Drop** sends files and whole folders from one device straight to another on
-the same local network: no relay, no internet path, no size limit. Files go to the sender's own
-devices at once, and to an approved contact after the person accepts. It is separate from
+the same local network: no relay, no internet path, no size limit. It is only between the
+devices of one account: a device takes a drop from its own devices at once and declines anyone
+else's (files for other people go through a chat, §5). ImCloud first also took contacts' drops
+after asking; Nokor IM and Lite stopped that on 2026-12-13. It is separate from
 §6.1–6.4: its own beacon, its own TCP port and a Noise channel. Lite speaks it as below, to and
 from ImCloud devices too. Lite also checks that the Noise static key is the `device_enc_pub` in the
 hello's certificate, and it answers `"IMPQNX2-capable"` in every classic message 2. Vector: `quick_drop`.
@@ -1198,11 +1200,12 @@ tag = H("ImCloud-QuickDrop-v1\0" ‖ device_sign_pub ‖ i64_BE(floor(now_ms / 8
 ```
 
 As in §6.3, only a device that knows that signing key (your own devices, your contacts) recognises
-the tag; receivers also try the day before and after, and ignore a datagram that isn't exactly
+the tag; Lite lists and dials only its own devices; receivers also try the day before and after, and ignore a datagram that isn't exactly
 22 bytes or has port 0. The 4-byte probe `"IQDP"` asks every device to answer at once with a
 beacon sent straight back to the prober. A device not heard for 45 s has left. ImCloud pings
 (§6.5.4) a device it hears for the first time, at a new address, or not checked for 10 minutes,
-to learn its name and whether it admits us; after a refusal it waits 5 minutes.
+to learn its name and whether it admits us; after a refusal it waits 5 minutes, and after a
+network failure it tries again in 15 s.
 
 #### 6.5.2 Channel
 
@@ -1305,7 +1308,10 @@ for each file, in offer order (not folders):
 ```
 
 **Receiver rules.**
-- Own device: accept at once. Contact: ask the person; decline after 60 s. The sender waits 75 s.
+- Own device: accept at once. Anyone else (an approved contact whose hello checked out): answer
+  `{"t":"answer","accept":false,"reason":"Quick Drop only works between your own devices."}`.
+  Devices of the old rule may still ask their person first, so a sender waits up to 75 s for the
+  `answer`.
 - Every path part is made safe before anything is written, or the whole offer is declined: no
   empty, `.` or `..` part and no leading `/`; control characters and `<>:"/\|?*` become `_`;
   trailing dots and spaces and leading spaces are removed; a part whose name before the first dot
@@ -1727,6 +1733,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §6.5: Quick Drop is only between one account's own devices, as in Nokor IM: anyone else's offer is answered `accept:false` with the reason "Quick Drop only works between your own devices."; a failed check for a network reason is retried after 15 s. No wire change. |
 | 2026-12-13 | §6.5: Lite has Quick Drop, and checks the Noise static key against the hello's certificate. |
 | 2026-12-13 | §2.4.1: what Lite does: it attests itself with v2 and signs every envelope from its first start, never holds its own devices' mail, and pins the relay-list operator's ML-DSA key. |
 | 2026-12-13 | §6.5 Quick Drop, as ImCloud / Nokor IM speaks it: the `IQD1` beacon and `IQDP` probe, LAN-only TCP, `len(u16)` Noise framing, the XX handshake on the device encryption key, the hybrid XXpsk3 + ML-KEM-768 variant and how a responder says it speaks it (`IMPQNX2-capable`), `hello` with its signature over the handshake hash, the control messages and how file bytes are framed. §2.4.1 ML-DSA-65: the root, device and operator keys, `pq_cert` v1/v2, `pq_device_claim`, `sender_pq_sig`, the relay list's `pq_key` / `pq_sig`, and ImCloud's pinning and hold rules. §1: ImCloud's calls need its server, so there is no P2P call format yet. Vectors `quick_drop` and `mldsa`, checked against ImCloud's own code. |

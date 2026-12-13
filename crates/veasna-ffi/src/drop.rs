@@ -1,5 +1,5 @@
-//! Quick Drop for the phone apps (PROTOCOL §6.5): nearby devices, sending files and folders,
-//! answering a contact's drop, and the list of drops.
+//! Quick Drop for the phone apps (PROTOCOL §6.5): your own devices nearby, sending them files and
+//! folders, and the list of drops.
 
 use crate::views::UiEvent;
 use crate::{Messenger, Res, fail};
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use veasna_core::quickdrop::{DropInfo, Nearby, QdEvent, QuickDrop};
 
-/// A device on this Wi-Fi that takes drops from this one.
+/// One of your own devices on this Wi-Fi.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NearbyView {
     pub device_hex: String,
@@ -64,17 +64,11 @@ impl From<DropInfo> for DropView {
     }
 }
 
-/// The app event for a Quick Drop event: `drop_devices`; `drop_offer` (`note` = drop id, `name`
-/// = device, `contact_hex` = who); `drop_progress` (`note` = id, `id` = bytes done); `drop_done`
+/// The app event for a Quick Drop event: `drop_devices`; `drop_progress` (`note` = id, `id` = bytes done); `drop_done`
 /// (`note` = id). Read the details with `drops`.
 pub(crate) fn ui_event(ev: QdEvent) -> UiEvent {
     match ev {
         QdEvent::Devices => UiEvent::simple("drop_devices", ""),
-        QdEvent::Offer(d) => UiEvent {
-            name: d.device_name.clone(),
-            note: d.id.clone(),
-            ..UiEvent::simple("drop_offer", &d.root_hex)
-        },
         QdEvent::Progress { id, done, .. } => {
             UiEvent { note: id, id: done as i64, ..UiEvent::simple("drop_progress", "") }
         }
@@ -106,11 +100,6 @@ impl Messenger {
     pub async fn drop_send(&self, device_hex: String, paths: Vec<String>) -> Res<String> {
         let q = self.drop().await?;
         q.send(&device_hex, paths.into_iter().map(PathBuf::from).collect()).map_err(fail)
-    }
-
-    /// The person's answer to a contact's drop (`drop_offer`). False when it is no longer waiting.
-    pub async fn drop_answer(&self, id: String, accept: bool) -> bool {
-        self.drop().await.is_ok_and(|q| q.answer(&id, accept))
     }
 
     /// Drops sent and taken since the app started, newest first.

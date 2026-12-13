@@ -1,5 +1,6 @@
 //! Quick Drop on the LAN (PROTOCOL §6.5): beacons, the TCP listener, sending a drop of files and
-//! folders, and taking one (own devices at once, contacts after the person says yes).
+//! folders between the account's own devices, and taking one. Anyone else's drop is declined, as
+//! Nokor IM does: files for other people go through a chat.
 
 use crate::net::Node;
 use crate::{ContactState, Core};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use veasna_proto::identity::{DeviceCert, PublicKey};
 use veasna_proto::quickdrop::{self as qd, Channel, Control, Initiator, Item, Responder, Role};
 use zeroize::Zeroizing;
@@ -21,6 +22,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const RECHECK: Duration = Duration::from_secs(600);
 const REFUSED_WAIT: Duration = Duration::from_secs(300);
+/// A device whose check failed for a network reason is checked again this soon.
+const NET_RETRY: Duration = Duration::from_secs(15);
 const META_CAPABLE: &str = "qd_capable:";
 const HISTORY: usize = 50;
 
@@ -29,8 +32,6 @@ const HISTORY: usize = 50;
 pub enum QdEvent {
     /// Devices nearby came or went.
     Devices,
-    /// A contact offers a drop: ask the person, then call [`QuickDrop::answer`].
-    Offer(DropInfo),
     /// Bytes moved.
     Progress { id: String, done: u64, total: u64 },
     /// A drop ended, well or not (see the history entry).
@@ -85,7 +86,6 @@ pub struct QuickDrop {
     node: Weak<Node>,
     port: u16,
     peers: Mutex<HashMap<PublicKey, Peer>>,
-    answers: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     history: Mutex<Vec<DropInfo>>,
     save_dir: Mutex<PathBuf>,
     events: broadcast::Sender<QdEvent>,
@@ -241,7 +241,6 @@ impl QuickDrop {
             node: Arc::downgrade(node),
             port,
             peers: Mutex::new(HashMap::new()),
-            answers: Mutex::new(HashMap::new()),
             history: Mutex::new(Vec::new()),
             save_dir: Mutex::new(save_dir),
             events,
@@ -278,7 +277,7 @@ impl QuickDrop {
     }
 
     /// Tells Quick Drop where a device listens, when its beacon can't reach this one (a phone
-    /// without multicast, tests). Only own devices and approved contacts' devices are taken.
+    /// without multicast, tests). Only the account's own devices are taken.
     pub fn add_device(&self, device_hex: &str, addr: SocketAddr) -> bool {
         let Some(device) = hex::decode(device_hex).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
             return false;
@@ -289,14 +288,10 @@ impl QuickDrop {
         let now = now_ms();
         let found = self.with_core(|c| -> crate::Result<Option<(PublicKey, bool, PublicKey)>> {
             let me = c.root();
-            let mut roots = c.approved_roots()?;
-            roots.insert(0, me);
-            for root in roots {
-                if let Some(d) = c.devices_of(&root, now)?.into_iter().find(|d| d.device_sign_pub == device) {
-                    return Ok(Some((root, root == me, d.device_enc_pub)));
-                }
-            }
-            Ok(None)
+            Ok(c.devices_of(&me, now)?
+                .into_iter()
+                .find(|d| d.device_sign_pub == device)
+                .map(|d| (me, true, d.device_enc_pub)))
         });
         let Ok(Ok(Some((root, own, enc_pub)))) = found else { return false };
         Self::lock(&self.peers).insert(
@@ -355,11 +350,6 @@ impl QuickDrop {
         Self::lock(&self.history).iter().rev().cloned().collect()
     }
 
-    /// The person's answer to an offer from a contact.
-    pub fn answer(&self, id: &str, accept: bool) -> bool {
-        Self::lock(&self.answers).remove(id).is_some_and(|tx| tx.send(accept).is_ok())
-    }
-
     fn record(&self, d: &DropInfo) {
         let mut h = Self::lock(&self.history);
         if let Some(old) = h.iter_mut().find(|x| x.id == d.id) {
@@ -404,20 +394,16 @@ impl QuickDrop {
         }
     }
 
-    /// Whose beacon this is: one of our devices or an approved contact's.
+    /// Whose beacon this is: one of our own devices (Quick Drop is only between them).
     fn whose(&self, tag: &[u8; 16]) -> R<Option<(PublicKey, PublicKey, bool, PublicKey)>> {
         let now = now_ms();
         self.with_core(|c| -> R<Option<_>> {
             let me = c.root();
-            let mut roots = c.approved_roots()?;
-            roots.insert(0, me);
-            for root in roots {
-                for d in c.devices_of(&root, now)? {
-                    if d.device_sign_pub != c.cert().device_sign_pub
-                        && qd::tag_matches(tag, &d.device_sign_pub, now)
-                    {
-                        return Ok(Some((d.device_sign_pub, root, root == me, d.device_enc_pub)));
-                    }
+            for d in c.devices_of(&me, now)? {
+                if d.device_sign_pub != c.cert().device_sign_pub
+                    && qd::tag_matches(tag, &d.device_sign_pub, now)
+                {
+                    return Ok(Some((d.device_sign_pub, me, true, d.device_enc_pub)));
                 }
             }
             Ok(None)
@@ -494,6 +480,8 @@ impl QuickDrop {
                     tracing::debug!("Quick Drop ping: {why}");
                     if why == REFUSED {
                         p.refused_at = Some(Instant::now());
+                    } else {
+                        p.checked = Instant::now().checked_sub(RECHECK - NET_RETRY);
                     }
                 }
             }
@@ -761,6 +749,10 @@ impl QuickDrop {
             at_ms: now_ms(),
         };
         let decline = |why: &str| Control::Answer { accept: false, reason: why.to_owned() };
+        if !own {
+            send_control(&mut s, &mut ch, &decline(qd::OWN_ONLY)).await?;
+            return Ok(());
+        }
         let Some(paths) = qd::check_offer(&items) else {
             send_control(&mut s, &mut ch, &decline("Some names in that drop are not safe to save.")).await?;
             return Ok(());
@@ -777,21 +769,6 @@ impl QuickDrop {
             d.state = "declined".into();
             self.finish(d, Err(Fail("Not enough free space for that drop.".into())));
             return Ok(());
-        }
-        if !own {
-            self.record(&d);
-            let (tx, rx) = oneshot::channel();
-            Self::lock(&self.answers).insert(d.id.clone(), tx);
-            let _ = self.events.send(QdEvent::Offer(d.clone()));
-            let yes = tokio::time::timeout(Duration::from_secs(qd::ASK_TIMEOUT_S), rx).await;
-            Self::lock(&self.answers).remove(&d.id);
-            if !matches!(yes, Ok(Ok(true))) {
-                let why = if yes.is_err() { "Nobody answered in time." } else { "They said no." };
-                let _ = send_control(&mut s, &mut ch, &decline(why)).await;
-                d.state = "declined".into();
-                self.finish(d, Err(Fail(why.into())));
-                return Ok(());
-            }
         }
         send_control(&mut s, &mut ch, &Control::Answer { accept: true, reason: String::new() }).await?;
         d.state = "receiving".into();

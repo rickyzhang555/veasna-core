@@ -243,9 +243,8 @@ commands:
   rep [ROOT]              reputation level and badges (yours, or anyone's by root key), from a relay
   nearby                  devices on this LAN that take Quick Drops (numbered)
   drop <n> <path>...      Quick Drop files or folders to nearby device n
-  drop-yes <id> / drop-no <id>  take or decline a contact's Quick Drop
   drops                   Quick Drops sent and taken
-  drop-at <contact> <ip:port>  where a contact's devices take drops, when beacons can't reach
+  drop-at <ip:port>       where your other devices take drops, when beacons can't reach
   waiting                 messages not yet delivered, per device
   whoami                  your name, fingerprint, root key and device
   quit";
@@ -269,23 +268,14 @@ async fn repl(node: Arc<Node>) {
         let mut qe = q.subscribe();
         tokio::spawn(async move {
             while let Ok(ev) = qe.recv().await {
-                match ev {
-                    QdEvent::Offer(d) => println!(
-                        "* Quick Drop from {}: {} ({} files, {} bytes) · drop-yes {id} / drop-no {id}",
-                        d.device_name,
-                        d.names.join(", "),
-                        d.files,
-                        d.total,
-                        id = d.id
-                    ),
-                    QdEvent::Finished(d) => println!(
+                if let QdEvent::Finished(d) = ev {
+                    println!(
                         "* Quick Drop {} {}: {}{}",
                         d.id,
                         d.state,
                         d.names.join(", "),
                         if d.reason.is_empty() { String::new() } else { format!(" ({})", d.reason) }
-                    ),
-                    _ => {}
+                    )
                 }
             }
         });
@@ -667,34 +657,27 @@ async fn repl(node: Arc<Node>) {
                     node.kick();
                     println!("* {cmd}ed {}", c.name);
                 }
-                "nearby" | "drop" | "drop-yes" | "drop-no" | "drops" | "drop-at" => {
+                "nearby" | "drop" | "drops" | "drop-at" => {
                     let q = node.quick_drop().ok_or("Quick Drop is off: run with --drop-dir")?;
                     match cmd {
                         "drop-at" => {
-                            let mut words = rest.split_whitespace();
-                            let c = words
-                                .next()
-                                .and_then(|w| pick(&node, w))
-                                .ok_or("drop-at <contact> <ip:port>")?;
-                            let addr: std::net::SocketAddr = words
-                                .next()
-                                .and_then(|w| w.parse().ok())
-                                .ok_or("drop-at <contact> <ip:port>")?;
-                            let root = root_of(&c).ok_or("bad contact")?;
+                            let addr: std::net::SocketAddr =
+                                rest.trim().parse().map_err(|_| "drop-at <ip:port>".to_owned())?;
+                            let (root, me) = {
+                                let c = node.core();
+                                (c.root(), c.cert().device_sign_pub)
+                            };
                             let devices = node.core().devices_of(&root, now()).map_err(|e| e.to_string())?;
                             let n = devices
                                 .iter()
+                                .filter(|d| d.device_sign_pub != me)
                                 .filter(|d| q.add_device(&hex::encode(d.device_sign_pub), addr))
                                 .count();
-                            println!("{n} device(s) of {} at {addr}", c.name);
+                            println!("{n} of your devices at {addr}");
                         }
                         "nearby" => {
                             for (i, d) in q.nearby().iter().enumerate() {
-                                let who = if d.own {
-                                    "your device".to_owned()
-                                } else {
-                                    format!("contact {}", &d.root_hex[..8])
-                                };
+                                let who = "your device";
                                 println!(
                                     "{}. {} · {who}",
                                     i + 1,
@@ -725,11 +708,7 @@ async fn repl(node: Arc<Node>) {
                                 );
                             }
                         }
-                        _ => {
-                            if !q.answer(rest.trim(), cmd == "drop-yes") {
-                                return Err("no such Quick Drop waiting".into());
-                            }
-                        }
+                        _ => {}
                     }
                 }
                 "search" => {
