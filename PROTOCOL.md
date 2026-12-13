@@ -1630,6 +1630,12 @@ agreed):
 ← mail {mailbox, items: [{seq, envelope}], next_seq}
 ```
 
+A `mail` answer carries at most 200 envelopes and at most 768 KiB of them (always at least one);
+the rest comes with the next `fetch` or `wait` from `next_seq`. A client reads a `mail` frame of up
+to the largest envelope a sender may leave (§2.7.1, relay file size, encoded) plus 64 KiB. A client
+SHOULD keep the ids it imported but hasn't acknowledged yet, and send them with its next `fetch`
+also after the session drops: its `since_seq` is already past them.
+
 A device registers one more pass besides its contacts' (§9.1): its own root's,
 `pass_seed(root_seed, own root)`. Its other devices leave own-device notes (§7) with it.
 
@@ -1677,6 +1683,14 @@ another own device.
 - Late copies (a sender's retry, or a helper device passing on mail it couldn't deliver) are
   therefore neither stored nor fetched twice.
 - A sender treats `duplicate` as delivered (§9.4).
+- A mailbox holds at most **2,000** envelopes and **32 MiB**, and takes **300** an hour; a `put`
+  beyond that is refused `full` or `rate_limited`.
+- **Badge holders hold more.** A relay that keeps the reputation ledger (§2.7) gives the mailbox of
+  a badge holder (any badge in the newest owner-signed badge certificate it holds for them, §2.6,
+  checked against the issuer keys when an app handed it in with `rep_submit`, or an issuer key of
+  their own) up to **20,000** envelopes and **128 MiB**. The relay checks this itself at each
+  `register`; nothing new is sent. Storage only: the per-hour, per-pass and request-inbox limits are
+  the same for everyone. A badge taken back takes the larger quota back at the next `register`.
 
 **Anyone with a pass may hand mail on.** A `put` needs only a valid pass for the mailbox, not a
 registration. So another device that holds mail for you may put it in your relay mailbox and
@@ -1799,6 +1813,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §9.2: a relay's `mail` answer carries at most 768 KiB of envelopes, clients read up to the largest envelope plus 64 KiB and keep unacknowledged ids across sessions. §9.5: mailbox limits, and badge holders' larger quota (20,000 envelopes, 128 MiB; storage only). No new frame. |
 | 2026-12-13 | §6.6 (new): Nearby chat on the LAN, the wire of Nokor IM's Nearby: beacon `INB1` on `239.255.73.77:49739`, Noise XX with a per-run session key and prologue `"Nokor Nearby v1"`, JSON cards and commands (`hi`, `wave`, `accept`, `msg`, `contact`, `bye`; answers `ok`, `busy`, `refused`), waves need accepting, Ignore / Block, spam limits, Add as contact by both. §11 limits. |
 | 2026-12-13 | §6.5: Quick Drop is only between one account's own devices, as in Nokor IM: anyone else's offer is answered `accept:false` with the reason "Quick Drop only works between your own devices."; a failed check for a network reason is retried after 15 s. No wire change. |
 | 2026-12-13 | §6.5: Lite has Quick Drop, and checks the Noise static key against the hello's certificate. |
