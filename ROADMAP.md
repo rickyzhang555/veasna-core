@@ -75,13 +75,13 @@ laptop shows the whole chat history.
 
 ## Later
 
-Calls wait until ImCloud / Nokor IM have a P2P call format (§1). Voice messages (PROTOCOL §5.1), quantum-safe key wraps (§2.4), post-quantum signatures (§2.4.1), Quick Drop on the LAN (§6.5) and groups of up to 50 that work with ImCloud and Nokor IM (§4.8) are in the engine.
+Calls wait until ImCloud / Nokor IM have a P2P call format (§1). Voice messages (PROTOCOL §5.1), quantum-safe key wraps (§2.4), post-quantum signatures (§2.4.1), Quick Drop on the LAN (§6.5), Nearby chat (§6.6) and groups of up to 50 that work with ImCloud and Nokor IM (§4.8) are in the engine.
 
 **Phones**: `crates/veasna-ffi` puts the engine behind one UniFFI object (`Messenger`) for Kotlin
 and Swift, with the same calls the desktop app makes.
 - [x] Mobile layer (UniFFI), builds for Android
-- [ ] Android app ([veasna-android](https://github.com/veasna-im/veasna-android))
-- [ ] iOS app
+- [x] Android app ([veasna-android](https://github.com/veasna-im/veasna-android))
+- [ ] iOS app (in progress)
 
 **Quick Drop**: send files and folders to your own devices over the local network only, like
 AirDrop (PROTOCOL §6.5). Files for other people go through a chat.
@@ -89,5 +89,5 @@ AirDrop (PROTOCOL §6.5). Files for other people go through a chat.
 **Nearby**: chat with people on the same network who have Nearby open, with no account and
 nothing kept, with Lite and Nokor IM (PROTOCOL §6.6).
 - [x] Engine, phone layer, CLI `nearby-chat`; checked against Nokor IM
-- [ ] Desktop and Android screens
+- [x] Desktop and Android screens
 - [ ] iOS (needs Apple's multicast entitlement, like Quick Drop)
