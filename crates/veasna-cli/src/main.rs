@@ -74,6 +74,121 @@ enum Cmd {
         #[arg(long = "drop-dir")]
         drop_dir: Option<PathBuf>,
     },
+    /// Nearby chat with people on this network (no account needed). Type `help` once it runs.
+    NearbyChat {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        emoji: String,
+    },
+}
+
+/// The person whose session key starts with `prefix` (or whose name is `prefix`).
+fn nearby_who(nb: &veasna_core::nearby::Nearby, prefix: &str) -> Option<String> {
+    nb.state()
+        .people
+        .into_iter()
+        .find(|p| p.key_hex.starts_with(prefix) || p.name.eq_ignore_ascii_case(prefix))
+        .map(|p| p.key_hex)
+}
+
+async fn nearby_chat(name: &str, emoji: &str) -> Result<(), String> {
+    use veasna_core::nearby::Nearby;
+    let nb = Nearby::start(name, emoji).await.map_err(|e| e.to_string())?;
+    println!("Visible on Nearby as {emoji} {name} (key {}, port {}).", &nb.key_hex()[..8], nb.port());
+    let mut ev = nb.subscribe();
+    let watcher = nb.clone();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        while ev.recv().await.is_ok() {
+            let s = watcher.state();
+            let line = s
+                .people
+                .iter()
+                .map(|p| {
+                    let wave = if p.wave_text.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" waved \"{}\"", p.wave_text)
+                    };
+                    format!("{} {} {} [{}]{}", &p.key_hex[..8], p.emoji, p.name, p.status.as_str(), wave)
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if line != last {
+                println!("people: {line}");
+                last = line;
+            }
+            for p in &s.people {
+                if p.unread > 0 {
+                    for m in watcher.messages(&p.key_hex).iter().rev().take(p.unread as usize).rev() {
+                        println!("{} {}: {}", p.emoji, p.name, m.text);
+                    }
+                }
+            }
+        }
+    });
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let mut parts = line.trim().splitn(3, ' ');
+        let (cmd, who, text) =
+            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let key = nearby_who(&nb, who);
+        let r = match (cmd, key) {
+            ("help", _) => {
+                println!(
+                    "people · send WHO TEXT · accept WHO · ignore WHO · block WHO · contact WHO CARD · scan · quit"
+                );
+                Ok(())
+            }
+            ("people", _) => {
+                for p in nb.state().people {
+                    println!(
+                        "{} {} {} [{}] here={}",
+                        &p.key_hex[..8],
+                        p.emoji,
+                        p.name,
+                        p.status.as_str(),
+                        p.here
+                    );
+                }
+                Ok(())
+            }
+            ("scan", _) => {
+                nb.scan().await;
+                Ok(())
+            }
+            ("quit", _) => break,
+            ("send", Some(k)) => nb.send(&k, text).await.map_err(|e| e.0),
+            ("accept", Some(k)) => nb.accept(&k).await.map_err(|e| e.0),
+            ("ignore", Some(k)) => {
+                nb.ignore(&k);
+                Ok(())
+            }
+            ("block", Some(k)) => {
+                nb.block(&k);
+                Ok(())
+            }
+            ("contact", Some(k)) => nb
+                .add_contact(&k, text)
+                .await
+                .map(|c| {
+                    if let Some(c) = c {
+                        println!("both offered: their card {c}");
+                    }
+                })
+                .map_err(|e| e.0),
+            (_, None) if !who.is_empty() => Err(format!("nobody called {who} here")),
+            _ => Err("type help".into()),
+        };
+        match r {
+            Ok(()) => println!("ok"),
+            Err(e) => println!("error: {e}"),
+        }
+    }
+    nb.stop().await;
+    println!("Left Nearby.");
+    Ok(())
 }
 
 fn now() -> i64 {
@@ -136,6 +251,7 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
+        Cmd::NearbyChat { name, emoji } => nearby_chat(&name, &emoji).await?,
         Cmd::Init { name } => {
             let core = Core::create(store(&cli.data, true)?, &name, now()).map_err(|e| e.to_string())?;
             println!("Account created for {name}.");

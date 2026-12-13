@@ -83,6 +83,11 @@ and Swift, with the same calls the desktop app makes.
 - [ ] Android app ([veasna-android](https://github.com/veasna-im/veasna-android))
 - [ ] iOS app
 
-**Quick Drop**: send files and folders to your own devices (accepted automatically) and to
-contacts (who are asked first), over the local network only, like AirDrop. It will be specced in
-PROTOCOL.md once its wire format is final.
+**Quick Drop**: send files and folders to your own devices over the local network only, like
+AirDrop (PROTOCOL §6.5). Files for other people go through a chat.
+
+**Nearby**: chat with people on the same network who have Nearby open, with no account and
+nothing kept, with Lite and Nokor IM (PROTOCOL §6.6).
+- [x] Engine, phone layer, CLI `nearby-chat`; checked against Nokor IM
+- [ ] Desktop and Android screens
+- [ ] iOS (needs Apple's multicast entitlement, like Quick Drop)

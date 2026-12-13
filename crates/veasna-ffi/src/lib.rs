@@ -6,6 +6,7 @@
 //! passed in), pictures (decoding, resizing, QR codes), notifications and file pickers.
 
 mod drop;
+mod nearby;
 mod settings;
 mod views;
 
@@ -163,6 +164,8 @@ pub struct Messenger {
     waiting: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// A new device asking to join this account, waiting for the person's answer (§8).
     link_offer: Mutex<Option<LinkOffer>>,
+    /// The Nearby run, while it is on (§6.6).
+    nearby: std::sync::Mutex<Option<Arc<veasna_core::nearby::Nearby>>>,
 }
 
 impl Messenger {
@@ -359,6 +362,7 @@ impl Messenger {
             listener: std::sync::Mutex::new(None),
             waiting: std::sync::Mutex::new(None),
             link_offer: Mutex::new(None),
+            nearby: std::sync::Mutex::new(None),
         })
     }
 
