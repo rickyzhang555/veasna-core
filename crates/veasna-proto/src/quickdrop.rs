@@ -46,6 +46,9 @@ pub const MAX_CONTROL: usize = 32 * 1024 * 1024;
 pub const MAX_ITEMS: usize = 100_000;
 pub const MAX_DEPTH: usize = 64;
 /// A contact's drop is declined after this long without an answer; the sender waits longer.
+/// The `answer` reason for a drop from anyone but the receiver's own devices (as Nokor IM).
+pub const OWN_ONLY: &str = "Quick Drop only works between your own devices.";
+
 pub const ASK_TIMEOUT_S: u64 = 60;
 pub const SENDER_WAIT_S: u64 = 75;
 /// Free space kept beyond the drop's size.
