@@ -282,6 +282,7 @@ impl Node {
         tokio::spawn(Self::relay_list_loop(node.clone(), cfg.relay_list_urls.clone()));
         tokio::spawn(Self::reputation_loop(node.clone()));
         tokio::spawn(Self::history_loop(node.clone()));
+        tokio::spawn(Self::relay_admin_loop(node.clone()));
         if let Some(dir) = cfg.quick_drop {
             match crate::quickdrop::QuickDrop::start(&node, dir).await {
                 Ok(q) => {

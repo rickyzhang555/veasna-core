@@ -276,6 +276,12 @@ pub struct Body {
     /// Contacts on all own devices (§7.1).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub p2p_sync: Option<P2pSync>,
+    /// Relay admin invites for the account's other devices (§9.7.1). Own notes only.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub relay_admin_share: Option<Vec<crate::relay_admin::AdminShare>>,
+    /// Relays (URLs) the sending device is now an admin of, so the others stop inviting it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub relay_admin_done: Option<Vec<String>>,
 }
 
 impl Body {

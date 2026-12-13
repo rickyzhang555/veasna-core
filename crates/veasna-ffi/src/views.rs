@@ -59,8 +59,11 @@ impl UiEvent {
             Event::BadgesChanged { root_hex } => Self::simple("badges", &root_hex),
             Event::ContactsChanged | Event::HistoryAdded { .. } => Self::simple("refresh", ""),
             Event::DevicesChanged { root_hex } => Self::simple("devices", &root_hex),
+            Event::RelayAdminLinked => Self::simple("relay_admin", ""),
             Event::GroupChanged { group_hex } => Self::simple("group", &group_hex),
-            Event::Duplicate | Event::Ignored | Event::RelaysChanged => return None,
+            Event::Duplicate | Event::Ignored | Event::RelaysChanged | Event::RelayAdminInvited => {
+                return None;
+            }
         })
     }
 }

@@ -9,6 +9,7 @@ use crate::relay_admin::LinkedRelay;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use veasna_proto::identity::PublicKey;
 use veasna_proto::mailbox::Frame;
 use veasna_proto::relay_admin::{
@@ -225,6 +226,73 @@ impl Node {
         }
         self.core().unlink_relay(relay).map_err(|e| NetError::Protocol(e.to_string()))?;
         Ok(())
+    }
+
+    /// Keeps relay admin access the same on every own device (§9.7.1), every 20 s.
+    pub(super) async fn relay_admin_loop(self: Arc<Self>) {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        loop {
+            self.relay_admin_sync().await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    }
+
+    /// One round: redeem the invites other own devices passed to this one, then invite the own
+    /// devices that aren't admins of this device's relays yet. Each device gets an admin key of
+    /// its own, so one can be removed without the others.
+    pub async fn relay_admin_sync(&self) {
+        let now = now_ms();
+        let inbox = self.core().relay_admin_inbox(now).unwrap_or_default();
+        let mut done = Vec::new();
+        let mut linked = false;
+        for (link, relay_url) in inbox {
+            if matches!(self.core().linked_relay(&relay_url), Ok(Some(_))) {
+                done.push(relay_url);
+                let _ = self.core().relay_admin_inbox_remove(&link);
+                continue;
+            }
+            match self.relay_admin_link(&link, &self.device_name()).await {
+                Ok(r) => {
+                    done.push(r.relay_url);
+                    linked = true;
+                    let _ = self.core().relay_admin_inbox_remove(&link);
+                }
+                // Used, expired or not offered: the other device sends a new one later.
+                Err(NetError::Refused(why)) => {
+                    tracing::debug!("relay admin invite from an own device: {why}");
+                    let _ = self.core().relay_admin_inbox_remove(&link);
+                }
+                Err(e) => tracing::debug!("relay admin invite from an own device, later: {e}"),
+            }
+        }
+        if !done.is_empty() {
+            if let Err(e) = self.core().send_relay_admin_done(done, now) {
+                tracing::debug!("relay admin done note: {e}");
+            }
+            self.kick();
+        }
+        if linked {
+            let _ = self.events.send(crate::Event::RelayAdminLinked);
+        }
+        let due = self.core().relay_admin_shares_due(now).unwrap_or_default();
+        let mut shares = Vec::new();
+        for (r, device) in due {
+            // Asked or not, wait before asking this relay for this device again.
+            let _ = self.core().relay_admin_invited(&r.relay_url, &device, now);
+            match self.relay_admin_action(&r.relay_url, ra::action::INVITE, "", "").await {
+                Ok(d) if !d.invite.is_empty() => {
+                    shares.push(ra::AdminShare { device: hex::encode(device), link: d.invite });
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!("relay admin invite for an own device: {e}"),
+            }
+        }
+        if !shares.is_empty() {
+            if let Err(e) = self.core().send_relay_admin_shares(shares, now) {
+                tracing::debug!("relay admin shares note: {e}");
+            }
+            self.kick();
+        }
     }
 
     /// A public `@@name` for an account root: the one on this device, else asked of the relays

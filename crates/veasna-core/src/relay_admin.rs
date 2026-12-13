@@ -111,13 +111,159 @@ impl Core {
 
     /// Forgets a linked relay. Returns whether it was linked.
     pub fn unlink_relay(&self, relay_url: &str) -> Result<bool> {
-        Ok(self
-            .store
-            .db
-            .execute("DELETE FROM relay_admin WHERE relay_url = ?1", params![relay_url.trim()])?
-            > 0)
+        let url = relay_url.trim();
+        self.store.db.execute("DELETE FROM relay_admin_share WHERE relay_url = ?1", params![url])?;
+        Ok(self.store.db.execute("DELETE FROM relay_admin WHERE relay_url = ?1", params![url])? > 0)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The same admin access on every own device (§9.7.1)
+
+    /// (relay, own device) pairs to invite now: every linked relay for every other own device
+    /// that isn't known to be an admin yet and wasn't invited in the last [`SHARE_RETRY_MS`].
+    pub fn relay_admin_shares_due(&self, now_ms: i64) -> Result<Vec<(LinkedRelay, PublicKey)>> {
+        let relays = self.linked_relays()?;
+        if relays.is_empty() {
+            return Ok(Vec::new());
+        }
+        let me = self.cert().device_sign_pub;
+        let devices: Vec<PublicKey> = self
+            .devices_of(&self.root(), now_ms)?
+            .into_iter()
+            .map(|c| c.device_sign_pub)
+            .filter(|d| *d != me)
+            .collect();
+        let mut out = Vec::new();
+        for r in &relays {
+            for d in &devices {
+                let row: Option<(i64, bool)> = self
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT invited_ms, done FROM relay_admin_share WHERE relay_url = ?1 AND device = ?2",
+                        params![r.relay_url, &d[..]],
+                        |x| Ok((x.get(0)?, x.get(1)?)),
+                    )
+                    .optional()?;
+                let due = match row {
+                    None => true,
+                    Some((_, true)) => false,
+                    Some((at, false)) => now_ms - at >= SHARE_RETRY_MS,
+                };
+                if due {
+                    out.push((r.clone(), *d));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Notes that `device` was invited to `relay_url` now (asked or not: try again later).
+    pub fn relay_admin_invited(&self, relay_url: &str, device: &PublicKey, now_ms: i64) -> Result<()> {
+        self.store.db.execute(
+            "INSERT INTO relay_admin_share (relay_url, device, invited_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(relay_url, device) DO UPDATE SET invited_ms = ?3",
+            params![relay_url.trim(), &device[..], now_ms],
+        )?;
+        Ok(())
+    }
+
+    fn relay_admin_share_done(&self, relay_url: &str, device: &PublicKey) -> Result<()> {
+        self.store.db.execute(
+            "INSERT INTO relay_admin_share (relay_url, device, done) VALUES (?1, ?2, 1)
+             ON CONFLICT(relay_url, device) DO UPDATE SET done = 1",
+            params![relay_url.trim(), &device[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Sends invites to the other own devices (an own note; each device takes its own).
+    pub fn send_relay_admin_shares(
+        &mut self,
+        shares: Vec<veasna_proto::relay_admin::AdminShare>,
+        now_ms: i64,
+    ) -> Result<()> {
+        if shares.is_empty() {
+            return Ok(());
+        }
+        self.send_own(&veasna_proto::body::Body::note(|b| b.relay_admin_share = Some(shares)), now_ms)?;
+        Ok(())
+    }
+
+    /// Tells the other own devices that this one is now an admin of these relays.
+    pub fn send_relay_admin_done(&mut self, relays: Vec<String>, now_ms: i64) -> Result<()> {
+        if relays.is_empty() {
+            return Ok(());
+        }
+        self.send_own(&veasna_proto::body::Body::note(|b| b.relay_admin_done = Some(relays)), now_ms)?;
+        Ok(())
+    }
+
+    /// Takes the relay admin parts of a note from own device `from`. Returns true when an
+    /// invite for this device was queued.
+    pub(crate) fn take_relay_admin_note(
+        &mut self,
+        body: &veasna_proto::body::Body,
+        from: &PublicKey,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let mut queued = false;
+        if let Some(shares) = &body.relay_admin_share {
+            let me = hex::encode(self.cert().device_sign_pub);
+            let mut already = Vec::new();
+            for s in shares.iter().take(MAX_SHARES) {
+                let Ok(l) = veasna_proto::relay_admin::parse_admin_link(&s.link) else { continue };
+                // The sender is an admin of it, whoever the invite is for.
+                self.relay_admin_share_done(&l.relay_url, from)?;
+                if s.device.trim().to_lowercase() != me {
+                    continue;
+                }
+                if self.linked_relay(&l.relay_url)?.is_some() {
+                    already.push(l.relay_url);
+                    continue;
+                }
+                self.store.db.execute(
+                    "INSERT OR IGNORE INTO relay_admin_inbox (link, relay_url, received_ms) VALUES (?1, ?2, ?3)",
+                    params![s.link.trim(), l.relay_url.trim(), now_ms],
+                )?;
+                queued = true;
+            }
+            self.send_relay_admin_done(already, now_ms)?;
+        }
+        if let Some(done) = &body.relay_admin_done {
+            for url in done.iter().take(MAX_SHARES) {
+                self.relay_admin_share_done(url, from)?;
+            }
+        }
+        Ok(queued)
+    }
+
+    /// Invites waiting to be redeemed by this device: (link, relay URL). Older ones are dropped
+    /// (the relay's invites expire long before).
+    pub fn relay_admin_inbox(&self, now_ms: i64) -> Result<Vec<(String, String)>> {
+        self.store.db.execute(
+            "DELETE FROM relay_admin_inbox WHERE received_ms < ?1",
+            params![now_ms - INBOX_KEEP_MS],
+        )?;
+        let mut st =
+            self.store.db.prepare("SELECT link, relay_url FROM relay_admin_inbox ORDER BY received_ms")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// An invite was redeemed or can't be: forget it.
+    pub fn relay_admin_inbox_remove(&self, link: &str) -> Result<()> {
+        self.store.db.execute("DELETE FROM relay_admin_inbox WHERE link = ?1", params![link.trim()])?;
+        Ok(())
     }
 }
+
+/// How long until an own device that hasn't confirmed is invited to a relay again.
+pub const SHARE_RETRY_MS: i64 = 3_600_000;
+/// How long an invite waits on this device to be redeemed.
+const INBOX_KEEP_MS: i64 = 3_600_000;
+/// Most shares or relays taken from one note.
+const MAX_SHARES: usize = 32;
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<LinkedRelay>> {
     let id: Vec<u8> = r.get(1)?;

@@ -423,9 +423,15 @@ impl Core {
     pub(crate) fn take_own_note(
         &mut self,
         body: &veasna_proto::body::Body,
+        from: &PublicKey,
         new_device: bool,
         now_ms: i64,
     ) -> Result<Event> {
+        if (body.relay_admin_share.is_some() || body.relay_admin_done.is_some())
+            && self.take_relay_admin_note(body, from, now_ms)?
+        {
+            return Ok(Event::RelayAdminInvited);
+        }
         if let Some(snap) = &body.p2p_sync
             && self.take_contact_snapshot(snap, now_ms)?
         {

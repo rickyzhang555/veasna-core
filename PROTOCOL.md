@@ -678,6 +678,15 @@ blobs for a sender it has not approved (§6.2), and it drops requests from roots
 A `contact_request` from a root that is already approved gets a fresh `contact_accept`: the
 sender still thinks its request is waiting (for example both sides added each other's card).
 
+### 3.6 The Add box
+
+Apps read every pasted or scanned link in one place, by its prefix (case of the scheme ignored,
+spaces around it ignored): `veasna://contact/` or `imcloud://contact/` is a contact card (§3.1),
+`veasna://relay-admin?` or `imcloud://relay-admin?` a relay admin invite (§9.7), `veasna://link/`
+a new device asking to join this account (§8). Anything else is not read there. Bare codes are
+never read as links: a pairing code (§3.2) has its own screen. The app describes the link and
+acts only after the person confirms.
+
 ## 4. Envelopes
 
 Every message, edit, reaction and control note between devices is an **envelope**: signed by the
@@ -1759,6 +1768,27 @@ content, senders or contact passes; usage rows give an account's root key, count
 - **Names.** A usage row's root is shown as "You", a contact's name, or an `@@name` from a
   certificate this device holds or fetched from the reputation relays (§2.7.5); otherwise the key.
 
+#### 9.7.1 Every own device
+
+Admin access reaches the account's other devices, each with an admin key of its own (so one
+device can be removed without the others). Two own-device notes (§7), each alone in its note:
+
+| Field | Body |
+|---|---|
+| `relay_admin_share` | `[{device: signing key hex, link: invite link}]`: an invite for that own device |
+| `relay_admin_done` | `[relay URL]`: the sending device is now an admin of these relays |
+
+- A device linked to a relay asks it for an `invite` (empty label) for each other own device not
+  yet known to be an admin, and sends it in `relay_admin_share`. It asks again for a device after
+  1 hour until that device says it is done.
+- A device takes only the entries for its own signing key. It redeems each invite with its own
+  admin key and its device name as label, then sends `relay_admin_done`. An invite for a relay it
+  is already linked to is answered `relay_admin_done` at once. An invite the relay refuses (used
+  or expired) is dropped; one it couldn't send is tried again for up to 1 hour.
+- The sender of either note counts as an admin of the relays named, so nobody invites it back.
+- At most 32 entries are read from one note. Unlinking a relay on one device leaves the others
+  linked.
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra
@@ -1843,6 +1873,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | §3.6 (new): the Add box reads contact cards, relay admin invites and device links by prefix, never bare codes. §9.7.1 (new): relay admin access on every own device: `relay_admin_share` and `relay_admin_done` own notes, one admin key per device, retried hourly. |
 | 2026-12-13 | §9.2: a relay's `mail` answer carries at most 768 KiB of envelopes, clients read up to the largest envelope plus 64 KiB and keep unacknowledged ids across sessions. §9.5: mailbox limits, and badge holders' larger quota (20,000 envelopes, 128 MiB; storage only). No new frame. |
 | 2026-12-13 | §6.6 (new): Nearby chat on the LAN, the wire of Nokor IM's Nearby: beacon `INB1` on `239.255.73.77:49739`, Noise XX with a per-run session key and prologue `"Nokor Nearby v1"`, JSON cards and commands (`hi`, `wave`, `accept`, `msg`, `contact`, `bye`; answers `ok`, `busy`, `refused`), waves need accepting, Ignore / Block, spam limits, Add as contact by both. §11 limits. |
 | 2026-12-13 | §6.5: Quick Drop is only between one account's own devices, as in Nokor IM: anyone else's offer is answered `accept:false` with the reason "Quick Drop only works between your own devices."; a failed check for a network reason is retried after 15 s. No wire change. |

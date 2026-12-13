@@ -84,6 +84,15 @@ pub struct AdminInfo {
     pub you: bool,
 }
 
+/// A relay admin invite one device of an account passes to another of its own devices
+/// (PROTOCOL §9.7.1): `device` (signing key, hex) redeems `link` under its own admin key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminShare {
+    pub device: String,
+    pub link: String,
+}
+
 /// One account's mail on a relay.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,7 +156,12 @@ pub struct MailboxCounts {
     pub visitors: u64,
     pub badged: u64,
     pub blocked_roots: u64,
+    /// Accounts with a device online.
     pub online: u64,
+    /// Devices online now, and the most at once in the last day and month (newer relays).
+    pub online_devices: u64,
+    pub peak_online_devices_day: u64,
+    pub peak_online_devices_month: u64,
     pub put: u64,
     pub fetched: u64,
     /// Refusals by reason (`rate_limited`, `full`, `no_pass`, …).
@@ -192,6 +206,9 @@ pub struct StatsSample {
     pub over_capacity: u64,
     pub put: u64,
     pub refused: u64,
+    /// Devices and accounts online (an hour's highest in hour samples; 0 from older relays).
+    pub online_devices: u64,
+    pub online_accounts: u64,
 }
 
 /// One audit log entry.

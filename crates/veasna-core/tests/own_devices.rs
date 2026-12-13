@@ -305,3 +305,67 @@ fn search_finds_text_and_file_names_across_chats() {
     assert_eq!(hits[2].root_hex, hex::encode(bob.root()));
     assert!(alice.search("a", 10).expect("short").is_empty());
 }
+
+#[test]
+fn relay_admin_access_reaches_the_other_own_device() {
+    use veasna_core::relay_admin::LinkedRelay;
+    use veasna_proto::relay_admin::AdminShare;
+    let mut a1 = Core::create(store(), "Alice", T0).expect("a1");
+    let mut a2 = Core::restore(store(), &a1.phrase(), "Alice", T0 + 100).expect("a2");
+    a2.announce_self(T0 + 101).expect("announce");
+    carry(&mut a2, &mut a1, T0 + 102);
+    a1.announce_self(T0 + 103).expect("announce");
+    carry(&mut a1, &mut a2, T0 + 104);
+
+    // Nothing to share before a relay is linked.
+    assert!(a1.relay_admin_shares_due(T0 + 105).expect("due").is_empty());
+    let url = "https://relay.example.org/relay";
+    a1.link_relay(&LinkedRelay {
+        relay_url: url.into(),
+        relay_id: [9; 32],
+        label: "laptop".into(),
+        added_ms: T0 + 105,
+        version: String::new(),
+    })
+    .expect("link");
+    let due = a1.relay_admin_shares_due(T0 + 106).expect("due");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].1, a2.cert().device_sign_pub);
+    a1.relay_admin_invited(url, &due[0].1, T0 + 106).expect("invited");
+    assert!(a1.relay_admin_shares_due(T0 + 107).expect("due").is_empty(), "waits before asking again");
+
+    // The invite reaches the other device, which queues it for the node to redeem.
+    let link = format!(
+        "veasna://relay-admin?relay={url}&id={}&code={}",
+        hex::encode([9u8; 32]),
+        hex::encode([5u8; 32])
+    );
+    let share = AdminShare { device: hex::encode(a2.cert().device_sign_pub), link: link.clone() };
+    a1.send_relay_admin_shares(vec![share], T0 + 108).expect("share");
+    let ev = carry(&mut a1, &mut a2, T0 + 109);
+    assert!(ev.contains(&Event::RelayAdminInvited), "{ev:?}");
+    assert_eq!(a2.relay_admin_inbox(T0 + 110).expect("inbox"), vec![(link.clone(), url.to_string())]);
+    // a2 knows a1 is an admin already, so it never invites it back.
+    a2.link_relay(&LinkedRelay {
+        relay_url: url.into(),
+        relay_id: [9; 32],
+        label: "phone".into(),
+        added_ms: T0 + 111,
+        version: String::new(),
+    })
+    .expect("link");
+    a2.relay_admin_inbox_remove(&link).expect("remove");
+    assert!(a2.relay_admin_shares_due(T0 + 112).expect("due").is_empty());
+
+    // a2 says it's done: a1 stops inviting it, even after the retry wait.
+    a2.send_relay_admin_done(vec![url.into()], T0 + 113).expect("done");
+    carry(&mut a2, &mut a1, T0 + 114);
+    let later = T0 + 114 + veasna_core::relay_admin::SHARE_RETRY_MS;
+    assert!(a1.relay_admin_shares_due(later).expect("due").is_empty());
+
+    // An invite for another device is not taken; inbox entries expire after an hour.
+    let other = AdminShare { device: hex::encode([1u8; 32]), link };
+    a1.send_relay_admin_shares(vec![other], T0 + 115).expect("share");
+    carry(&mut a1, &mut a2, T0 + 116);
+    assert!(a2.relay_admin_inbox(T0 + 117).expect("inbox").is_empty());
+}

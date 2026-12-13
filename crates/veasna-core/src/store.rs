@@ -200,6 +200,22 @@ const MIGRATIONS: &[&str] = &[
         version TEXT NOT NULL DEFAULT ''
     );
     "#,
+    // 14: relay admin access on every own device (§9.7.1): which own device was invited to
+    // which relay, and invites waiting for this device to redeem them.
+    r#"
+    CREATE TABLE relay_admin_share (
+        relay_url TEXT NOT NULL,
+        device BLOB NOT NULL,
+        invited_ms INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (relay_url, device)
+    );
+    CREATE TABLE relay_admin_inbox (
+        link TEXT PRIMARY KEY,
+        relay_url TEXT NOT NULL,
+        received_ms INTEGER NOT NULL
+    );
+    "#,
 ];
 
 /// An open store.

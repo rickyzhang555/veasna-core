@@ -19,6 +19,27 @@ fn admin_error(e: NetError) -> crate::VeasnaError {
     })
 }
 
+/// What a pasted or scanned link is, for the Add box (PROTOCOL §3.6). Nothing happens until the
+/// person confirms in the sheet this describes.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkInfoView {
+    /// "contact", "relay_admin", "device_link", "invalid" (looks like one but can't be read)
+    /// or "unknown" (not a link this app reads; pairing codes have their own screen).
+    pub kind: String,
+    /// The person's name (contact) or the relay's host (relay admin).
+    pub name: String,
+    /// The person's identity fingerprint, to compare.
+    pub fingerprint: String,
+    /// The relay's URL (relay admin), to open it when it is already linked.
+    pub target: String,
+    /// Already a contact / relay already linked on this device.
+    pub known: bool,
+    /// The card is this account's own.
+    pub is_self: bool,
+    /// Why an "invalid" link can't be used.
+    pub error: String,
+}
+
 /// A relay this device is an admin of.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct LinkedRelayView {
@@ -70,7 +91,12 @@ pub struct RelayStatsView {
     pub mail: u64,
     pub mail_bytes: u64,
     pub max_mail_bytes: u64,
+    /// Accounts with a device online now.
     pub online: u64,
+    /// Devices online now, and the most at once in the last day and month (0: older relay).
+    pub online_devices: u64,
+    pub peak_online_devices_day: u64,
+    pub peak_online_devices_month: u64,
     pub put: u64,
     pub fetched: u64,
     pub lookups_rate_limited: u64,
@@ -99,6 +125,8 @@ pub struct StatsSampleView {
     pub put: u64,
     pub refused: u64,
     pub over_capacity: u64,
+    /// Devices online (an hour's highest in hour samples; 0 from older relays).
+    pub online_devices: u64,
 }
 
 /// One account's mail on a relay.
@@ -205,6 +233,9 @@ fn stats_view(s: ra::AdminStats, history: Vec<ra::StatsSample>) -> RelayStatsVie
         mail_bytes: m.bytes,
         max_mail_bytes: m.max_bytes,
         online: m.online,
+        online_devices: m.online_devices,
+        peak_online_devices_day: m.peak_online_devices_day,
+        peak_online_devices_month: m.peak_online_devices_month,
         put: m.put,
         fetched: m.fetched,
         lookups_rate_limited: m.lookups_rate_limited,
@@ -222,6 +253,7 @@ fn stats_view(s: ra::AdminStats, history: Vec<ra::StatsSample>) -> RelayStatsVie
                 put: h.put,
                 refused: h.refused,
                 over_capacity: h.over_capacity,
+                online_devices: h.online_devices,
             })
             .collect(),
     }
@@ -234,6 +266,67 @@ impl Messenger {
         let node = self.node().await?;
         let label = node.device_name();
         Ok(node.relay_admin_link(&link, &label).await.map_err(admin_error)?.into())
+    }
+
+    /// Describes a pasted or scanned link for the Add box. Never acts on it.
+    pub async fn describe_link(&self, text: String) -> Res<LinkInfoView> {
+        use veasna_proto::links::{LinkKind, link_kind};
+        let t = text.trim();
+        let view = |kind: &str| LinkInfoView {
+            kind: kind.into(),
+            name: String::new(),
+            fingerprint: String::new(),
+            target: String::new(),
+            known: false,
+            is_self: false,
+            error: String::new(),
+        };
+        Ok(match link_kind(t) {
+            LinkKind::Unknown => view("unknown"),
+            LinkKind::DeviceLink => view("device_link"),
+            LinkKind::Contact => match veasna_proto::card::parse_link(t, crate::now()) {
+                Ok(card) => {
+                    let node = self.node().await?;
+                    let c = node.core();
+                    let known = c
+                        .contacts()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|x| x.root_hex == hex::encode(card.root_pub));
+                    LinkInfoView {
+                        name: card.name.clone(),
+                        fingerprint: veasna_proto::identity::identity_fingerprint(&card.root_pub),
+                        known,
+                        is_self: card.root_pub == c.root(),
+                        ..view("contact")
+                    }
+                }
+                Err(_) => LinkInfoView {
+                    error:
+                        "This contact link can't be read. It may be cut off or too old. Ask for a new one."
+                            .into(),
+                    ..view("invalid")
+                },
+            },
+            LinkKind::RelayAdmin => match ra::parse_admin_link(t) {
+                Ok(l) => {
+                    let node = self.node().await?;
+                    let known = matches!(node.core().linked_relay(&l.relay_url), Ok(Some(_)));
+                    let host = l
+                        .relay_url
+                        .split("://")
+                        .nth(1)
+                        .and_then(|r| r.split('/').next())
+                        .unwrap_or(&l.relay_url)
+                        .to_string();
+                    LinkInfoView { name: host, target: l.relay_url.clone(), known, ..view("relay_admin") }
+                }
+                Err(_) => LinkInfoView {
+                    error: "This relay invite can't be read. Make a new one on the relay.".into(),
+                    ..view("invalid")
+                },
+            },
+        })
     }
 
     /// Relays this device is an admin of.

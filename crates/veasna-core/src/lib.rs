@@ -213,6 +213,11 @@ pub enum Event {
     },
     /// Contacts changed on another device of this account (§7.1).
     ContactsChanged,
+    /// Another own device passed on a relay admin invite for this one (§9.7.1): the node
+    /// redeems it.
+    RelayAdminInvited,
+    /// This device became an admin of a relay through another own device (§9.7.1).
+    RelayAdminLinked,
     /// A device of this account or of a contact was added or revoked (§4.7).
     DevicesChanged {
         root_hex: String,
@@ -844,7 +849,7 @@ impl Core {
                 "INSERT OR IGNORE INTO envelopes (env_id, conv, hlc_ms, json) VALUES (?1, ?2, ?3, ?4)",
                 params![env.id, &opened.conv_uid[..], opened.hlc_ms, env.to_json()],
             )?;
-            return self.take_own_note(&body, new_device, now_ms);
+            return self.take_own_note(&body, &opened.sender_cert.device_sign_pub, new_device, now_ms);
         }
         // Which conversation partner this is about.
         let peer = if sender == me {
