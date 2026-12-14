@@ -387,10 +387,14 @@ impl QuickDrop {
         let _ = sock.send_to(qd::PROBE, group).await;
         loop {
             let Ok(dev) = me.with_core(|c| c.cert().device_sign_pub) else { return };
-            let b = qd::beacon(&dev, me.port, now_ms());
-            let _ = sock.send_to(&b, group).await;
-            let _ = sock.send_to(&b, bcast).await;
-            tokio::time::sleep(Duration::from_secs(qd::BEACON_EVERY_S)).await;
+            let Some(node) = me.node.upgrade() else { return };
+            // In the background no timed beacons; probes are still answered (Node::set_background).
+            if !node.in_background() {
+                let b = qd::beacon(&dev, me.port, now_ms());
+                let _ = sock.send_to(&b, group).await;
+                let _ = sock.send_to(&b, bcast).await;
+            }
+            node.beacon_wait(Duration::from_secs(qd::BEACON_EVERY_S)).await;
         }
     }
 

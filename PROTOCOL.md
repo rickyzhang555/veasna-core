@@ -1192,6 +1192,12 @@ keeps the address in use while that address was heard in the last 25 s; another 
 only after that. Quick Drop (§6.5) and Nearby (§6.6) keep their addresses the same way, so an
 address doesn't flip with every beacon. Receiving only, no wire change.
 
+**In the background.** While the app is in the background (a phone's screen shows something else),
+a device sends no timed LAN or Quick Drop beacons and runs its main round every 2 minutes instead of
+every 30 s, to save the battery. It still listens, answers probes and Nearby beacons, and takes what
+contacts push to it. Coming back to the foreground, it beacons and runs a round at once. Sending
+only; no wire change.
+
 ### 6.4 Finding a device
 
 Try these in order: the address a device last dialed you from, a fresh `hint` from an earlier `hello`, then the LAN beacon, then device hints
@@ -1906,6 +1912,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-14 | §6.3: in the background a device sends no timed LAN or Quick Drop beacons and runs its round every 2 min, and beacons at once on coming back (battery). No wire change. |
 | 2026-12-14 | §5.2 (new): albums, worked out by every app from the messages it has (image or video, same sender, ≤ 60 s apart, no caption or reply after the first, ≤ 10 items), as in Nokor IM. No wire change. |
 | 2026-12-14 | §4.5: a text over 4,096 characters goes as several messages in order, cut at line breaks, as in Nokor IM; §11 row. §6.3: one LAN address per device, held 25 s (receiving only). §6.6.1: every Nearby beacon heard is answered by unicast, at most every 5 s per address, so devices that can't hear multicast (iOS without the entitlement) find each other. No new frame. |
 | 2026-12-14 | §9.7.1: own-device relay admin invites back off (15 min after a refused ask, then 1, 2, 4 … at most 24 h) and an invite another own device sent counts, and only while the invited device is online, from the online admin device with the lowest key, instead of every admin device asking hourly for good. |
