@@ -7,6 +7,7 @@
 //!
 //! Time is always passed in (`now_ms`), so the engine is deterministic under test.
 
+pub mod albums;
 mod endorse;
 mod error;
 mod history;
@@ -136,6 +137,10 @@ pub struct Message {
     pub sender_hex: String,
     /// The name the sender put on it (`sender_name`), for group members who aren't contacts.
     pub sender_name: String,
+    /// The `id` of the album's first item when this photo or video is part of an album, else 0
+    /// (worked out locally by [`albums::mark_albums`], never sent).
+    #[serde(default)]
+    pub album_id: i64,
 }
 
 /// What a voice message adds to its file (§5.1).
@@ -1173,6 +1178,7 @@ impl Core {
             listened: r.get(11)?,
             sender_hex: hex::encode(r.get::<_, Vec<u8>>(12)?),
             sender_name: body.sender_name.clone().unwrap_or_default(),
+            album_id: 0,
         })
     }
 
@@ -1241,6 +1247,7 @@ impl Core {
             .collect();
         let mut out = rows.into_iter().map(|m| self.with_reactions(m)).collect::<Result<Vec<_>>>()?;
         out.reverse();
+        albums::mark_albums(&mut out);
         Ok(out)
     }
 
