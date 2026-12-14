@@ -84,6 +84,8 @@ pub struct Node {
     presence: Mutex<HashMap<String, (PublicKey, bool)>>,
     /// When we last asked presence for a contact, so we ask at most once every 20 s.
     located: Mutex<HashMap<PublicKey, std::time::Instant>>,
+    /// When each device last said hello to us or answered ours (ms), this run.
+    heard: Mutex<HashMap<PublicKey, i64>>,
     events: broadcast::Sender<Event>,
     kick: Notify,
     /// Envelopes being pushed to a device right now, `(device, env id)`: a round never waits
@@ -268,6 +270,7 @@ impl Node {
             mail_up: Mutex::new(BTreeSet::new()),
             presence: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
             device_name: cfg.device_name,
             lease_rank: std::sync::atomic::AtomicU8::new(cfg.lease_rank.unwrap_or(0)),
             quick_drop: std::sync::OnceLock::new(),
@@ -399,7 +402,19 @@ impl Node {
         n
     }
 
+    /// Whether `device` said hello to us, or answered ours, in the last `ms`.
+    pub(crate) fn heard_within(&self, device: &PublicKey, now: i64, ms: i64) -> bool {
+        self.heard.lock().unwrap_or_else(|p| p.into_inner()).get(device).is_some_and(|t| now - *t <= ms)
+    }
+
     fn note_hint(&self, device: &PublicKey, hint: Option<&Hint>) {
+        {
+            let mut heard = self.heard.lock().unwrap_or_else(|p| p.into_inner());
+            if heard.len() > 4096 {
+                heard.clear();
+            }
+            heard.insert(*device, now_ms());
+        }
         let Some(h) = hint else { return };
         let mut set = BTreeSet::new();
         for url in h.relay_urls().into_iter().filter_map(relay_url) {

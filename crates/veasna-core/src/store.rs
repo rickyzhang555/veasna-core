@@ -216,6 +216,10 @@ const MIGRATIONS: &[&str] = &[
         received_ms INTEGER NOT NULL
     );
     "#,
+    // 15: back-off for own-device relay admin invites (§9.7.1): invites sent so far.
+    r#"
+    ALTER TABLE relay_admin_share ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// An open store.

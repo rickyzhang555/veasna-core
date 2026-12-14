@@ -333,6 +333,16 @@ fn relay_admin_access_reaches_the_other_own_device() {
     assert_eq!(due[0].1, a2.cert().device_sign_pub);
     a1.relay_admin_invited(url, &due[0].1, T0 + 106).expect("invited");
     assert!(a1.relay_admin_shares_due(T0 + 107).expect("due").is_empty(), "waits before asking again");
+    // Each invite doubles the wait (1 h, 2 h …), so a device that never redeems is rarely asked.
+    use veasna_core::relay_admin::{SHARE_RETRY_MS, share_wait};
+    assert!(!a1.relay_admin_shares_due(T0 + 106 + SHARE_RETRY_MS).expect("due").is_empty());
+    a1.relay_admin_invited(url, &due[0].1, T0 + 106 + SHARE_RETRY_MS).expect("invited");
+    assert!(a1.relay_admin_shares_due(T0 + 107 + SHARE_RETRY_MS * 2).expect("due").is_empty());
+    assert!(!a1.relay_admin_shares_due(T0 + 106 + SHARE_RETRY_MS * 3).expect("due").is_empty());
+    assert_eq!(
+        [0, 1, 2, 6, 99].map(share_wait),
+        [SHARE_RETRY_MS / 4, SHARE_RETRY_MS, 2 * SHARE_RETRY_MS, 24 * SHARE_RETRY_MS, 24 * SHARE_RETRY_MS]
+    );
 
     // The invite reaches the other device, which queues it for the node to redeem.
     let link = format!(
@@ -360,7 +370,7 @@ fn relay_admin_access_reaches_the_other_own_device() {
     // a2 says it's done: a1 stops inviting it, even after the retry wait.
     a2.send_relay_admin_done(vec![url.into()], T0 + 113).expect("done");
     carry(&mut a2, &mut a1, T0 + 114);
-    let later = T0 + 114 + veasna_core::relay_admin::SHARE_RETRY_MS;
+    let later = T0 + 114 + 30 * SHARE_RETRY_MS;
     assert!(a1.relay_admin_shares_due(later).expect("due").is_empty());
 
     // An invite for another device is not taken; inbox entries expire after an hour.

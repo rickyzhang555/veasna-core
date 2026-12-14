@@ -275,16 +275,33 @@ impl Node {
             let _ = self.events.send(crate::Event::RelayAdminLinked);
         }
         let due = self.core().relay_admin_shares_due(now).unwrap_or_default();
+        let me = self.core().cert().device_sign_pub;
         let mut shares = Vec::new();
         for (r, device) in due {
-            // Asked or not, wait before asking this relay for this device again.
-            let _ = self.core().relay_admin_invited(&r.relay_url, &device, now);
+            // Only for a device that is online now (it talked to us lately): an invite lives 15
+            // minutes, so one for a device that is off would only expire. And of the relay's
+            // admin devices online now, only the one with the lowest signing key asks.
+            if !self.heard_within(&device, now, ONLINE_MS) {
+                continue;
+            }
+            let admins = self.core().relay_admin_known_admins(&r.relay_url).unwrap_or_default();
+            if admins.iter().any(|a| *a < me && self.heard_within(a, now, ONLINE_MS)) {
+                continue;
+            }
+            // Asked or not, wait before asking this relay for this device again: longer after
+            // each invite sent (share_wait), the shortest wait after a refused ask.
             match self.relay_admin_action(&r.relay_url, ra::action::INVITE, "", "").await {
                 Ok(d) if !d.invite.is_empty() => {
+                    let _ = self.core().relay_admin_invited(&r.relay_url, &device, now);
                     shares.push(ra::AdminShare { device: hex::encode(device), link: d.invite });
                 }
-                Ok(_) => {}
-                Err(e) => tracing::debug!("relay admin invite for an own device: {e}"),
+                Ok(_) => {
+                    let _ = self.core().relay_admin_ask_failed(&r.relay_url, &device, now);
+                }
+                Err(e) => {
+                    let _ = self.core().relay_admin_ask_failed(&r.relay_url, &device, now);
+                    tracing::debug!("relay admin invite for an own device: {e}");
+                }
             }
         }
         if !shares.is_empty() {
@@ -314,3 +331,6 @@ impl Node {
         None
     }
 }
+
+/// A device that talked to us this recently counts as online for relay admin invites.
+const ONLINE_MS: i64 = 10 * 60_000;
