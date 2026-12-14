@@ -74,7 +74,7 @@ struct Peer {
     root: PublicKey,
     own: bool,
     enc_pub: PublicKey,
-    addr: SocketAddr,
+    addr: crate::lanaddr::HeldAddr,
     seen: Instant,
     name: String,
     checked: Option<Instant>,
@@ -300,7 +300,7 @@ impl QuickDrop {
                 root,
                 own,
                 enc_pub,
-                addr,
+                addr: crate::lanaddr::HeldAddr::new(addr),
                 // Listed for an hour without a beacon.
                 seen: Instant::now() + Duration::from_secs(3600),
                 name: String::new(),
@@ -432,15 +432,14 @@ impl QuickDrop {
                     root,
                     own,
                     enc_pub,
-                    addr,
+                    addr: crate::lanaddr::HeldAddr::new(addr),
                     seen: Instant::now(),
                     name: String::new(),
                     checked: None,
                     refused_at: None,
                 });
-                let moved = p.addr != addr;
+                let moved = p.addr.heard(addr);
                 let was_gone = p.seen.elapsed() > Duration::from_secs(qd::GONE_AFTER_S);
-                p.addr = addr;
                 p.seen = Instant::now();
                 let check = (moved || p.checked.is_none_or(|t| t.elapsed() > RECHECK))
                     && p.refused_at.is_none_or(|t| t.elapsed() > REFUSED_WAIT);
@@ -518,7 +517,7 @@ impl QuickDrop {
         let (addr, enc_pub) = {
             let peers = Self::lock(&self.peers);
             let p = peers.get(device).ok_or_else(|| Fail("That device is not nearby any more.".into()))?;
-            (p.addr, p.enc_pub)
+            (p.addr.addr, p.enc_pub)
         };
         if !qd::is_lan(addr.ip()) {
             return fail("That device is not on this network.");

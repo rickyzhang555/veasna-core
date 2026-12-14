@@ -113,3 +113,19 @@ fn profiles_carry_name_and_picture_to_approved_contacts() {
             .is_err()
     );
 }
+
+#[test]
+fn a_long_text_goes_as_several_messages_in_order() {
+    let (mut a, mut b) = friends();
+    let line = "a line of a pasted log\n";
+    let long = line.repeat(400); // 9,200 characters
+    let first = a.send_text(&b.root(), &long, None, T0 + 10).expect("send");
+    carry(&mut a, &mut b, T0 + 12);
+    let got = b.messages(&a.root(), 50).expect("messages");
+    let texts: Vec<&str> =
+        got.iter().filter(|m| m.text.contains("pasted log")).map(|m| m.text.as_str()).collect();
+    assert_eq!(texts.len(), 3, "4,096 characters at most each");
+    assert!(texts.iter().all(|t| t.chars().count() <= 4096 && t.trim_end().ends_with("log")));
+    assert_eq!(texts.join("\n"), long, "in order, cut at line breaks");
+    assert_eq!(first.text, texts[0]);
+}

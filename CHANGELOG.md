@@ -4,6 +4,9 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Long messages (PROTOCOL §4.5): `send_text` sends a text over 4,096 characters as several messages in order, cut at line breaks (else spaces), with the reply on the first, as Nokor IM does; `veasna_proto::body::split_long`.
+- Nearby answers each beacon it hears with its own by unicast (at most every 5 s per address), so an iPhone or iPad without the multicast entitlement sees you (PROTOCOL §6.6.1).
+- One LAN address per device: Quick Drop and Nearby keep the address in use while it was heard in the last 25 s, so a device on Wi-Fi and a cable no longer flips between them (PROTOCOL §6.3).
 - One Add box for links (PROTOCOL §3.6): `veasna_proto::links::link_kind` tells a contact card, a relay admin invite and a device link apart (never a bare code), and FFI `describe_link` describes one for the confirmation sheet (name, fingerprint, already known). Nothing happens until the person confirms.
 - Relay admin on every own device (PROTOCOL §9.7.1): once one device is linked to a relay, the node invites the account's other devices, each with an admin key of its own, and redeems invites passed to it (notes `relay_admin_share`, `relay_admin_done`; store migration 14). Core `relay_admin_shares_due`, `relay_admin_invited`, `send_relay_admin_shares`, `send_relay_admin_done`, `relay_admin_inbox`; `Node::relay_admin_sync` runs every 20 s. New events `RelayAdminInvited` and `RelayAdminLinked` (FFI event `relay_admin`).
 - Relay admin stats read the relay's new `online_devices` and day/month peaks when the relay sends them.

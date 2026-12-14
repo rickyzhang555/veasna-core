@@ -284,6 +284,34 @@ pub struct Body {
     pub relay_admin_done: Option<Vec<String>>,
 }
 
+/// The longest text one message carries, in characters. A longer text goes as several messages
+/// (§4.5), as Nokor IM does, so every app shows it.
+pub const MAX_TEXT_CHARS: usize = 4096;
+
+/// Cuts a text longer than `max` characters into parts of at most `max`, in order: at the last line
+/// break in reach, else the last space, else at a character. Parts keep their text as written, but
+/// the line break or space at a cut is dropped.
+pub fn split_long(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.chars().count() > max {
+        // Byte offset just past `max` characters.
+        let end = rest.char_indices().nth(max).map_or(rest.len(), |(i, _)| i);
+        let head = &rest[..end];
+        let (cut, skip) = match head.rfind('\n').or_else(|| head.rfind(' ')) {
+            Some(i) if i > 0 => (i, 1),
+            _ => (end, 0),
+        };
+        out.push(rest[..cut].to_string());
+        rest = &rest[cut + skip..];
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
 impl Body {
     /// Reads a body leniently. Not a JSON object reads as empty.
     pub fn parse(json: &str) -> Self {
@@ -316,6 +344,22 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_text_is_cut_at_lines_then_spaces_then_characters() {
+        assert_eq!(split_long("short", 10), vec!["short"]);
+        assert_eq!(
+            split_long("line one\nline two\nline three", 18),
+            vec!["line one\nline two", "line three"]
+        );
+        assert_eq!(split_long("aaa bbb ccc", 8), vec!["aaa bbb", "ccc"]);
+        assert_eq!(split_long("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        // Characters, not bytes.
+        let km = "សួស្តី".repeat(1000);
+        let parts = split_long(&km, MAX_TEXT_CHARS);
+        assert!(parts.iter().all(|p| p.chars().count() <= MAX_TEXT_CHARS));
+        assert_eq!(parts.concat(), km);
+    }
 
     #[test]
     fn lenient_and_compact() {
