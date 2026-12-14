@@ -120,7 +120,7 @@ impl Core {
     // The same admin access on every own device (§9.7.1)
 
     /// (relay, own device) pairs to invite now: every linked relay for every other own device
-    /// that isn't known to be an admin yet and wasn't invited in the last [`SHARE_RETRY_MS`].
+    /// that isn't known to be an admin yet and whose back-off ([`share_wait`]) has passed.
     pub fn relay_admin_shares_due(&self, now_ms: i64) -> Result<Vec<(LinkedRelay, PublicKey)>> {
         let relays = self.linked_relays()?;
         if relays.is_empty() {
@@ -136,19 +136,19 @@ impl Core {
         let mut out = Vec::new();
         for r in &relays {
             for d in &devices {
-                let row: Option<(i64, bool)> = self
+                let row: Option<(i64, u32, bool)> = self
                     .store
                     .db
                     .query_row(
-                        "SELECT invited_ms, done FROM relay_admin_share WHERE relay_url = ?1 AND device = ?2",
+                        "SELECT invited_ms, tries, done FROM relay_admin_share WHERE relay_url = ?1 AND device = ?2",
                         params![r.relay_url, &d[..]],
-                        |x| Ok((x.get(0)?, x.get(1)?)),
+                        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
                     )
                     .optional()?;
                 let due = match row {
                     None => true,
-                    Some((_, true)) => false,
-                    Some((at, false)) => now_ms - at >= SHARE_RETRY_MS,
+                    Some((_, _, true)) => false,
+                    Some((at, tries, false)) => now_ms - at >= share_wait(tries),
                 };
                 if due {
                     out.push((r.clone(), *d));
@@ -158,8 +158,21 @@ impl Core {
         Ok(out)
     }
 
-    /// Notes that `device` was invited to `relay_url` now (asked or not: try again later).
+    /// Notes that an invite for `device` to `relay_url` was sent now (by this device or another
+    /// own device): the next one waits longer ([`share_wait`]).
     pub fn relay_admin_invited(&self, relay_url: &str, device: &PublicKey, now_ms: i64) -> Result<()> {
+        self.store.db.execute(
+            "INSERT INTO relay_admin_share (relay_url, device, invited_ms, tries) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(relay_url, device) DO UPDATE SET invited_ms = max(invited_ms, ?3), tries = tries + 1
+             WHERE done = 0",
+            params![relay_url.trim(), &device[..], now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that asking `relay_url` for an invite for `device` failed now (refused, say
+    /// `rate_limited`): try again after the current wait, without counting it as sent.
+    pub fn relay_admin_ask_failed(&self, relay_url: &str, device: &PublicKey, now_ms: i64) -> Result<()> {
         self.store.db.execute(
             "INSERT INTO relay_admin_share (relay_url, device, invited_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT(relay_url, device) DO UPDATE SET invited_ms = ?3",
@@ -216,6 +229,13 @@ impl Core {
                 // The sender is an admin of it, whoever the invite is for.
                 self.relay_admin_share_done(&l.relay_url, from)?;
                 if s.device.trim().to_lowercase() != me {
+                    // Another own device invited that one: count it here too, so the account's
+                    // admin devices don't each invite it.
+                    if let Ok(d) = hex::decode(s.device.trim())
+                        && let Ok(d) = <[u8; 32]>::try_from(d.as_slice())
+                    {
+                        self.relay_admin_invited(&l.relay_url, &d, now_ms)?;
+                    }
                     continue;
                 }
                 if self.linked_relay(&l.relay_url)?.is_some() {
@@ -258,8 +278,19 @@ impl Core {
     }
 }
 
-/// How long until an own device that hasn't confirmed is invited to a relay again.
+/// The wait before the second invite for an own device (see [`share_wait`]).
 pub const SHARE_RETRY_MS: i64 = 3_600_000;
+
+/// How long until an own device that hasn't confirmed is invited to a relay again, after `tries`
+/// invites: 15 minutes when none was sent yet (the ask failed), then 1, 2, 4 … hours, at most a
+/// day. Invites live 15 minutes on the relay, so a device that is off or gone never redeems;
+/// without the back-off every admin device asked for a new invite every hour, for good.
+pub fn share_wait(tries: u32) -> i64 {
+    match tries {
+        0 => SHARE_RETRY_MS / 4,
+        t => SHARE_RETRY_MS.saturating_mul(1 << (t - 1).min(5)).min(24 * SHARE_RETRY_MS),
+    }
+}
 /// How long an invite waits on this device to be redeemed.
 const INBOX_KEEP_MS: i64 = 3_600_000;
 /// Most shares or relays taken from one note.
@@ -282,6 +313,44 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<LinkedRelay>> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    #[test]
+    fn an_invite_from_another_own_device_counts_here() {
+        let mut c =
+            Core::create(Store::open(":memory:", &[3; 32]).expect("store"), "Sokha", 1_765_000_000_000)
+                .expect("core");
+        let url = "https://relay.test/relay";
+        let link = format!(
+            "veasna://relay-admin?relay={url}&id={}&code={}",
+            hex::encode([9u8; 32]),
+            hex::encode([5u8; 32])
+        );
+        let share = veasna_proto::relay_admin::AdminShare { device: hex::encode([1u8; 32]), link };
+        let body = veasna_proto::body::Body::note(|b| b.relay_admin_share = Some(vec![share]));
+        assert!(!c.take_relay_admin_note(&body, &[2; 32], 50).unwrap(), "not for this device");
+        let row: (i64, u32, bool) = c
+            .store
+            .db
+            .query_row(
+                "SELECT invited_ms, tries, done FROM relay_admin_share WHERE device = ?1",
+                params![&[1u8; 32][..]],
+                |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (50, 1, false));
+        // A failed ask waits again without counting as an invite.
+        c.relay_admin_ask_failed(url, &[1; 32], 60).unwrap();
+        let tries: u32 = c
+            .store
+            .db
+            .query_row(
+                "SELECT tries FROM relay_admin_share WHERE device = ?1",
+                params![&[1u8; 32][..]],
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(tries, 1);
+    }
 
     #[test]
     fn link_list_unlink() {

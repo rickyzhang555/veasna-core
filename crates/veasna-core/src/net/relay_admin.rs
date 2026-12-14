@@ -277,14 +277,20 @@ impl Node {
         let due = self.core().relay_admin_shares_due(now).unwrap_or_default();
         let mut shares = Vec::new();
         for (r, device) in due {
-            // Asked or not, wait before asking this relay for this device again.
-            let _ = self.core().relay_admin_invited(&r.relay_url, &device, now);
+            // Asked or not, wait before asking this relay for this device again: longer after
+            // each invite sent (share_wait), the shortest wait after a refused ask.
             match self.relay_admin_action(&r.relay_url, ra::action::INVITE, "", "").await {
                 Ok(d) if !d.invite.is_empty() => {
+                    let _ = self.core().relay_admin_invited(&r.relay_url, &device, now);
                     shares.push(ra::AdminShare { device: hex::encode(device), link: d.invite });
                 }
-                Ok(_) => {}
-                Err(e) => tracing::debug!("relay admin invite for an own device: {e}"),
+                Ok(_) => {
+                    let _ = self.core().relay_admin_ask_failed(&r.relay_url, &device, now);
+                }
+                Err(e) => {
+                    let _ = self.core().relay_admin_ask_failed(&r.relay_url, &device, now);
+                    tracing::debug!("relay admin invite for an own device: {e}");
+                }
             }
         }
         if !shares.is_empty() {

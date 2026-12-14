@@ -1805,8 +1805,11 @@ device can be removed without the others). Two own-device notes (§7), each alon
 | `relay_admin_done` | `[relay URL]`: the sending device is now an admin of these relays |
 
 - A device linked to a relay asks it for an `invite` (empty label) for each other own device not
-  yet known to be an admin, and sends it in `relay_admin_share`. It asks again for a device after
-  1 hour until that device says it is done.
+  yet known to be an admin, and sends it in `relay_admin_share`. It asks again for a device until
+  that device says it is done, backing off: 15 minutes after an ask the relay refused, then 1, 2,
+  4, 8, 16 and at most 24 hours after each invite sent. An invite another own device sent for a
+  device counts as one sent here too, so admin devices don't each invite it. (Relays limit admin
+  invites; see veasna-relay PROTOCOL.md "Limits".)
 - A device takes only the entries for its own signing key. It redeems each invite with its own
   admin key and its device name as label, then sends `relay_admin_done`. An invite for a relay it
   is already linked to is answered `relay_admin_done` at once. An invite the relay refuses (used
@@ -1902,6 +1905,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 |---|---|
 | 2026-12-14 | §5.2 (new): albums, worked out by every app from the messages it has (image or video, same sender, ≤ 60 s apart, no caption or reply after the first, ≤ 10 items), as in Nokor IM. No wire change. |
 | 2026-12-14 | §4.5: a text over 4,096 characters goes as several messages in order, cut at line breaks, as in Nokor IM; §11 row. §6.3: one LAN address per device, held 25 s (receiving only). §6.6.1: every Nearby beacon heard is answered by unicast, at most every 5 s per address, so devices that can't hear multicast (iOS without the entitlement) find each other. No new frame. |
+| 2026-12-14 | §9.7.1: own-device relay admin invites back off (15 min after a refused ask, then 1, 2, 4 … at most 24 h) and an invite another own device sent counts, instead of every admin device asking hourly for good. |
 | 2026-12-13 | §3.6 (new): the Add box reads contact cards, relay admin invites and device links by prefix, never bare codes. §9.7.1 (new): relay admin access on every own device: `relay_admin_share` and `relay_admin_done` own notes, one admin key per device, retried hourly. |
 | 2026-12-13 | §9.2: a relay's `mail` answer carries at most 768 KiB of envelopes, clients read up to the largest envelope plus 64 KiB and keep unacknowledged ids across sessions. §9.5: mailbox limits, and badge holders' larger quota (20,000 envelopes, 128 MiB; storage only). No new frame. |
 | 2026-12-13 | §6.6 (new): Nearby chat on the LAN, the wire of Nokor IM's Nearby: beacon `INB1` on `239.255.73.77:49739`, Noise XX with a per-run session key and prologue `"Nokor Nearby v1"`, JSON cards and commands (`hi`, `wave`, `accept`, `msg`, `contact`, `bye`; answers `ok`, `busy`, `refused`), waves need accepting, Ignore / Block, spam limits, Add as contact by both. §11 limits. |
