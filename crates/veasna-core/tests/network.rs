@@ -270,3 +270,21 @@ async fn a_send_never_waits_for_an_offline_own_device() {
     assert!(t.elapsed() < Duration::from_secs(5));
     drop(silent);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_the_background_messages_still_arrive() {
+    // A phone in the background sends no beacons and checks in less often, but a push still lands.
+    let (a, b) = (node("Alice").await, node("Bob").await);
+    link_up(&a, &b);
+    b.set_background(true);
+    assert!(b.in_background());
+    let link = b.core().card_link("", &[], now()).expect("link");
+    let mut b_rx = b.subscribe();
+    a.core().add_contact(&link, "", now()).expect("add");
+    a.kick();
+    assert!(matches!(next_shown(&mut b_rx).await, Event::ContactRequest { .. }));
+    b.set_background(false);
+    assert!(!b.in_background());
+    a.shutdown().await;
+    b.shutdown().await;
+}

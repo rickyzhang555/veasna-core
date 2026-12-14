@@ -32,6 +32,8 @@ const LOCATE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Ask presence for one contact at most this often (§9.6).
 const LOCATE_EVERY: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(30);
+/// The main round while the app is in the background.
+const TICK_BACKGROUND: Duration = Duration::from_secs(120);
 
 /// The route words in delivery reports for envelopes that came straight from the sender's device.
 pub const VIA_DIRECT: &str = "direct P2P";
@@ -96,6 +98,11 @@ pub struct Node {
     /// The task-lease rank (§2.7.5), 0 = none. Phones change it as they charge or leave Wi-Fi.
     lease_rank: std::sync::atomic::AtomicU8,
     quick_drop: std::sync::OnceLock<Arc<crate::quickdrop::QuickDrop>>,
+    /// The app is in the background (a phone's screen is elsewhere): no timed LAN beacons, and the
+    /// main round comes less often. Listening and answering go on.
+    background: std::sync::atomic::AtomicBool,
+    /// Coming back to the foreground: beacon at once.
+    beacon_now: Notify,
 }
 
 /// Why a network step failed. Delivery failures are retried; they never reach the UI as errors.
@@ -271,6 +278,8 @@ impl Node {
             device_name: cfg.device_name,
             lease_rank: std::sync::atomic::AtomicU8::new(cfg.lease_rank.unwrap_or(0)),
             quick_drop: std::sync::OnceLock::new(),
+            background: std::sync::atomic::AtomicBool::new(false),
+            beacon_now: Notify::new(),
         });
         let list: Vec<_> = own_mailboxes.iter().map(|(_, _, m)| m.clone()).collect();
         node.core().set_own_mailboxes(&list, now_ms()).map_err(|e| NetError::Bind(e.to_string()))?;
@@ -448,11 +457,13 @@ impl Node {
         let (group, port) = beacon::BEACON_ADDR;
         let to = SocketAddr::from((group, port));
         loop {
-            if let Some(quic) = self.quic_port() {
+            if !self.in_background()
+                && let Some(quic) = self.quic_port()
+            {
                 let me = self.core().cert().device_sign_pub;
                 let _ = sock.send_to(&beacon::packet(&me, now_ms(), quic), to).await;
             }
-            tokio::time::sleep(Duration::from_millis(beacon::BEACON_EVERY_MS)).await;
+            self.beacon_wait(Duration::from_millis(beacon::BEACON_EVERY_MS)).await;
         }
     }
 
@@ -681,9 +692,10 @@ impl Node {
             }
             self.start_pushes();
             self.start_mailbox_puts();
+            let tick = if self.in_background() { TICK_BACKGROUND } else { TICK };
             tokio::select! {
                 _ = self.kick.notified() => {}
-                _ = tokio::time::sleep(TICK) => {}
+                _ = tokio::time::sleep(tick) => {}
             }
         }
     }
@@ -1329,6 +1341,31 @@ impl Node {
     /// and charging, 4 other phone; 0 takes no lease.
     pub fn set_lease_rank(&self, rank: u8) {
         self.lease_rank.store(rank.min(4), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The app went to the background or came back. In the background the node sends no timed LAN
+    /// or Quick Drop beacons and runs its main round every 2 minutes instead of 30 s, to save the
+    /// battery; it still listens, answers probes and takes pushes. Coming back beacons at once and
+    /// runs a round.
+    pub fn set_background(&self, background: bool) {
+        let was = self.background.swap(background, std::sync::atomic::Ordering::Relaxed);
+        if was && !background {
+            self.beacon_now.notify_waiters();
+            self.kick();
+        }
+    }
+
+    /// The app is in the background (see [`Node::set_background`]).
+    pub fn in_background(&self) -> bool {
+        self.background.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Waits until the next timed beacon is due: `every`, or at once on coming to the foreground.
+    pub(crate) async fn beacon_wait(&self, every: Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = self.beacon_now.notified() => {}
+        }
     }
 
     /// The listed relays that keep reputation: `(url, endpoint id)`.

@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Quieter in the background (PROTOCOL §6.3): FFI `set_app_background(bool)` / `Node::set_background` stop the timed LAN and Quick Drop beacons and stretch the main round from 30 s to 2 minutes while the app is in the background; it still listens and answers, and beacons and runs a round at once when it comes back. Phones call it from their lifecycle, to save the battery.
 - Albums (PROTOCOL §5.2): photos and videos one person sent within a minute of each other (no caption after the first, at most 10) get the same `Message::album_id` (FFI `MessageView.album_id`), worked out locally by `veasna_core::albums::mark_albums`, so the apps can draw them as one grid. Nothing on the wire changes.
 - Long messages (PROTOCOL §4.5): `send_text` sends a text over 4,096 characters as several messages in order, cut at line breaks (else spaces), with the reply on the first, as Nokor IM does; `veasna_proto::body::split_long`.
 - Nearby answers each beacon it hears with its own by unicast (at most every 5 s per address), so an iPhone or iPad without the multicast entitlement sees you (PROTOCOL §6.6.1).

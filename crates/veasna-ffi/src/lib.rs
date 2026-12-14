@@ -167,6 +167,8 @@ pub struct Messenger {
     link_offer: Mutex<Option<LinkOffer>>,
     /// The Nearby run, while it is on (§6.6).
     nearby: std::sync::Mutex<Option<Arc<veasna_core::nearby::Nearby>>>,
+    /// The app is in the background, as it last said (`set_app_background`).
+    background: std::sync::atomic::AtomicBool,
 }
 
 impl Messenger {
@@ -219,6 +221,7 @@ impl Messenger {
         let node = Node::start(core, self.net_config()?)
             .await
             .map_err(|e| fail(format!("Could not start the network: {e}.")))?;
+        node.set_background(self.background.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(q) = node.quick_drop() {
             let mut qe = q.subscribe();
             let me = Arc::downgrade(self);
@@ -364,6 +367,7 @@ impl Messenger {
             waiting: std::sync::Mutex::new(None),
             link_offer: Mutex::new(None),
             nearby: std::sync::Mutex::new(None),
+            background: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1124,6 +1128,16 @@ impl Messenger {
     pub async fn set_lease_rank(&self, rank: u8) -> Res<()> {
         self.node().await?.set_lease_rank(rank);
         Ok(())
+    }
+
+    /// The app went to the background (true) or came back (false). In the background the engine
+    /// sends no timed LAN and Quick Drop beacons and checks in every 2 minutes instead of 30 s, to
+    /// save the battery; messages pushed to it still arrive. Phones call it from their lifecycle.
+    pub async fn set_app_background(&self, background: bool) {
+        self.background.store(background, std::sync::atomic::Ordering::Relaxed);
+        if let Some(node) = self.node.lock().await.as_ref() {
+            node.set_background(background);
+        }
     }
 
     // ------------------------------------------------------------------------------------------
