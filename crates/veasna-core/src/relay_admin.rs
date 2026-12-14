@@ -158,6 +158,14 @@ impl Core {
         Ok(out)
     }
 
+    /// Own devices known to be admins of `relay_url` (they said so, or invited us).
+    pub fn relay_admin_known_admins(&self, relay_url: &str) -> Result<Vec<PublicKey>> {
+        let mut st =
+            self.store.db.prepare("SELECT device FROM relay_admin_share WHERE relay_url = ?1 AND done = 1")?;
+        let rows = st.query_map(params![relay_url.trim()], |r| r.get::<_, Vec<u8>>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok()).collect())
+    }
+
     /// Notes that an invite for `device` to `relay_url` was sent now (by this device or another
     /// own device): the next one waits longer ([`share_wait`]).
     pub fn relay_admin_invited(&self, relay_url: &str, device: &PublicKey, now_ms: i64) -> Result<()> {
@@ -338,6 +346,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (50, 1, false));
+        assert_eq!(c.relay_admin_known_admins(url).unwrap(), vec![[2u8; 32]], "the sender is an admin");
         // A failed ask waits again without counting as an invite.
         c.relay_admin_ask_failed(url, &[1; 32], 60).unwrap();
         let tries: u32 = c
