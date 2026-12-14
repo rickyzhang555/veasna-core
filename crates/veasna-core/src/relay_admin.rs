@@ -160,8 +160,10 @@ impl Core {
 
     /// Own devices known to be admins of `relay_url` (they said so, or invited us).
     pub fn relay_admin_known_admins(&self, relay_url: &str) -> Result<Vec<PublicKey>> {
-        let mut st =
-            self.store.db.prepare("SELECT device FROM relay_admin_share WHERE relay_url = ?1 AND done = 1")?;
+        let mut st = self
+            .store
+            .db
+            .prepare("SELECT device FROM relay_admin_share WHERE relay_url = ?1 AND done = 1")?;
         let rows = st.query_map(params![relay_url.trim()], |r| r.get::<_, Vec<u8>>(0))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok()).collect())
     }
