@@ -1095,6 +1095,19 @@ voice_note = { "duration_ms": 4250, "waveform_hex": "…" }
 
 Vector: `waveform`.
 
+### 5.2 Albums
+
+Two or more photos or videos one person sent one after another show as one grid. There is no album
+id on the wire: every app works the albums out from the messages it has, the same way as Nokor IM,
+so albums work on every route and older apps simply show the items one by one.
+
+- An album starts at a message with an `image/*` or `video/*` file (not deleted, not a voice
+  message). The next message joins it when it is also one, from the same sender, sent within 60 s of
+  the one before, with no text (caption) and no `reply_to_id` of its own: a caption or a reply starts
+  a new album. At most 10 items; the 11th starts the next album. A single photo is no album.
+- Sending needs nothing new: several pictures sent one after another, the caption on the first, make
+  an album.
+
 ## 6. Direct transport
 
 ### 6.1 Endpoint
@@ -1887,6 +1900,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-14 | §5.2 (new): albums, worked out by every app from the messages it has (image or video, same sender, ≤ 60 s apart, no caption or reply after the first, ≤ 10 items), as in Nokor IM. No wire change. |
 | 2026-12-14 | §4.5: a text over 4,096 characters goes as several messages in order, cut at line breaks, as in Nokor IM; §11 row. §6.3: one LAN address per device, held 25 s (receiving only). §6.6.1: every Nearby beacon heard is answered by unicast, at most every 5 s per address, so devices that can't hear multicast (iOS without the entitlement) find each other. No new frame. |
 | 2026-12-13 | §3.6 (new): the Add box reads contact cards, relay admin invites and device links by prefix, never bare codes. §9.7.1 (new): relay admin access on every own device: `relay_admin_share` and `relay_admin_done` own notes, one admin key per device, retried hourly. |
 | 2026-12-13 | §9.2: a relay's `mail` answer carries at most 768 KiB of envelopes, clients read up to the largest envelope plus 64 KiB and keep unacknowledged ids across sessions. §9.5: mailbox limits, and badge holders' larger quota (20,000 envelopes, 128 MiB; storage only). No new frame. |

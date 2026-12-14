@@ -115,6 +115,9 @@ pub struct MessageView {
     pub sender_hex: String,
     /// The name the sender put on it, for group members who aren't contacts.
     pub sender_name: String,
+    /// The `id` of the album's first item for a photo or video in an album, else 0: the first item
+    /// draws the grid, the others have no row of their own.
+    pub album_id: i64,
 }
 
 /// A group chat (PROTOCOL §4.8). Its `uid_hex` stands wherever a chat takes a `root_hex`.
@@ -181,6 +184,7 @@ impl From<veasna_core::Message> for MessageView {
             listened: m.listened,
             sender_hex: m.sender_hex,
             sender_name: m.sender_name,
+            album_id: m.album_id,
         }
     }
 }
