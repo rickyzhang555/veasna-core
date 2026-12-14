@@ -10,6 +10,7 @@
 mod endorse;
 mod error;
 mod history;
+mod lanaddr;
 pub mod loopback;
 mod names;
 pub mod nearby;
@@ -718,10 +719,18 @@ impl Core {
             return Err(Error::Invalid("empty message"));
         }
         self.require_approved(to)?;
-        let mut body = Body::text(text, Some(&self.name));
-        body.reply_to_id = reply_to_id;
-        let env = self.send(to, Kind::Message, &body, true, now_ms)?;
-        self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
+        // A long text (a pasted log, say) goes as several messages in order, the reply on the first.
+        let mut first = None;
+        for (n, part) in
+            veasna_proto::body::split_long(text, veasna_proto::body::MAX_TEXT_CHARS).iter().enumerate()
+        {
+            let mut body = Body::text(part, Some(&self.name));
+            body.reply_to_id = if n == 0 { reply_to_id } else { None };
+            let env = self.send(to, Kind::Message, &body, true, now_ms)?;
+            first.get_or_insert(env.id);
+        }
+        let id = first.ok_or(Error::Invalid("empty message"))?;
+        self.message_by_env(&id)?.ok_or(Error::Invalid("message not stored"))
     }
 
     /// Edits one of our own messages.

@@ -779,7 +779,7 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 
 | Field | Type | Carried by | Meaning |
 |---|---|---|---|
-| `text` | string | `message`, `edit` | The text (the envelope size limit applies) |
+| `text` | string | `message`, `edit` | The text, at most 4,096 characters (below) |
 | `reply_to_id` | i64 | `message` | The `random_id` being answered |
 | `sender_name` | string | `message` | Display name hint before a profile arrives |
 | `p2p_only` | bool | every 1:1 envelope | Always `true` in Lite |
@@ -793,6 +793,11 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `p2p_sync` | §7.1 | note to own mailbox | Contacts on all own devices |
 | `mailbox_helper` | §9.3 | note | Where my offline mail waits |
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
+
+**Long text.** A text over 4,096 characters (Unicode scalar values) goes as several `message`
+envelopes in order, as Nokor IM sends it: each part is cut at the last line break within 4,096
+characters, else the last space, else at a character, and the line break or space at the cut is
+dropped. `reply_to_id` goes on the first part only. Receivers show each part as it comes.
 | `honour_certs` | [cert hex] | note | Honour badges (§2.6) |
 | `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
 | `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
@@ -1169,6 +1174,11 @@ Only someone who already knows the device key (a contact or an own device) recog
 and the tag changes every UTC day. Receivers also try the day before and the day after, to allow for
 clock skew. Vector: `beacon`.
 
+**One address per device.** A device heard on several networks at once (Wi-Fi and a cable, say)
+keeps the address in use while that address was heard in the last 25 s; another address takes over
+only after that. Quick Drop (§6.5) and Nearby (§6.6) keep their addresses the same way, so an
+address doesn't flip with every beacon. Receiving only, no wire change.
+
 ### 6.4 Finding a device
 
 Try these in order: the address a device last dialed you from, a fresh `hint` from an earlier `hello`, then the LAN beacon, then device hints
@@ -1355,8 +1365,11 @@ UDP to `239.255.73.77:49739` (multicast on every interface, plus broadcast) ever
 "INB1" ‖ session_pub (32) ‖ tcp_port (u16 BE)        38 bytes
 ```
 
-`"INBP"` asks for beacons now; answer it by unicast. Dial a newly heard key once (`hi`) for its
-card. Someone unheard for 20 s has left; a `bye` says so at once.
+`"INBP"` asks for beacons now; answer it by unicast. Answer every beacon heard with your own, sent by
+unicast to the address it came from, at most once per 5 s per address: a device that can send
+multicast but never hears it (an iPhone or iPad without Apple's multicast entitlement) still finds
+you. Dial a newly heard key once (`hi`) for its card. Someone unheard for 20 s has left; a `bye`
+says so at once.
 
 #### 6.6.2 Channel
 
@@ -1852,6 +1865,7 @@ stays.
 | Quick Drop control message | 32 MiB |
 | Quick Drop offer | 100 000 items, 64 path levels |
 | Nearby name / wave / message | 40 / 300 / 1 000 characters; JSON 16 KiB |
+| Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
 
 ## 12. Time
 
@@ -1873,6 +1887,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-14 | §4.5: a text over 4,096 characters goes as several messages in order, cut at line breaks, as in Nokor IM; §11 row. §6.3: one LAN address per device, held 25 s (receiving only). §6.6.1: every Nearby beacon heard is answered by unicast, at most every 5 s per address, so devices that can't hear multicast (iOS without the entitlement) find each other. No new frame. |
 | 2026-12-13 | §3.6 (new): the Add box reads contact cards, relay admin invites and device links by prefix, never bare codes. §9.7.1 (new): relay admin access on every own device: `relay_admin_share` and `relay_admin_done` own notes, one admin key per device, retried hourly. |
 | 2026-12-13 | §9.2: a relay's `mail` answer carries at most 768 KiB of envelopes, clients read up to the largest envelope plus 64 KiB and keep unacknowledged ids across sessions. §9.5: mailbox limits, and badge holders' larger quota (20,000 envelopes, 128 MiB; storage only). No new frame. |
 | 2026-12-13 | §6.6 (new): Nearby chat on the LAN, the wire of Nokor IM's Nearby: beacon `INB1` on `239.255.73.77:49739`, Noise XX with a per-run session key and prologue `"Nokor Nearby v1"`, JSON cards and commands (`hi`, `wave`, `accept`, `msg`, `contact`, `bye`; answers `ok`, `busy`, `refused`), waves need accepting, Ignore / Block, spam limits, Add as contact by both. §11 limits. |

@@ -82,7 +82,7 @@ pub struct NearbyState {
 }
 
 struct Person {
-    addr: Option<SocketAddr>,
+    addr: Option<crate::lanaddr::HeldAddr>,
     name: String,
     emoji: String,
     seen: Instant,
@@ -104,7 +104,7 @@ struct Person {
 impl Person {
     fn new(addr: Option<SocketAddr>) -> Self {
         Self {
-            addr,
+            addr: addr.map(crate::lanaddr::HeldAddr::new),
             name: String::new(),
             emoji: String::new(),
             seen: Instant::now(),
@@ -625,7 +625,7 @@ impl Nearby {
         let Ok(key) = parse_key(key_hex) else { return };
         let mut i = self.inner();
         i.blocked_keys.insert(key, Instant::now());
-        if let Some(ip) = i.people.get(&key).and_then(|p| p.addr).map(|a| a.ip()) {
+        if let Some(ip) = i.people.get(&key).and_then(|p| p.addr).map(|a| a.addr.ip()) {
             i.blocked_ips.insert(ip, Instant::now());
         }
         i.people.remove(&key);
@@ -694,6 +694,7 @@ impl Nearby {
             .people
             .get(key)
             .and_then(|p| p.addr)
+            .map(|a| a.addr)
             .ok_or_else(|| NearbyError("That person left Nearby.".into()))?;
         let mut s = io(tokio::time::timeout(STEP, TcpStream::connect(addr))
             .await
@@ -833,7 +834,12 @@ impl Nearby {
             }
             let p = i.people.entry(key).or_insert_with(|| Person::new(Some(addr)));
             let was_gone = !p.here();
-            p.addr = Some(addr);
+            match &mut p.addr {
+                Some(held) => {
+                    held.heard(addr);
+                }
+                None => p.addr = Some(crate::lanaddr::HeldAddr::new(addr)),
+            }
             p.seen = Instant::now();
             let ask = !p.asked_for_card;
             p.asked_for_card = true;
@@ -872,6 +878,8 @@ impl Nearby {
 
     async fn beacon_listen(me: std::sync::Weak<Self>, sock: Arc<UdpSocket>) {
         let mut buf = [0u8; 64];
+        // When each address last got our beacon by unicast.
+        let mut answered: HashMap<SocketAddr, Instant> = HashMap::new();
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
             let Some(this) = me.upgrade() else { return };
@@ -885,6 +893,17 @@ impl Nearby {
             let Some((key, port)) = nb::parse_beacon(&buf[..n]) else { continue };
             if key == this.pk {
                 continue;
+            }
+            // Answer each beacon with ours, sent straight back (at most every few seconds per
+            // address): a device that can send multicast but never hears it (an iPhone or iPad
+            // without Apple's multicast permission) still finds us (§6.6.1).
+            let every = Duration::from_secs(nb::BEACON_EVERY_S);
+            if answered.get(&from).is_none_or(|t| t.elapsed() >= every) {
+                if answered.len() > 256 {
+                    answered.retain(|_, t| t.elapsed() < every);
+                }
+                answered.insert(from, Instant::now());
+                let _ = sock.send_to(&nb::beacon(&this.pk, this.port), from).await;
             }
             this.heard(key, SocketAddr::new(from.ip(), port));
         }
