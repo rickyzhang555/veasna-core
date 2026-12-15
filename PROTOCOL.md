@@ -678,6 +678,14 @@ blobs for a sender it has not approved (§6.2), and it drops requests from roots
 A `contact_request` from a root that is already approved gets a fresh `contact_accept`: the
 sender still thinks its request is waiting (for example both sides added each other's card).
 
+**Asking again.** A request that has no answer goes again, because the answer may have had no way
+back (the sender asked while it had no relay, so its request carried no mailbox to answer to). It goes
+again at once when the sender can be reached through other relays than when it last asked, and
+otherwise 1, 2, 4, 8 and 16 hours after the last time, then once a day, for 30 days from the first
+time. It never goes again while the last copy is still waiting to leave. A receiver that already holds
+a pending request from that root keeps it and does not ask its user again. This cannot loop: a
+repeated request is answered at most with one `contact_accept`, and an accept is never answered.
+
 ### 3.6 The Add box
 
 Apps read every pasted or scanned link in one place, by its prefix (case of the scheme ignored,
@@ -1960,6 +1968,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-15 | §3.3: an unanswered request goes again: at once when the sender can be reached anew (it asked while offline), else after 1, 2, 4, 8, 16 h, then daily, for 30 days; a repeated request asks the receiver nothing new. No new field. |
 | 2026-12-15 | §4.5: replies, edits, deletes and reactions name their message by its `random_id` (the three `*_target_id` fields as a decimal string), as Nokor IM sends them; receivers still accept an envelope id in `*_target_id` from earlier Lite builds. Found in a live Lite ↔ Nokor IM test (issue #58). No new field. |
 | 2026-12-14 | §6.3: in the background a device sends no timed LAN or Quick Drop beacons and runs its round every 2 min, and beacons at once on coming back (battery). No wire change. |
 | 2026-12-14 | §5.2 (new): albums, worked out by every app from the messages it has (image or video, same sender, ≤ 60 s apart, no caption or reply after the first, ≤ 10 items), as in Nokor IM. No wire change. |

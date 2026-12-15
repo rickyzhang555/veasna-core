@@ -57,6 +57,20 @@ pub const MAX_REQUEST_NOTE: usize = 200;
 pub const MAX_REPORT_ITEMS: usize = 200;
 /// How long an outgoing envelope is retried (ARCHITECTURE.md §5).
 pub const OUTBOX_TTL_MS: i64 = 30 * DAY_MS;
+/// An unanswered contact request goes again after an hour, then 2, 4 … hours, at most a day apart.
+pub const REQUEST_RESEND_FIRST_MS: i64 = 3_600_000;
+/// … for this long after we first asked.
+pub const REQUEST_RESEND_FOR_MS: i64 = 30 * DAY_MS;
+
+/// A contact request of ours that has no answer yet.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RequestOut {
+    note: String,
+    first_ms: i64,
+    at_ms: i64,
+    tries: u32,
+    relays: Vec<String>,
+}
 
 /// Where a contact stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,7 +615,77 @@ impl Core {
             b.sender_name = Some(self.name.clone()).filter(|n| !n.is_empty());
         });
         self.send(&c.root_pub, Kind::Edit, &body, false, now_ms)?;
+        self.note_request_sent(&c.root_pub, note, now_ms, 0, now_ms)?;
         Ok(c.root_pub)
+    }
+
+    /// Remembers that we asked someone to chat: the note, when, how often, and the relays we could
+    /// be reached through then, so the request can go again (see [`Core::resend_requests`]).
+    fn note_request_sent(
+        &self,
+        to: &PublicKey,
+        note: &str,
+        first_ms: i64,
+        tries: u32,
+        now_ms: i64,
+    ) -> Result<()> {
+        let rec =
+            RequestOut { note: note.to_string(), first_ms, at_ms: now_ms, tries, relays: self.own_relays()? };
+        let v = serde_json::to_vec(&rec).unwrap_or_default();
+        self.store.set_meta(&format!("request_out:{}", hex::encode(to)), &v)
+    }
+
+    /// Sends our contact requests again that may never have been answered (PROTOCOL §3.3): when
+    /// we can be reached through other relays than when we asked (we were offline, so their
+    /// answer had no way back), else after 1, 2, 4 … hours, at most a day apart, for 30 days from the first time.
+    /// Never while the request is still waiting to leave. Returns how many went again.
+    pub fn resend_requests(&mut self, now_ms: i64) -> Result<usize> {
+        let waiting: Vec<Vec<u8>> = {
+            let mut st = self.store.db.prepare("SELECT root FROM contacts WHERE state = ?1")?;
+            st.query_map(params![ContactState::RequestedOut.as_str()], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        let relays = self.own_relays()?;
+        let mut sent = 0;
+        for root in waiting {
+            let Ok(root) = key32(&root) else { continue };
+            let key = format!("request_out:{}", hex::encode(root));
+            // Asked before this was kept: start counting from now.
+            let Some(rec) =
+                self.store.meta(&key)?.and_then(|v| serde_json::from_slice::<RequestOut>(&v).ok())
+            else {
+                self.note_request_sent(&root, "", now_ms, 0, now_ms)?;
+                continue;
+            };
+            if now_ms - rec.first_ms > REQUEST_RESEND_FOR_MS {
+                continue;
+            }
+            let queued: bool = self.store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE root = ?1)",
+                params![&root[..]],
+                |r| r.get(0),
+            )?;
+            if queued {
+                continue;
+            }
+            let reachable_anew = !relays.is_empty() && relays != rec.relays;
+            let wait = (REQUEST_RESEND_FIRST_MS << rec.tries.min(5)).min(DAY_MS);
+            if !reachable_anew && now_ms - rec.at_ms < wait {
+                continue;
+            }
+            let body = Body::note(|b| {
+                b.contact_request = Some(ContactRequest {
+                    note: rec.note.clone(),
+                    certs_hex: vec![hex::encode(self.cert.to_bytes())],
+                });
+                b.sender_name = Some(self.name.clone()).filter(|n| !n.is_empty());
+            });
+            self.send(&root, Kind::Edit, &body, false, now_ms)?;
+            self.note_request_sent(&root, &rec.note, rec.first_ms, rec.tries.saturating_add(1), now_ms)?;
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     /// Accepts a pending contact request.
@@ -979,12 +1063,18 @@ impl Core {
                         self.send_accept(&sender, now_ms)?;
                         Ok(Event::Ignored)
                     }
-                    // One pending request per sender: a newer one replaces the older.
+                    // One pending request per sender: a newer one replaces the older. The same request
+                    // sent again (§3.3) asks the person nothing new.
                     _ => {
                         let note: String = req.note.chars().take(MAX_REQUEST_NOTE).collect();
                         let name = body.sender_name.clone().unwrap_or_default();
+                        let again = state == Some(ContactState::RequestedIn);
                         self.upsert_contact(&sender, Some(&name), ContactState::RequestedIn, &note, now_ms)?;
-                        Ok(Event::ContactRequest { root_hex: peer_hex, name, note })
+                        Ok(if again {
+                            Event::ContactsChanged
+                        } else {
+                            Event::ContactRequest { root_hex: peer_hex, name, note }
+                        })
                     }
                 };
             }

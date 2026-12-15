@@ -435,3 +435,74 @@ fn signature_records_pin_and_every_envelope_is_signed() {
     let m = a.messages(&b.root(), 5).expect("m");
     assert_eq!(m.last().map(|m| m.text.as_str()), Some("signed"));
 }
+
+#[test]
+fn a_request_sent_offline_goes_again_once_we_can_be_reached_and_settles() {
+    // PROTOCOL §3.3: Alice asked while she had no relay, so Bob's accept had no way back to her.
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let link = b.card_link("", &[], T0).expect("link");
+    let b_root = a.add_contact(&link, "hi", T0).expect("add");
+    carry(&mut a, &mut b, T0 + 1);
+    b.accept_contact(&a.root(), T0 + 2).expect("accept");
+    lose(&mut b, T0 + 3);
+    // Still offline: nothing goes again before the hour.
+    assert_eq!(a.resend_requests(T0 + 60_000).expect("resend"), 0);
+
+    // A relay comes up: the request goes again at once, and only once.
+    a.set_own_relays(&["https://relay.example.org/".into()]).expect("relays");
+    assert_eq!(a.resend_requests(T0 + 61_000).expect("resend"), 1);
+    assert_eq!(a.resend_requests(T0 + 62_000).expect("resend"), 0, "it is still waiting to leave");
+    let ev = carry(&mut a, &mut b, T0 + 63_000);
+    assert!(matches!(&ev[..], [Event::Ignored]), "{ev:?}");
+    assert_eq!(a.resend_requests(T0 + 64_000).expect("resend"), 0, "same relays, not an hour yet");
+
+    // Bob answers it again; Alice is in. Then the two settle: a few rounds and nothing moves.
+    let ev = carry(&mut b, &mut a, T0 + 65_000);
+    assert!(matches!(&ev[..], [Event::ContactAccepted { .. }]), "{ev:?}");
+    assert_eq!(a.contacts().expect("c")[0].state, ContactState::Approved);
+    let mut t = T0 + 66_000;
+    let mut quiet = false;
+    for _ in 0..6 {
+        let n = a.resend_requests(t).expect("resend") + b.resend_requests(t).expect("resend");
+        let moved = carry(&mut a, &mut b, t + 1).len() + carry(&mut b, &mut a, t + 2).len();
+        if n == 0
+            && moved == 0
+            && a.due(t + 3).expect("due").is_empty()
+            && b.due(t + 3).expect("due").is_empty()
+        {
+            quiet = true;
+            break;
+        }
+        t += 10;
+    }
+    assert!(quiet, "the two sides settle");
+    // Days later nothing goes again: the request was answered.
+    assert_eq!(a.resend_requests(T0 + 5 * 86_400_000).expect("resend"), 0);
+    assert!(a.send_text(&b_root, "now it works", None, t + 100).is_ok());
+}
+
+#[test]
+fn an_unanswered_request_goes_again_less_and_less_often_then_stops() {
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let link = b.card_link("", &[], T0).expect("link");
+    a.add_contact(&link, "hi", T0).expect("add");
+    let ev = carry(&mut a, &mut b, T0 + 1);
+    assert!(matches!(&ev[..], [Event::ContactRequest { .. }]), "{ev:?}");
+    const H: i64 = 3_600_000;
+    let mut sent = Vec::new();
+    for hour in 0..(31 * 24) {
+        let now = T0 + hour * H + 5;
+        if a.resend_requests(now).expect("resend") > 0 {
+            sent.push(hour);
+            // Bob still hasn't answered: the same request asks him nothing new.
+            let ev = carry(&mut a, &mut b, now + 1);
+            assert!(matches!(&ev[..], [Event::ContactsChanged]), "{ev:?}");
+            assert!(b.due(now + 2).expect("due").is_empty(), "Bob sends nothing back");
+        }
+    }
+    // After 1, 2, 4, 8, 16 hours, then once a day, and not after 30 days.
+    assert_eq!(&sent[..6], &[1, 3, 7, 15, 31, 55], "{sent:?}");
+    assert!(sent.windows(2).all(|w| w[1] - w[0] <= 24), "{sent:?}");
+    assert!(*sent.last().expect("some") <= 30 * 24, "{sent:?}");
+    assert!(sent.len() < 40, "{}", sent.len());
+}

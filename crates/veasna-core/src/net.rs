@@ -725,6 +725,12 @@ impl Node {
             if let Err(e) = self.core().announce_pq_sig(now_ms()) {
                 tracing::debug!("post-quantum signature records: {e}");
             }
+            // Unanswered contact requests go again, above all once we can be reached (§3.3).
+            match self.core().resend_requests(now_ms()) {
+                Ok(n) if n > 0 => tracing::debug!("sent {n} unanswered contact requests again"),
+                Ok(_) => {}
+                Err(e) => tracing::debug!("resending contact requests: {e}"),
+            }
             self.start_pushes();
             self.start_mailbox_puts();
             let tick = if self.in_background() { TICK_BACKGROUND } else { TICK };
