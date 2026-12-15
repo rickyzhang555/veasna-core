@@ -200,6 +200,41 @@ fn delivery_reports_are_notes_for_approved_contacts_only() {
     assert_eq!(a.messages(&b_root, 10).expect("m").len(), 1);
 }
 
+#[test]
+fn the_delivered_tick_is_an_event() {
+    // A tick that only changes in the database never reaches the chat on screen.
+    let (mut a, mut b) = friends();
+    let b_hex = hex::encode(b.root());
+    carry(&mut a, &mut b, T0 + 9);
+    carry(&mut b, &mut a, T0 + 9);
+
+    // By a delivery report (the route Nokor IM uses), once.
+    a.send_text(&b.root(), "Hello", None, T0 + 10).expect("send");
+    let o = a.due(T0 + 11).expect("due").remove(0);
+    let env = o.envelopes[0].clone();
+    assert!(matches!(b.receive(&env, T0 + 12).expect("rx"), Event::MessageAdded { .. }));
+    b.report_delivered(&a.root(), &[(env.id.clone(), env.random_id)], "direct P2P", "Bob's laptop", T0 + 13)
+        .expect("report");
+    let ev = carry(&mut b, &mut a, T0 + 15);
+    assert!(
+        matches!(&ev[..], [Event::MessageUpdated { contact_hex, env_id }] if *contact_hex == b_hex && *env_id == env.id),
+        "{ev:?}"
+    );
+    assert!(a.messages(&b.root(), 1).expect("m")[0].delivered);
+    // The push acknowledgement after it changes nothing more.
+    assert!(a.delivered(&o.device_sign_pub, std::slice::from_ref(&env.id)).expect("ack").is_empty());
+
+    // By the push acknowledgement.
+    a.send_text(&b.root(), "Again", None, T0 + 20).expect("send");
+    let o = a.due(T0 + 21).expect("due").remove(0);
+    let id = o.envelopes[0].id.clone();
+    let ev = a.delivered(&o.device_sign_pub, std::slice::from_ref(&id)).expect("ack");
+    assert!(
+        matches!(&ev[..], [Event::MessageUpdated { contact_hex, env_id }] if *contact_hex == b_hex && *env_id == id),
+        "{ev:?}"
+    );
+}
+
 /// Alice and Bob, approved both ways.
 fn friends() -> (Core, Core) {
     let (mut a, mut b) = (core("Alice"), core("Bob"));

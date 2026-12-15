@@ -49,7 +49,8 @@ async fn next(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
 async fn next_shown(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
     loop {
         match next(rx).await {
-            Event::Ignored => continue,
+            // A delivered tick (MessageUpdated) is not a new item on screen.
+            Event::Ignored | Event::MessageUpdated { .. } => continue,
             ev => return ev,
         }
     }
