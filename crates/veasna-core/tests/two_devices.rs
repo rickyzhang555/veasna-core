@@ -506,3 +506,128 @@ fn an_unanswered_request_goes_again_less_and_less_often_then_stops() {
     assert!(*sent.last().expect("some") <= 30 * 24, "{sent:?}");
     assert!(sent.len() < 40, "{}", sent.len());
 }
+
+/// Carries the files of `envs` from `a` to `b` the way a push's `need` does (§6.2).
+fn carry_blobs(a: &Core, b: &mut Core, envs: &[veasna_proto::envelope::Envelope], now: i64) -> Vec<Event> {
+    let mut events = Vec::new();
+    let offered = a.blobs_of(envs).expect("offer");
+    for sha in b.wanted_blobs(envs).expect("need") {
+        assert!(offered.contains(&sha), "asked only for what was offered");
+        let data = a.blob(&sha).expect("blob").expect("held");
+        events.extend(b.store_blob(&sha, &data, now).expect("store"));
+    }
+    events
+}
+
+#[test]
+fn a_big_file_goes_in_parts_and_opens_only_whole() {
+    // PROTOCOL §5.3: over 32 MiB, parts of 32 MiB, each under its own key.
+    let (mut a, mut b) = friends();
+    let part = veasna_proto::blob::PART_PLAIN;
+    let plain: Vec<u8> = (0..(2 * part + 1000) as u32).map(|i| (i % 249) as u8).collect();
+    let sent = a.send_file(&b.root(), &plain, "big.zip", "application/zip", T0 + 10).expect("file");
+    let f = sent.file.clone().expect("file info");
+    assert!(f.available && f.multi_part);
+    assert_eq!((f.parts_here, f.parts_total, f.size), (3, 3, plain.len() as u64));
+    assert_eq!(&a.file_bytes(sent.id).expect("sender opens")[..], &plain[..]);
+
+    let envs = a.due(T0 + 11).expect("due")[0].envelopes.clone();
+    assert_eq!(a.blobs_of(&envs).expect("offer").len(), 3);
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let want = b.wanted_blobs(&envs).expect("need");
+    assert_eq!(want.len(), 3);
+
+    // Parts arrive one by one (a connection breaks after the first): no file yet, and the next
+    // `need` asks only for the parts still missing.
+    let first = a.blob(&want[0]).expect("blob").expect("held");
+    assert!(b.store_blob(&want[0], &first, T0 + 12).expect("part").is_empty());
+    let fi = b.message(m.id).expect("m").expect("m").file.expect("f");
+    assert_eq!((fi.available, fi.parts_here, fi.parts_total), (false, 1, 3));
+    assert!(b.file_bytes(m.id).is_err());
+    assert!(b.file_missing(&m.env_id));
+    assert_eq!(b.wanted_blobs(&envs).expect("need"), want[1..].to_vec());
+    let ev = carry_blobs(&a, &mut b, &envs, T0 + 13);
+    assert!(matches!(&ev[..], [Event::FileReady { message_id, .. }] if *message_id == m.id));
+    assert_eq!(&b.file_bytes(m.id).expect("open")[..], &plain[..]);
+    assert!(!b.file_missing(&m.env_id));
+    // Its delivery report is due now, for Alice.
+    assert_eq!(b.ready_file_reports(&ev), vec![(a.root(), (m.env_id.clone(), m.random_id))]);
+}
+
+#[test]
+fn a_file_in_a_mailbox_stays_queued_until_a_push_brings_it_and_then_settles() {
+    // §9.4: the envelope went to Bob's relay mailbox (relays never hold files). Alice keeps the
+    // message queued for direct pushes, but never mails it again; text goes no further.
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let mbox = veasna_proto::mailbox::MailboxAddr {
+        relay_url: "https://relay.example.org/".into(),
+        endpoint_id_hex: hex::encode([2u8; 32]),
+    };
+    b.set_own_mailboxes(&[mbox], T0).expect("b");
+    a.add_contact(&b.card_link("", &[], T0).expect("l"), "", T0).expect("add");
+    carry(&mut a, &mut b, T0 + 1);
+    b.accept_contact(&a.root(), T0 + 2).expect("accept");
+    carry(&mut b, &mut a, T0 + 3);
+    carry(&mut a, &mut b, T0 + 4);
+    assert!(a.contact_mailboxes(&b.root()).expect("q").is_some());
+    a.send_text(&b.root(), "hi", None, T0 + 10).expect("text");
+    let sent = a.send_file(&b.root(), b"zip bytes", "fonts.zip", "", T0 + 11).expect("file");
+    let out = a.due(T0 + 12).expect("due");
+    let dev = out[0].device_sign_pub;
+    let envs = out[0].envelopes.clone();
+    let ids: Vec<String> = envs.iter().map(|e| e.id.clone()).collect();
+    a.retry_later(&dev, &ids, T0 + 12).expect("push failed");
+    let mail = a.due_for_mailbox(T0 + 12).expect("mail");
+    assert_eq!(mail[0].envelopes.len(), 2);
+    a.mailboxed(&b.root(), &ids).expect("in the mailbox");
+    assert!(a.due_for_mailbox(T0 + 100_000).expect("mail").is_empty(), "never mailed twice");
+    let later = a.due(T0 + 3_600_000).expect("due");
+    assert_eq!(later.len(), 1);
+    assert_eq!(
+        later[0].envelopes.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+        vec![sent.env_id.clone()]
+    );
+
+    // Bob gets both from the mailbox: the text is reported, the file message waits for its file.
+    for e in &envs {
+        b.receive(e, T0 + 20).expect("mail");
+    }
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("file message");
+    assert!(b.file_missing(&m.env_id));
+
+    // Bob reads the chat: the text shows read, the file message not while its file is away.
+    b.mark_read(&a.root(), T0 + 25).expect("read");
+    carry(&mut b, &mut a, T0 + 26);
+    let mine = a.messages(&b.root(), 10).expect("m");
+    assert!(mine.iter().any(|m| m.file.is_none() && m.read), "text read");
+    let f = mine.iter().find(|m| m.file.is_some()).expect("file message");
+    assert!(!f.read && !f.delivered, "no tick for an absent file: {f:?}");
+    // Alice's next push repeats the envelope (a duplicate for Bob), whose `need` asks the file.
+    let push = a.due(T0 + 3_600_000).expect("due")[0].envelopes.clone();
+    assert!(matches!(b.receive(&push[0], T0 + 30).expect("again"), Event::Duplicate));
+    let ev = carry_blobs(&a, &mut b, &push, T0 + 31);
+    assert!(matches!(&ev[..], [Event::FileReady { .. }]));
+    assert_eq!(&b.file_bytes(m.id).expect("open")[..], b"zip bytes");
+    // The ack ends it: nothing more is due, now or ever (no loop).
+    a.delivered(&dev, std::slice::from_ref(&sent.env_id)).expect("ack");
+    assert!(a.due(i64::MAX / 4).expect("due").is_empty());
+    assert!(a.due_for_mailbox(i64::MAX / 4).expect("mail").is_empty());
+    assert!(b.wanted_blobs(&push).expect("need").is_empty(), "a repeat would ask nothing");
+}
+
+#[test]
+fn the_same_file_sent_three_times_settles() {
+    // A user resent a 29 MB file three times: three messages, three transfers, then quiet.
+    let (mut a, mut b) = friends();
+    let plain = vec![7u8; 100_000];
+    for i in 0..3 {
+        a.send_file(&b.root(), &plain, "same.zip", "", T0 + 10 + i).expect("file");
+    }
+    let envs: Vec<_> = a.due(T0 + 20).expect("due").into_iter().flat_map(|o| o.envelopes).collect();
+    carry(&mut a, &mut b, T0 + 20);
+    let ev = carry_blobs(&a, &mut b, &envs, T0 + 21);
+    assert_eq!(ev.iter().filter(|e| matches!(e, Event::FileReady { .. })).count(), 3);
+    assert!(b.wanted_blobs(&envs).expect("need").is_empty());
+    assert!(a.due(i64::MAX / 4).expect("due").is_empty());
+}

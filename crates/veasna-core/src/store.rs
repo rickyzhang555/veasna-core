@@ -220,6 +220,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE relay_admin_share ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 16: a message with a file that went to a relay mailbox stays queued for direct pushes (§9.4).
+    r#"
+    ALTER TABLE outbox ADD COLUMN mailed INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// An open store.

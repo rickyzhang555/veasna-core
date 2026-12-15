@@ -78,6 +78,8 @@ mod tests {
                 sha256_hex: String::new(),
                 available: true,
                 multi_part: false,
+                parts_here: 1,
+                parts_total: 1,
             }),
             voice: None,
             listened: false,

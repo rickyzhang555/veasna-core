@@ -25,6 +25,9 @@ pub struct BlobRef {
     #[serde(default)]
     pub file_name: String,
     pub file_key_hex: String,
+    /// The other parts of a file over 32 MiB, in order, after `sha256_hex` (part 0). PROTOCOL §5.3.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub parts: Option<Vec<String>>,
 }
 
 /// A voice message's extra facts, next to its audio `blob`. PROTOCOL §5.1.

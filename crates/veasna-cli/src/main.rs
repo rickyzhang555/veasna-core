@@ -345,7 +345,7 @@ commands:
   edit <n> <#> <text>     edit your message #
   react <n> <#> [emoji]   react to message # (no emoji takes it back)
   delete <n> <#>          delete your message # for everyone
-  file <n> <path>         send a file (up to 64 MiB)
+  file <n> <path>         send a file (any size; over 32 MiB in parts)
   save <#> [folder]       save the file of message # (default: this folder)
   chat <n>                show the last messages with n
   peer <device> <ip:port> tell the app where a device is (when the beacon can't)
@@ -901,12 +901,12 @@ async fn repl(node: Arc<Node>) {
 }
 
 fn file_line(f: &veasna_core::FileInfo) -> String {
-    let state = if f.multi_part {
-        " (sent in parts: not supported yet)"
-    } else if f.available {
-        ""
+    let state = if f.available {
+        String::new()
+    } else if f.parts_total > 1 {
+        format!(" (on its way: {} of {} parts here)", f.parts_here, f.parts_total)
     } else {
-        " (on its way)"
+        " (on its way)".into()
     };
     format!("[file {} · {}]{state}", f.file_name, human_size(f.size))
 }

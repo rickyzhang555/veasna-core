@@ -203,3 +203,110 @@ async fn presence_mesh_finds_a_contact_on_another_relay() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// PROTOCOL §9.4: a file sent while Bob is offline. The envelope waits in his relay mailbox (relays
+/// never hold blobs); once he is back, the file itself comes from Alice's device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_sent_while_bob_is_offline_arrives_when_he_is_back() {
+    let Some(m) = relay() else {
+        eprintln!("skipped: set VEASNA_TEST_RELAY and VEASNA_TEST_RELAY_ID");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let db = dir.path().join("bob.db");
+    let db = db.to_str().expect("path");
+    let a = Node::start(
+        Core::create(Store::open(":memory:", &[1; 32]).expect("s"), "Alice", now()).expect("a"),
+        cfg(&m),
+    )
+    .await
+    .expect("alice");
+    let b =
+        Node::start(Core::create(Store::open(db, &[2; 32]).expect("s"), "Bob", now()).expect("b"), cfg(&m))
+            .await
+            .expect("bob");
+    tell(&a, &b);
+    tell(&b, &a);
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    let link = b.core().card_link("", &[], now()).expect("link");
+    let b_root = a.core().add_contact(&link, "", now()).expect("add");
+    a.kick();
+    assert!(matches!(shown(&mut b_rx, 20).await, Event::ContactRequest { .. }));
+    let a_root = a.core().root();
+    b.core().accept_contact(&a_root, now()).expect("accept");
+    b.kick();
+    assert!(matches!(shown(&mut a_rx, 20).await, Event::ContactAccepted { .. }));
+    for _ in 0..100 {
+        if a.core().contact_mailboxes(&b_root).expect("q").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.core().contact_mailboxes(&b_root).expect("q").is_some(), "Alice knows Bob's mailbox");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    b.shutdown().await;
+    drop(b);
+
+    // 30 MB (a user's 29 MB zip), while Bob is away.
+    let data: Vec<u8> = (0..30 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let sent = a.core().send_file(&b_root, &data, "big.zip", "application/zip", now()).expect("send");
+    a.kick();
+    // The first push fails (Bob is away), then the envelope goes to his mailbox; a file's
+    // message is never "handed over" completely, so wait for that first round instead.
+    let mut mailed = false;
+    for _ in 0..1800 {
+        if !a.core().due_for_mailbox(now()).expect("mail").is_empty() {
+            mailed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..600 {
+        if a.core().due_for_mailbox(now() + 3_600_000).expect("mail").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(mailed, "the envelope went to Bob's relay mailbox");
+    // Relays never hold files: the message stays queued for Alice's direct pushes (§9.4).
+    assert_eq!(a.core().due(now() + 36_000_000).expect("due").len(), 1, "still queued for Bob's devices");
+
+    // Bob stays away a while: any direct try Alice had started gives up.
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    // Bob comes back; nobody tells him where Alice is.
+    let b = Node::start(Core::load(Store::open(db, &[2; 32]).expect("s")).expect("load"), cfg(&m))
+        .await
+        .expect("bob");
+    let mut b_rx = b.subscribe();
+    assert!(matches!(shown(&mut b_rx, 40).await, Event::MessageAdded { .. }));
+    let got = b.core().messages(&a_root, 1).expect("m").pop().expect("message");
+    if !got.file.as_ref().is_some_and(|f| f.available) {
+        // The mail came first: no delivered tick yet, because the file isn't here (§4.5).
+        assert!(!a.core().message(sent.id).expect("m").expect("m").delivered, "no tick without the file");
+    }
+    // Bob's app never dials Alice for the file: her queued push does, within her back-off.
+    a.kick();
+    let mut arrived = false;
+    for _ in 0..12_000 {
+        if b.core().message(got.id).expect("m").expect("m").file.is_some_and(|f| f.available) {
+            arrived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(arrived, "the file arrives once Bob is back");
+    assert_eq!(&b.core().file_bytes(got.id).expect("open")[..], &data[..]);
+    // Then the tick, and nothing more goes out: the push was acked (no loop).
+    let mut ticked = false;
+    for _ in 0..300 {
+        if a.core().message(sent.id).expect("m").expect("m").delivered {
+            ticked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ticked, "delivered once the file is there");
+    assert!(a.core().due(now() + 36_000_000).expect("due").is_empty(), "settled");
+    a.shutdown().await;
+    b.shutdown().await;
+}

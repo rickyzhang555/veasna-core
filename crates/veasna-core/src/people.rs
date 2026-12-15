@@ -129,7 +129,9 @@ impl Core {
             params![&peer[..], up_to],
         )?;
         tx.execute(
-            "UPDATE messages SET read = 1, delivered = 1
+            // Read implies delivered, except a file message: its tick waits for the file (§4.5).
+            "UPDATE messages SET read = 1,
+                 delivered = CASE WHEN json_extract(body, '$.blob') IS NULL THEN 1 ELSE delivered END
              WHERE conv = ?1 AND outgoing = 1 AND read = 0 AND hlc_ms <= ?2",
             params![&conv[..], up_to],
         )?;
@@ -218,6 +220,7 @@ impl Core {
                     _ => "jpg",
                 };
                 Some(BlobRef {
+                    parts: None,
                     sha256_hex: sha,
                     size: bytes.len() as u64,
                     mime_type,

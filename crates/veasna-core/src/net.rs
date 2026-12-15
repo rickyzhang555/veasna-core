@@ -25,7 +25,10 @@ pub use relay_admin::AdminActionDone;
 /// The ALPN of the direct transport (PROTOCOL §6.1).
 pub const ALPN: &[u8] = b"imcloud/p2p/1";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-const BLOB_TIMEOUT: Duration = Duration::from_secs(600);
+/// A transfer gives up only when no bytes move for this long, never after a fixed total (§6.2).
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bytes read or written per step of a big frame, each step under [`STALL_TIMEOUT`].
+const STEP: usize = 64 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long a presence lookup may take (a mesh relay waits up to 1.5 s for its peers).
 const LOCATE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -160,8 +163,35 @@ async fn timed<T>(f: impl std::future::Future<Output = NetResult<T>>) -> NetResu
 }
 
 /// Reading or writing a blob frame of up to 100 MiB may take a while on a slow link.
-async fn blob_timed<T>(f: impl std::future::Future<Output = NetResult<T>>) -> NetResult<T> {
-    tokio::time::timeout(BLOB_TIMEOUT, f).await.map_err(|_| NetError::Timeout)?
+async fn stalled<T>(f: impl std::future::Future<Output = NetResult<T>>) -> NetResult<T> {
+    tokio::time::timeout(STALL_TIMEOUT, f).await.map_err(|_| NetError::Timeout)?
+}
+
+/// Writes a (big) frame in steps, giving up only when a step makes no progress for a minute.
+async fn write_steps(send: &mut SendStream, bytes: &[u8]) -> NetResult<()> {
+    for step in bytes.chunks(STEP) {
+        stalled(async { send.write_all(step).await.map_err(io) }).await?;
+    }
+    Ok(())
+}
+
+/// Reads a frame of any size, giving up only when no bytes arrive for a minute (§6.2): a 32 MiB
+/// part on a slow link takes as long as it takes.
+async fn read_frame_steps(recv: &mut RecvStream) -> NetResult<Frame> {
+    let mut h = [0u8; frames::HEADER];
+    stalled(async { recv.read_exact(&mut h).await.map_err(io) }).await?;
+    let (t, len) = frames::read_header(&h).map_err(|e| NetError::Protocol(e.to_string()))?;
+    let mut payload = vec![0u8; len];
+    let mut at = 0;
+    while at < len {
+        let end = (at + STEP).min(len);
+        let got = stalled(async { recv.read(&mut payload[at..end]).await.map_err(io) }).await?;
+        match got {
+            Some(n) if n > 0 => at += n,
+            _ => return Err(NetError::Protocol("stream ended inside a frame".into())),
+        }
+    }
+    frames::decode_payload(t, payload).map_err(|e| NetError::Protocol(e.to_string()))
 }
 
 async fn write_msg(send: &mut SendStream, m: &Message) -> NetResult<()> {
@@ -659,7 +689,7 @@ impl Node {
         };
         write_msg(&mut send, &Message::Need { blobs: wanted.clone() }).await?;
         loop {
-            match blob_timed(read_frame(&mut recv)).await? {
+            match read_frame_steps(&mut recv).await? {
                 Frame::Json(Message::BlobsDone) => break,
                 Frame::Blob { sha256, bytes } => {
                     let sha = hex::encode(sha256);
@@ -676,9 +706,25 @@ impl Node {
         }
         {
             let mut core = self.core();
-            if !reached.is_empty() && cert.user_root_pub != core.root() {
-                let _ =
-                    core.report_delivered(&cert.user_root_pub, &reached, VIA_DIRECT, &self.device_name, now);
+            if cert.user_root_pub != core.root() {
+                // A message with a file is reported once the whole file is here (§4.5), from this
+                // push or a later one that brought its last part.
+                let mut items: Vec<(String, i64)> =
+                    reached.into_iter().filter(|(id, _)| !core.file_missing(id)).collect();
+                for (sender, item) in core.ready_file_reports(&events) {
+                    if sender == cert.user_root_pub && !items.contains(&item) {
+                        items.push(item);
+                    }
+                }
+                if !items.is_empty() {
+                    let _ = core.report_delivered(
+                        &cert.user_root_pub,
+                        &items,
+                        VIA_DIRECT,
+                        &self.device_name,
+                        now,
+                    );
+                }
             }
             // The device is online: anything waiting for it can go now.
             let _ = core.wake(&remote);
@@ -915,7 +961,7 @@ impl Node {
                     if let Some(data) = data {
                         let frame =
                             frames::encode_blob(&data).map_err(|e| NetError::Protocol(e.to_string()))?;
-                        blob_timed(async { send.write_all(&frame).await.map_err(io) }).await?;
+                        write_steps(&mut send, &frame).await?;
                     }
                 }
                 write_msg(&mut send, &Message::BlobsDone).await?;
@@ -981,7 +1027,7 @@ impl Node {
                         if let Some(data) = data {
                             let frame =
                                 frames::encode_blob(&data).map_err(|e| NetError::Protocol(e.to_string()))?;
-                            blob_timed(async { send.write_all(&frame).await.map_err(io) }).await?;
+                            write_steps(&mut send, &frame).await?;
                         }
                     }
                     write_msg(&mut send, &Message::BlobsDone).await?;
@@ -1061,8 +1107,8 @@ impl Node {
             }
         })
         .await?;
-        let (envelopes, want) = match blob_timed(read_msg(&mut recv)).await? {
-            Message::SyncReply { envelopes, want } => (envelopes, want),
+        let (envelopes, want) = match read_frame_steps(&mut recv).await? {
+            Frame::Json(Message::SyncReply { envelopes, want }) => (envelopes, want),
             _ => return Err(NetError::Protocol("expected sync_reply".into())),
         };
         let (got, events) = self.core().take_history(&envelopes, now_ms());
@@ -1077,7 +1123,7 @@ impl Node {
         if !missing.is_empty() {
             write_msg(&mut send, &Message::FetchBlobs { blobs: missing }).await?;
             loop {
-                match blob_timed(read_frame(&mut recv)).await {
+                match read_frame_steps(&mut recv).await {
                     Ok(Frame::Json(Message::BlobsDone)) => break,
                     Ok(Frame::Blob { sha256, bytes }) => {
                         let ready = self.core().store_blob(&hex::encode(sha256), &bytes, now_ms());
@@ -2206,7 +2252,12 @@ impl Node {
                     Ok(ev) => {
                         if let Event::MessageAdded { contact_hex, .. } = &ev {
                             let mut root = [0u8; 32];
-                            if hex::decode_to_slice(contact_hex, &mut root).is_ok() && root != me {
+                            // Its file comes later, straight from the sender; the report waits
+                            // for it (§4.5, §9.4).
+                            if hex::decode_to_slice(contact_hex, &mut root).is_ok()
+                                && root != me
+                                && !core.file_missing(&env.id)
+                            {
                                 reached.entry(root).or_default().push((env.id.clone(), env.random_id));
                             }
                         }
