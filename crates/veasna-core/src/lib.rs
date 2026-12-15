@@ -10,6 +10,7 @@
 pub mod albums;
 mod endorse;
 mod error;
+pub mod files;
 mod history;
 mod lanaddr;
 pub mod loopback;
@@ -1503,24 +1504,54 @@ impl Core {
         now_ms: i64,
     ) -> Result<Message> {
         self.require_approved(to)?;
-        if plain.len() as u64 > blob::PART_PLAIN as u64 * blob::MAX_PARTS as u64 {
-            return Err(Error::Invalid("file is too big (at most 128 GiB)"));
+        let sealed = files::seal_file(
+            &mut std::io::Cursor::new(plain),
+            plain.len() as u64,
+            |sha, data| self.put_blob(sha, data, now_ms),
+            |_, _| {},
+        )?;
+        self.send_sealed(to, sealed, file_name, mime_type, voice, now_ms)
+    }
+
+    /// Keeps a blob of a file this device is sending ([`files::seal_file`] hands them over one by
+    /// one), so a peer's `need` can be answered. Its bytes must hash to `sha256_hex`.
+    pub fn store_own_blob(&self, sha256_hex: &str, data: &[u8], now_ms: i64) -> Result<()> {
+        let sha = sha256_hex.to_ascii_lowercase();
+        if data.len() > blob::MAX_BLOB || hex::encode(blob::address(data)) != sha {
+            return Err(Error::Invalid("blob does not match its address"));
         }
-        let key = blob::new_file_key();
-        let mut shas: Vec<String> = Vec::new();
-        if plain.len() <= blob::PART_PLAIN {
-            let data = blob::encrypt(plain, &key)?;
-            let sha = hex::encode(blob::address(&data));
-            self.put_blob(&sha, &data, now_ms)?;
-            shas.push(sha);
-        } else {
-            for (i, chunk) in plain.chunks(blob::PART_PLAIN).enumerate() {
-                let part_key = blob::part_key(&key, i as u32);
-                let data = blob::encrypt(chunk, &part_key)?;
-                let sha = hex::encode(blob::address(&data));
-                self.put_blob(&sha, &data, now_ms)?;
-                shas.push(sha);
-            }
+        self.put_blob(&sha, data, now_ms)
+    }
+
+    /// Sends a file sealed with [`files::seal_file`] (its blobs already stored with
+    /// [`Core::store_own_blob`]): a message that points at it (§5, §5.3).
+    pub fn send_sealed_file(
+        &mut self,
+        to: &PublicKey,
+        sealed: files::SealedFile,
+        file_name: &str,
+        mime_type: &str,
+        now_ms: i64,
+    ) -> Result<Message> {
+        self.require_approved(to)?;
+        if !sealed.shas.iter().all(|s| self.has_blob(s)) {
+            return Err(Error::Invalid("a part of the file was not stored"));
+        }
+        self.send_sealed(to, sealed, file_name, mime_type, None, now_ms)
+    }
+
+    fn send_sealed(
+        &mut self,
+        to: &PublicKey,
+        sealed: files::SealedFile,
+        file_name: &str,
+        mime_type: &str,
+        voice: Option<veasna_proto::body::VoiceNote>,
+        now_ms: i64,
+    ) -> Result<Message> {
+        let files::SealedFile { key, mut shas, size } = sealed;
+        if shas.is_empty() {
+            return Err(Error::Invalid("the file has no blob"));
         }
         let sha = shas.remove(0);
         let parts = if shas.is_empty() { None } else { Some(shas) };
@@ -1528,7 +1559,7 @@ impl Core {
         body.text = None;
         body.blob = Some(BlobRef {
             sha256_hex: sha,
-            size: plain.len() as u64,
+            size,
             mime_type: if mime_type.is_empty() {
                 "application/octet-stream".into()
             } else {
@@ -1543,8 +1574,40 @@ impl Core {
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
     }
 
-    /// The decrypted file of a message, once its blob is here.
-    pub fn file_bytes(&self, message_id: i64) -> Result<Zeroizing<Vec<u8>>> {
+    /// Forwards a message's file to `to` without encrypting it again: the new message points at
+    /// the same blobs and key, so a big file costs no memory or disk here (§5). The whole file
+    /// must be on this device, to answer the receiver's `need`.
+    pub fn forward_file(&mut self, message_id: i64, to: &PublicKey, now_ms: i64) -> Result<Message> {
+        self.require_approved(to)?;
+        let body: String = self
+            .store
+            .db
+            .query_row("SELECT body FROM messages WHERE id = ?1 AND deleted = 0", params![message_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Invalid("no such message"))?;
+        let old = Body::parse(&body);
+        let parts = file_parts(&old).ok_or(Error::Invalid("that message has no file"))?;
+        if !parts.iter().all(|s| self.has_blob(s)) {
+            return Err(Error::Invalid("the file has not arrived yet"));
+        }
+        let mut blob_ref = old.blob.ok_or(Error::Invalid("that message has no file"))?;
+        // Always the current shape: `blob.parts`, whatever the original used.
+        blob_ref.sha256_hex = parts[0].clone();
+        blob_ref.parts = if parts.len() > 1 { Some(parts[1..].to_vec()) } else { None };
+        let mut body = Body::text("", Some(&self.name));
+        body.text = None;
+        body.blob = Some(blob_ref);
+        // A voice message stays one (§5.1).
+        body.voice_note = old.voice_note;
+        let env = self.send(to, Kind::Message, &body, true, now_ms)?;
+        self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
+    }
+
+    /// What opening a message's file needs ([`files::open_file`]): an app streams a big file to
+    /// disk with it, fetching each blob with [`Core::blob`] between parts.
+    pub fn file_plan(&self, message_id: i64) -> Result<files::FilePlan> {
         let body: String = self
             .store
             .db
@@ -1556,24 +1619,15 @@ impl Core {
         let parts = file_parts(&body).ok_or(Error::Invalid("the file's parts are not valid"))?;
         let mut key = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(&b.file_key_hex, &mut key[..]).map_err(|_| Error::Invalid("bad file key"))?;
-        if parts.len() == 1 {
-            let data = self.blob(&parts[0])?.ok_or(Error::Invalid("the file has not arrived yet"))?;
-            return Ok(blob::decrypt(&data, &key)?);
-        }
-        // A file in parts (§5.3): every part, each under its own key, adding up to `size`.
-        let mut out = Zeroizing::new(Vec::with_capacity(b.size.min(1 << 32) as usize));
-        let last = parts.len() - 1;
-        for (i, sha) in parts.iter().enumerate() {
-            let data = self.blob(sha)?.ok_or(Error::Invalid("the file has not arrived yet"))?;
-            let plain = blob::decrypt(&data, &blob::part_key(&key, i as u32))?;
-            if (i < last && plain.len() != blob::PART_PLAIN) || (i == last && plain.is_empty()) {
-                return Err(Error::Invalid("a part of the file has the wrong size"));
-            }
-            out.extend_from_slice(&plain);
-        }
-        if out.len() as u64 != b.size {
-            return Err(Error::Invalid("the file has the wrong size"));
-        }
+        Ok(files::FilePlan { key, parts, size: b.size })
+    }
+
+    /// The decrypted file of a message, once all its blobs are here. Big files: stream them with
+    /// [`Core::file_plan`] and [`files::open_file`] instead.
+    pub fn file_bytes(&self, message_id: i64) -> Result<Zeroizing<Vec<u8>>> {
+        let plan = self.file_plan(message_id)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(plan.size.min(1 << 31) as usize));
+        files::open_file(&plan, |sha| self.blob(sha), &mut *out)?;
         Ok(out)
     }
 

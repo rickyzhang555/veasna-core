@@ -697,11 +697,21 @@ async fn repl(node: Arc<Node>) {
                     let (who, path) = rest.split_once(' ').ok_or("usage: file <n> <path>")?;
                     let c = pick(&node, who).ok_or("no such contact")?;
                     let path = std::path::Path::new(path.trim());
-                    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let size = f.metadata().map_err(|e| e.to_string())?.len();
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    // One 32 MiB part in memory at a time (§5.3).
+                    let sealed = veasna_core::files::seal_file(
+                        &mut f,
+                        size,
+                        |sha, data| node.core().store_own_blob(sha, data, now()),
+                        |done, all| eprint!("\rsealing {} of {}", human_size(done), human_size(all)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    eprintln!();
                     let m = node
                         .core()
-                        .send_file(&root_of(&c).ok_or("bad id")?, &data, &name, mime_of(&name), now())
+                        .send_sealed_file(&root_of(&c).ok_or("bad id")?, sealed, &name, mime_of(&name), now())
                         .map_err(|e| e.to_string())?;
                     println!("#{} sending {}", m.id, m.file.as_ref().map(file_line).unwrap_or_default());
                     node.kick();
@@ -713,14 +723,21 @@ async fn repl(node: Arc<Node>) {
                         .and_then(|s| s.trim_start_matches('#').parse().ok())
                         .ok_or("usage: save <message #> [folder]")?;
                     let dir = std::path::PathBuf::from(it.next().unwrap_or("."));
-                    let (bytes, name) = {
+                    let (plan, name) = {
                         let c = node.core();
-                        let bytes = c.file_bytes(id).map_err(|e| e.to_string())?;
+                        let plan = c.file_plan(id).map_err(|e| e.to_string())?;
                         let name = c.message(id).ok().flatten().and_then(|m| m.file).map(|f| f.file_name);
-                        (bytes, name.unwrap_or_else(|| "file".into()))
+                        (plan, name.unwrap_or_else(|| "file".into()))
                     };
                     let path = free_path(&dir, &name);
-                    std::fs::write(&path, &bytes[..]).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let mut out =
+                        std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    if let Err(e) =
+                        veasna_core::files::open_file(&plan, |sha| node.core().blob(sha), &mut out)
+                    {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e.to_string());
+                    }
                     println!("saved {}", path.display());
                 }
                 "chat" => {

@@ -130,8 +130,51 @@ fn check_name(name: &str) -> Res<String> {
     Ok(name.to_string())
 }
 
-/// Largest file Lite sends (PROTOCOL §5: one blob).
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Longest voice recording held in memory to send.
+const MAX_VOICE: u64 = 64 * 1024 * 1024;
+
+/// A file the app reads for the engine, a piece at a time ([`Messenger::send_file_stream`]).
+#[uniffi::export(with_foreign)]
+pub trait ByteSource: Send + Sync {
+    /// Up to `max` more bytes of the file; empty at its end or when it can't be read.
+    fn read(&self, max: u32) -> Vec<u8>;
+}
+
+/// Where the app writes a file the engine opens, a piece at a time ([`Messenger::save_file_stream`]).
+#[uniffi::export(with_foreign)]
+pub trait ByteSink: Send + Sync {
+    /// Writes these bytes; false when they could not be written (the save stops).
+    fn write(&self, bytes: Vec<u8>) -> bool;
+}
+
+struct SourceReader(Arc<dyn ByteSource>);
+
+impl std::io::Read for SourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = buf.len().min(1 << 20) as u32;
+        let got = self.0.read(want);
+        let n = got.len().min(buf.len());
+        buf[..n].copy_from_slice(&got[..n]);
+        Ok(n)
+    }
+}
+
+struct SinkWriter(Arc<dyn ByteSink>);
+
+impl std::io::Write for SinkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for piece in buf.chunks(1 << 20) {
+            if !self.0.write(piece.to_vec()) {
+                return Err(std::io::Error::other("write failed"));
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// What the app is told when something changes. It reloads what it shows for that contact.
 #[uniffi::export(with_foreign)]
@@ -801,9 +844,6 @@ impl Messenger {
         mime_type: String,
     ) -> Res<MessageView> {
         let bytes = Zeroizing::new(bytes);
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(fail("That file is bigger than 64 MB, the most Veasna Lite can send."));
-        }
         let mime = if mime_type.is_empty() { mime_of(&file_name).to_string() } else { mime_type };
         let node = self.node().await?;
         let m =
@@ -823,7 +863,7 @@ impl Messenger {
         levels: Vec<f32>,
     ) -> Res<MessageView> {
         let bytes = Zeroizing::new(bytes);
-        if bytes.len() as u64 > MAX_FILE {
+        if bytes.len() as u64 > MAX_VOICE {
             return Err(fail("That recording is too long to send."));
         }
         if duration_ms < 1_000 {
@@ -849,7 +889,65 @@ impl Messenger {
         Ok(())
     }
 
-    /// A file of a message, once it is on this phone (to save, share or show).
+    /// Sends a file of any size that the app reads a piece at a time (`size` bytes in all): it is
+    /// sealed and stored one 32 MiB part at a time, so the phone never holds the whole file (§5.3).
+    pub async fn send_file_stream(
+        &self,
+        root_hex: String,
+        source: Arc<dyn ByteSource>,
+        size: u64,
+        file_name: String,
+        mime_type: String,
+    ) -> Res<MessageView> {
+        let root = root_of(&root_hex)?;
+        let mime = if mime_type.is_empty() { mime_of(&file_name).to_string() } else { mime_type };
+        let node = self.node().await?;
+        if !node.core().is_approved(&root).unwrap_or(false) {
+            return Err(fail("You can send files once they have accepted you."));
+        }
+        let n2 = node.clone();
+        let sealed = tokio::task::spawn_blocking(move || {
+            veasna_core::files::seal_file(
+                &mut SourceReader(source),
+                size,
+                |sha, data| n2.core().store_own_blob(sha, data, now()),
+                |_, _| {},
+            )
+        })
+        .await
+        .map_err(|_| fail("That file can't be read."))?
+        .map_err(|e| match e {
+            veasna_core::Error::Invalid(w) if w.contains("read") => {
+                fail("That file can't be read to the end.")
+            }
+            e => plain(e),
+        })?;
+        let m = node.core().send_sealed_file(&root, sealed, &file_name, &mime, now()).map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    /// Writes a message's file into `sink` a piece at a time (to save or share a big file without
+    /// holding it in memory). Returns its size.
+    pub async fn save_file_stream(&self, message_id: i64, sink: Arc<dyn ByteSink>) -> Res<u64> {
+        let node = self.node().await?;
+        let plan = node.core().file_plan(message_id).map_err(plain)?;
+        tokio::task::spawn_blocking(move || {
+            veasna_core::files::open_file(&plan, |sha| node.core().blob(sha), &mut SinkWriter(sink))
+        })
+        .await
+        .map_err(|_| fail("That file can't be saved."))?
+        .map_err(|e| match e {
+            veasna_core::Error::Invalid(w) if w.contains("arrived") => fail("That file hasn't arrived yet."),
+            veasna_core::Error::Invalid(w) if w.contains("written") => {
+                fail("That file can't be saved there.")
+            }
+            e => plain(e),
+        })
+    }
+
+    /// A file of a message, once it is on this phone (to save, share or show). Big files: use
+    /// [`Messenger::save_file_stream`].
     pub async fn file_bytes(&self, message_id: i64) -> Res<Vec<u8>> {
         let node = self.node().await?;
         let b = node.core().file_bytes(message_id).map_err(|_| fail("That file hasn't arrived yet."))?;
@@ -876,30 +974,18 @@ impl Messenger {
         if m.deleted {
             return Err(fail("That message was deleted."));
         }
-        let file = match &m.file {
-            Some(f) if !f.available => {
-                return Err(fail("The file hasn't arrived yet, so it can't be sent on."));
-            }
-            Some(f) => Some((
-                c.file_bytes(message_id).map_err(plain)?,
-                f.file_name.clone(),
-                f.mime_type.clone(),
-                m.voice.clone(),
-            )),
-            None => None,
-        };
+        if m.file.as_ref().is_some_and(|f| !f.available) {
+            return Err(fail("The file hasn't arrived yet, so it can't be sent on."));
+        }
         let mut sent = 0;
         for r in &to {
             let root = root_of(r)?;
-            match &file {
-                Some((bytes, _, mime, Some(v))) => {
-                    c.send_voice(&root, bytes, mime, v.duration_ms, &v.waveform, now()).map_err(plain)?
-                }
-                Some((bytes, name, mime, None)) => {
-                    c.send_file(&root, bytes, name, mime, now()).map_err(plain)?
-                }
-                None => c.send_text(&root, &m.text, None, now()).map_err(plain)?,
-            };
+            if m.file.is_some() {
+                // The same blobs and key: no copy of the file in memory (§5).
+                c.forward_file(message_id, &root, now()).map_err(plain)?;
+            } else {
+                c.send_text(&root, &m.text, None, now()).map_err(plain)?;
+            }
             sent += 1;
         }
         drop(c);
