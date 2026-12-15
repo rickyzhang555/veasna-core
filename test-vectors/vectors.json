@@ -95,6 +95,15 @@
     "first_64_hex": "4943424c00000000000249f0606f243b4b719509a048db439c26873102e32e65e879f8558721240c92b1757926ba984714eaa4c33f42378b3057b1f888b611d9",
     "empty_file_hex": "4943424c00000000000000008d67d52f0dd7605c2b12be840480e6b8"
   },
+  "blob_part_key": {
+    "input": "file key 44 x 32; part_key(i) = HKDF-SHA256(file_key, no salt, \"imcloud-blob-part-v1\" || u32 BE i)",
+    "file_key_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+    "parts": {
+      "0": "85014596eb8cb2832e9effa4bae24e85173f8cecc8fb7ffbf1b35f0ae4d3cacd",
+      "1": "0735c107fc045103a9ef887c015cc83f3c1486e8bb84265443bba78f6bc0bdcc",
+      "4095": "4d487c03c368c0a1e92c0d4d2afe1787cd180337845ede56c289490cf4d28000"
+    }
+  },
   "beacon": {
     "device_sign_pub": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
     "now_ms": 1767225600000,

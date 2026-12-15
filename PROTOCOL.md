@@ -821,7 +821,7 @@ decimal number as an envelope id. Apps never put a local id or an envelope id on
 | `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
-| `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. |
+| `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. A message with a file is reported only once the whole file is here (every part, §5.3), so a tick never claims a file that hasn't arrived. |
 
 A **note** is an `edit` envelope with no `edit_target_id`. Notes carry control data that older
 apps can safely ignore.
@@ -1078,13 +1078,13 @@ chunk_i = ChaCha20-Poly1305(file_key, nonce = 0⁴ ‖ u64(i), plain[i·65536 ..
 ```
 
 - **Empty file:** one empty chunk with `final = 1`.
-- **Limit:** a blob is at most 64 MiB.
+- **Limit:** a blob is at most 64 MiB. A file has no size limit of its own: a big file goes in
+  parts (§5.3).
 - **Addressing:** a blob is addressed by `sha256 = H(blob)`.
 - **Body:** a message points at a blob with
   `blob: {sha256_hex, size, mime_type, file_name, file_key_hex}`.
-- **Larger files:** other apps may add `parts: [sha256 hex]` for a file bigger than one blob.
-  That format is not specified here yet, so a Lite v0.1 receiver shows such a file as
-  unavailable. A profile picture always fits one blob and never has `parts`.
+- **Larger files:** a file over 32 MiB goes as several blobs, listed in `parts` (§5.3). A profile
+  picture always fits one blob and never has `parts`.
 - **Determinism:** blobs are built the same way every time. Any device that holds the file and its
   key rebuilds the identical blob, which own-device sync relies on (§7.2).
 
@@ -1124,6 +1124,34 @@ so albums work on every route and older apps simply show the items one by one.
   a new album. At most 10 items; the 11th starts the next album. A single photo is no album.
 - Sending needs nothing new: several pictures sent one after another, the caption on the first, make
   an album.
+
+### 5.3 Large files: parts
+
+A file of up to **32 MiB** (33 554 432 bytes) is one blob under `file_key`, as above, with no
+`parts`. A bigger file is cut into parts of 32 MiB of plaintext (the last one shorter), and each
+part is a blob of its own under its own key:
+
+```
+part_key(i) = HKDF-SHA256(ikm = file_key, salt = none, info = "imcloud-blob-part-v1" ‖ u32(i)) → 32 bytes
+part i      = blob (§5) of plain[i·32 MiB .. (i+1)·32 MiB] under part_key(i), i = 0, 1, 2 …
+```
+
+- **Body:** `blob.sha256_hex` names part 0 and `blob.parts` the others, in order; `blob.size` is
+  the size of the whole file and `file_key_hex` the file key (never a part key). At most **4096**
+  parts (128 GiB).
+- **Why a key per part:** each blob numbers its chunks from 0, so parts under one key would repeat
+  nonces.
+- **Opening:** a receiver opens the file only when it has every part, each part opens under its
+  own key, and the plaintext adds up to exactly `size`. A missing, swapped or extra part refuses
+  the file.
+- **Resuming:** a part is the unit that travels and is kept. A receiver keeps each part that
+  arrives (checked against its hash) at once, and asks only for parts it doesn't have yet (§6.2
+  `need`), so a broken connection or a restart goes on from the parts already here. A part cut
+  off half way is asked for again in full.
+- **Same format as Nokor IM** (its protocol 79), so big files go both ways. Lite builds before this
+  showed such a file as unavailable; small files are unchanged, so nothing changes for them.
+
+Vector: `blob_part_key`.
 
 ## 6. Direct transport
 
@@ -1166,8 +1194,14 @@ blob × n, blobs_done                     →     (only if the dialer did not se
   text message one round trip.
 - **Receiver:** reads `hello`, answers `hello_ok` or `refused`, reads `push`, always answers
   `need` (possibly empty), reads blob frames until `blobs_done`, then answers `ack`.
-- **`need`:** a Lite receiver asks for at most 64 blobs. Other apps may ask for more (a large file
-  in several parts); a sender sends at most what was asked.
+- **`need`:** a receiver asks for at most 4096 blobs (the parts of big files, §5.3); a sender
+  sends at most what was asked, in the order asked. Lite builds before §5.3 asked for at most 64.
+- **Slow links:** a blob frame of a 32 MiB part takes about 18 minutes at 30 KB/s. A reader gives up
+  on a frame only when **no bytes** arrive for 60 s, never after a fixed total time; the dialer
+  does the same while writing. A part that was cut off is sent again in full the next time.
+- **The `ack` comes last:** the receiver sends it only after `blobs_done`, so a dialer that gets
+  `ack` knows every blob asked for arrived. A dialer that loses the stream before `ack` tries the
+  same push again later.
 
 **Fields.** Unknown fields MUST be ignored. Optional fields are left out when empty.
 
@@ -1727,9 +1761,15 @@ contact's relay mailboxes:
 
 Lite puts up to 16 envelopes per frame (relays take 64), each ≤ 256 KiB. No registration is
 needed to `put`. Both `ok` and reason `duplicate` mean delivered: the envelope then waits for all of
-that contact's devices, and the sender stops trying them directly. Relays hold envelopes only,
-never blobs: a file in mail that arrives this way is fetched later from the sender's device or
-another own device.
+that contact's devices, and the sender stops trying them directly.
+
+**Files in mail.** Relays hold envelopes only, never blobs. When the envelope of a message with a
+file goes to a relay mailbox, the sender keeps it queued for its direct pushes (and never puts it
+in a mailbox again), until one of the contact's devices `ack`s a push of it, which happens only
+after it took every blob it asked for (§6.2). Each such push repeats the envelope, which the
+receiver already holds (a duplicate); its `need` then asks for the file's missing blobs. So the
+file follows its message as soon as both devices are online, for as long as the sender keeps
+outgoing envelopes (30 days). Text-only envelopes stop at the mailbox, as before.
 
 ### 9.5 How long mail waits
 
@@ -1968,6 +2008,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-15 | §5.3 (new): files over 32 MiB go as 32 MiB parts, each under `HKDF(file_key, "imcloud-blob-part-v1" ‖ u32(i))`, listed in `blob.parts` (Nokor IM's protocol 79 format), so files have no size limit; parts resume. §6.2: `need` up to 4096 blobs, a 60 s stall timeout instead of a fixed total, `ack` only after every blob asked for. §9.4: a file's envelope that went to a relay mailbox stays queued for direct pushes until a push of it is acked, so the file follows. §4.5: a file message is reported delivered only with its whole file. No new frame or field; older Lite builds show a parted file as unavailable. |
 | 2026-12-15 | §3.3: an unanswered request goes again: at once when the sender can be reached anew (it asked while offline), else after 1, 2, 4, 8, 16 h, then daily, for 30 days; a repeated request asks the receiver nothing new. No new field. |
 | 2026-12-15 | §4.5: replies, edits, deletes and reactions name their message by its `random_id` (the three `*_target_id` fields as a decimal string), as Nokor IM sends them; receivers still accept an envelope id in `*_target_id` from earlier Lite builds. Found in a live Lite ↔ Nokor IM test (issue #58). No new field. |
 | 2026-12-14 | §6.3: in the background a device sends no timed LAN or Quick Drop beacons and runs its round every 2 min, and beacons at once on coming back (battery). No wire change. |
