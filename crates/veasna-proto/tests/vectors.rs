@@ -223,6 +223,19 @@ fn envelope_keeps_unknown_fields_and_body_bytes() {
 }
 
 #[test]
+fn blob_part_key_vectors() {
+    let v = v();
+    let p = &v["blob_part_key"];
+    let key = [0x44u8; 32];
+    for i in [0u32, 1, 4095] {
+        assert_eq!(hex::encode(*blob::part_key(&key, i)), p["parts"][i.to_string()], "part {i}");
+    }
+    assert_eq!(blob::part_count(0), 1);
+    assert_eq!(blob::part_count(blob::PART_PLAIN as u64), 1);
+    assert_eq!(blob::part_count(blob::PART_PLAIN as u64 + 1), 2);
+}
+
+#[test]
 fn blob_vectors() {
     let v = v();
     let b = &v["blob"];

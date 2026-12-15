@@ -13,8 +13,30 @@ pub const BLOB_MAGIC: &[u8; 4] = b"ICBL";
 pub const CHUNK: usize = 65_536;
 /// Largest blob, in bytes (PROTOCOL §11).
 pub const MAX_BLOB: usize = 64 * 1024 * 1024;
+/// Plaintext bytes per part of a big file; a file up to this size is one blob (PROTOCOL §5.3).
+pub const PART_PLAIN: usize = 32 * 1024 * 1024;
+/// Most parts in one file (PROTOCOL §5.3).
+pub const MAX_PARTS: usize = 4096;
 const TAG: usize = 16;
 const HEADER: usize = 12;
+
+/// The key of part `i` of a big file (PROTOCOL §5.3):
+/// `HKDF-SHA256(ikm = file_key, salt = none, info = "imcloud-blob-part-v1" ‖ u32(i))`.
+pub fn part_key(file_key: &[u8; 32], i: u32) -> Zeroizing<[u8; 32]> {
+    let mut info = Vec::with_capacity(24);
+    info.extend_from_slice(b"imcloud-blob-part-v1");
+    info.extend_from_slice(&i.to_be_bytes());
+    let mut k = Zeroizing::new([0u8; 32]);
+    // 32 bytes is always a valid HKDF-SHA256 output length.
+    let _ = hkdf::Hkdf::<sha2::Sha256>::new(None, file_key).expand(&info, k.as_mut());
+    k
+}
+
+/// How many parts a file of `size` bytes has: 1 up to [`PART_PLAIN`] (one blob under the file key,
+/// no `parts`), else one per started 32 MiB.
+pub fn part_count(size: u64) -> u64 {
+    if size <= PART_PLAIN as u64 { 1 } else { size.div_ceil(PART_PLAIN as u64) }
+}
 
 /// A fresh random file key.
 pub fn new_file_key() -> Zeroizing<[u8; 32]> {
