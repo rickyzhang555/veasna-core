@@ -746,7 +746,7 @@ impl Node {
                 {
                     r = node.push(&out.device_sign_pub, &out.root, out.envelopes).await;
                 }
-                {
+                let ticked = {
                     let mut core = node.core();
                     match &r {
                         Ok(n) => {
@@ -755,13 +755,18 @@ impl Node {
                                 ids.len(),
                                 hex::encode(out.device_sign_pub)
                             );
-                            let _ = core.delivered(&out.device_sign_pub, &ids);
+                            core.delivered(&out.device_sign_pub, &ids).unwrap_or_default()
                         }
                         Err(e) => {
                             tracing::debug!("push to {}: {e}", hex::encode(out.device_sign_pub));
                             let _ = core.retry_later(&out.device_sign_pub, &ids, now_ms());
+                            Vec::new()
                         }
                     }
+                };
+                // The delivered ticks, for the chat on screen (sent without holding the core).
+                for ev in ticked {
+                    let _ = node.events.send(ev);
                 }
                 {
                     let mut busy = node.in_flight.lock().unwrap_or_else(|p| p.into_inner());

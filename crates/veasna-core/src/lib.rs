@@ -957,11 +957,15 @@ impl Core {
                 && sender != me
             {
                 // Their device has our messages: the delivered tick, whichever route they took.
+                let mut changed: Option<String> = None;
                 for item in r.items.iter().take(MAX_REPORT_ITEMS) {
-                    self.store.db.execute(
-                        "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1 AND conv = ?2",
+                    let n = self.store.db.execute(
+                        "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1 AND conv = ?2 AND delivered = 0",
                         params![item.env_id, &opened.conv_uid[..]],
                     )?;
+                    if n > 0 {
+                        changed = Some(item.env_id.clone());
+                    }
                     // A group message reached a member's device.
                     let conv: Option<Vec<u8>> = self
                         .store
@@ -975,13 +979,20 @@ impl Core {
                     if let Some(c) = conv.and_then(|c| key32(&c).ok())
                         && self.is_member(&c, &sender)?
                     {
-                        self.store.db.execute(
-                            "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1",
+                        let n = self.store.db.execute(
+                            "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1 AND delivered = 0",
                             params![item.env_id],
                         )?;
+                        if n > 0 {
+                            changed = Some(item.env_id.clone());
+                        }
                     }
                 }
-                return Ok(Event::Ignored);
+                // The chat on screen redraws its ticks (the app only listens to events).
+                return Ok(match changed {
+                    Some(env_id) => self.updated_event(&env_id)?.unwrap_or(Event::Ignored),
+                    None => Event::Ignored,
+                });
             }
             if let Some(up_to) = body.read_up_to_ms {
                 return self.take_read(&sender, &peer, up_to);
@@ -1701,22 +1712,46 @@ impl Core {
         Ok(out)
     }
 
-    /// A device acknowledged these envelopes.
-    pub fn delivered(&mut self, device_sign: &PublicKey, env_ids: &[String]) -> Result<()> {
+    /// A device acknowledged these envelopes. Returns a `MessageUpdated` for each message that
+    /// got its delivered tick now, so the chat on screen redraws it.
+    pub fn delivered(&mut self, device_sign: &PublicKey, env_ids: &[String]) -> Result<Vec<Event>> {
         let tx = self.store.db.unchecked_transaction()?;
+        let mut ticked = Vec::new();
         for id in env_ids {
             tx.execute(
                 "DELETE FROM outbox WHERE env_id = ?1 AND device_sign = ?2",
                 params![id, &device_sign[..]],
             )?;
-            tx.execute(
-                "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1
+            let n = tx.execute(
+                "UPDATE messages SET delivered = 1 WHERE env_id = ?1 AND outgoing = 1 AND delivered = 0
                  AND (SELECT root FROM devices WHERE device_sign = ?2) != ?3",
                 params![id, &device_sign[..], &self.root()[..]],
             )?;
+            if n > 0 {
+                ticked.push(id.clone());
+            }
         }
         tx.commit()?;
-        Ok(())
+        let mut events = Vec::new();
+        for id in ticked {
+            if let Some(ev) = self.updated_event(&id)? {
+                events.push(ev);
+            }
+        }
+        Ok(events)
+    }
+
+    /// `MessageUpdated` for one of our messages, named by the chat it is in (contact or group).
+    fn updated_event(&self, env_id: &str) -> Result<Option<Event>> {
+        let conv: Option<Vec<u8>> = self
+            .store
+            .db
+            .query_row("SELECT conv FROM messages WHERE env_id = ?1", params![env_id], |r| r.get(0))
+            .optional()?;
+        let Some(conv) = conv.and_then(|c| key32(&c).ok()) else { return Ok(None) };
+        Ok(self
+            .peer_of_conv(&conv)?
+            .map(|peer| Event::MessageUpdated { contact_hex: hex::encode(peer), env_id: env_id.to_string() }))
     }
 
     /// Delivery to a device failed: try again later, backing off from 5 s up to 1 h.
