@@ -341,6 +341,10 @@ commands:
   contacts                list contacts and requests (numbered)
   accept <n>              accept request number n
   send <n> <text>         send a message
+  reply <n> <#> <text>    answer message # (see chat)
+  edit <n> <#> <text>     edit your message #
+  react <n> <#> [emoji]   react to message # (no emoji takes it back)
+  delete <n> <#>          delete your message # for everyone
   file <n> <path>         send a file (up to 64 MiB)
   save <#> [folder]       save the file of message # (default: this folder)
   chat <n>                show the last messages with n
@@ -669,6 +673,26 @@ async fn repl(node: Arc<Node>) {
                         .map_err(|e| e.to_string())?;
                     node.kick();
                 }
+                "reply" | "edit" | "react" | "delete" => {
+                    let mut it = rest.splitn(3, ' ');
+                    let (who, num, text) =
+                        (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+                    let c = pick(&node, who).ok_or("usage: reply|edit|react|delete <n> <#> [text]")?;
+                    let root = root_of(&c).ok_or("bad id")?;
+                    let id: i64 = num.trim_start_matches('#').parse().map_err(|_| "no message #")?;
+                    let env_id =
+                        node.core().message(id).ok().flatten().map(|m| m.env_id).ok_or("no such message")?;
+                    let mut core = node.core();
+                    match cmd {
+                        "reply" => core.send_text(&root, text, Some(id), now()).map(|_| ()),
+                        "edit" => core.edit_text(&root, &env_id, text, now()),
+                        "react" => core.react(&root, &env_id, text, now()),
+                        _ => core.delete_message(&root, &env_id, now()),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    drop(core);
+                    node.kick();
+                }
                 "file" => {
                     let (who, path) = rest.split_once(' ').ok_or("usage: file <n> <path>")?;
                     let c = pick(&node, who).ok_or("no such contact")?;
@@ -717,7 +741,10 @@ async fn repl(node: Arc<Node>) {
                         } else {
                             m.text.clone()
                         };
-                        println!("#{} {who}: {what}{tick}", m.id);
+                        let reply = m.reply_to_id.map(|r| format!("↪#{r} ")).unwrap_or_default();
+                        let edited = if m.edited { " (edited)" } else { "" };
+                        let reactions: String = m.reactions.iter().map(|(e, _)| format!(" [{e}]")).collect();
+                        println!("#{} {who}: {reply}{what}{edited}{reactions}{tick}", m.id);
                     }
                 }
                 "read" => {
