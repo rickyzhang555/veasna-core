@@ -949,6 +949,59 @@ impl Messenger {
     }
 
     // ------------------------------------------------------------------------------------------
+    // Online, away and last seen (PROTOCOL §9.8)
+
+    /// How these contacts are, for the people on screen: asked from their relays at most once a
+    /// minute each. `state` is `online`, `away`, `offline` or `recently` (unknown or hidden).
+    pub async fn contact_statuses(&self, roots_hex: Vec<String>) -> Res<Vec<StatusView>> {
+        use veasna_proto::mailbox::PersonState;
+        let node = self.node().await?;
+        let mut roots = Vec::with_capacity(roots_hex.len());
+        for r in &roots_hex {
+            roots.push(root_of(r)?);
+        }
+        Ok(node
+            .contact_statuses(&roots)
+            .await
+            .into_iter()
+            .map(|(root, s)| StatusView {
+                root_hex: hex::encode(root),
+                state: match s.state {
+                    PersonState::Online => "online",
+                    PersonState::Away => "away",
+                    PersonState::Offline => "offline",
+                    PersonState::Recently => "recently",
+                }
+                .into(),
+                last_seen_ms: i64::try_from(s.last_seen_ms).unwrap_or(0),
+            })
+            .collect())
+    }
+
+    /// Who may see your online status: `everybody`, `contacts` (default) or `nobody`. With
+    /// `nobody` you see nobody's either.
+    pub async fn status_visibility(&self) -> Res<String> {
+        use veasna_core::status::Visibility;
+        let node = self.node().await?;
+        let v = node.core().status_visibility().map_err(plain)?;
+        Ok(match v {
+            Visibility::Everybody => "everybody",
+            Visibility::Contacts => "contacts",
+            Visibility::Nobody => "nobody",
+        }
+        .into())
+    }
+
+    /// Sets who may see your online status; your relays learn it at once.
+    pub async fn set_status_visibility(&self, who: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().set_status_visibility(veasna_core::status::Visibility::parse(&who)).map_err(plain)?;
+        node.forget_statuses();
+        node.restart_mailboxes();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Profiles, badges and reputation (PROTOCOL §4.6, §2.6, §2.7)
 
     /// A contact's profile view, or your own with an empty `root_hex`.

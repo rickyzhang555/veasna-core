@@ -1827,6 +1827,45 @@ device can be removed without the others). Two own-device notes (§7), each alon
 - At most 32 entries are read from one note. Unlinking a relay on one device leaves the others
   linked.
 
+### 9.8 Online, away and last seen
+
+Relays whose mailbox features list `presence_beat` and `presence_status` (veasna-relay
+PROTOCOL.md, "Online status") show a contact as **online**, **away** or **last seen**, also when
+the person's device holds no session. Presence (§9.6) finds a path to dial; this only shows how
+someone is.
+
+```
+→ register {…, visibility: "public" | "contacts" | "none"}        (§9.2; empty keeps the last)
+→ beat {beat: {mailbox, device, state, seq, at_ms, sig}}           (in an own mailbox session)
+← beat_ok {results: ["ok" | "ignored" | "refused"]}
+      sig = Ed25519(device signing key, "veasna-presence-beat-v1\0" ‖ mailbox tag (32) ‖ device (32)
+                    ‖ state (1: active 1, away 2, offline 3) ‖ seq (8 BE) ‖ at_ms (8 BE))
+→ status {items: [{mailbox, at_ms, pass_pub, sig}] (≤ 64)}          (sig as a presence lookup, §9.6)
+← status_list {items: [{mailbox, state: online | away | offline | recently, last_seen_ms}]}
+```
+
+- **Beats.** In each own mailbox session on a relay that offers `presence_beat`, a device sends
+  `active` while the app is in use and `away` while it is in the background: at once when that
+  changes, else every 5 minutes (active) or 15 minutes (away). A relay counts an active beat
+  6 minutes and an away beat 32; a held session counts as online unless a beat says away. `seq`
+  only grows (Lite uses the time in ms, kept above its last `seq`): the highest wins.
+- **Goodbye.** When the app stops its network, it sends `offline` to each such relay in a short
+  session of its own (all at once, 2 s in all, then it stops anyway) and sends no beat for a
+  minute after it. The contact then sees "last seen just now" at once.
+- **Who sees it.** The setting *Last seen & online*: Everybody (`public`), My contacts
+  (`contacts`, the default: the asker signs with the pass we gave them, §9.1) or Nobody (`none`),
+  sent in every `register`. Reciprocity: with Nobody, the app asks nobody and shows everyone as
+  "last seen recently".
+- **Asking.** Only for people on screen, at most once a minute per person, from their relay
+  mailboxes (§9.3, at most 2); the better answer wins (online, away, offline with the later last
+  seen, recently). `recently` means unknown or hidden: the relay gives it for a mailbox it doesn't
+  know or a person who doesn't show us, so nobody learns whether a mailbox exists.
+- **Limits.** Relays take 4 beats a minute per device (`offline` always) and only from devices
+  that registered the mailbox there in the last 14 days; 120 status questions a minute per asker.
+  Nothing loops: beats go one way, and an answer never starts a question.
+
+Vector: `presence_beat`.
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra
