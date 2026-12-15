@@ -75,8 +75,11 @@ pub struct FileView {
     pub size: u64,
     /// On this phone: it can be opened, saved or shown.
     pub available: bool,
-    /// Sent in several parts by another app; Lite can't fetch it.
+    /// A file over 32 MiB, sent in parts (PROTOCOL §5.3).
     pub multi_part: bool,
+    /// Parts on this phone and in all (1 and 1 for a one-blob file), for progress.
+    pub parts_here: u32,
+    pub parts_total: u32,
 }
 
 /// A voice message's length and waveform (PROTOCOL §5.1).
@@ -179,6 +182,8 @@ impl From<veasna_core::Message> for MessageView {
                 size: f.size,
                 available: f.available,
                 multi_part: f.multi_part,
+                parts_here: f.parts_here,
+                parts_total: f.parts_total,
             }),
             voice: m.voice.map(|v| VoiceView { duration_ms: v.duration_ms, waveform: v.waveform }),
             listened: m.listened,

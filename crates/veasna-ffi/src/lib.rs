@@ -57,7 +57,7 @@ pub fn plain(e: veasna_core::Error) -> VeasnaError {
             "That picture can't be used. Pick a JPEG, PNG or WebP picture.".into()
         }
         E::Invalid(what) if what.contains("large") || what.contains("long") || what.contains("big") => {
-            "That is too big to send. Files can be up to 64 MB.".into()
+            "That is too big to send.".into()
         }
         E::Invalid(what) if what.contains("link") || what.contains("card") => {
             "That doesn't look like a Veasna contact link. Ask for a new one.".into()
