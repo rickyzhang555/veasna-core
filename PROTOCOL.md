@@ -780,13 +780,13 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | Field | Type | Carried by | Meaning |
 |---|---|---|---|
 | `text` | string | `message`, `edit` | The text, at most 4,096 characters (below) |
-| `reply_to_id` | i64 | `message` | The `random_id` being answered |
+| `reply_to_id` | i64 | `message` | The `random_id` of the message being answered, in the same conversation |
 | `sender_name` | string | `message` | Display name hint before a profile arrives |
 | `p2p_only` | bool | every 1:1 envelope | Always `true` in Lite |
 | `blob` | object | `message` | An attachment (§5) |
-| `edit_target_id` | string | `edit` | The envelope id being edited. Absent means a **note** (below). |
-| `delete_target_id` | string | `delete` | The envelope id to delete |
-| `reaction_target_id`, `reaction_emoji` | string | `reaction` | The message reacted to, and the emoji |
+| `edit_target_id` | string | `edit` | The `random_id` of the message being edited, as a decimal string (below). Absent means a **note** (below). |
+| `delete_target_id` | string | `delete` | The `random_id` of the message to delete, as a decimal string |
+| `reaction_target_id`, `reaction_emoji` | string | `reaction` | The `random_id` of the message reacted to, as a decimal string, and the emoji (empty takes it back) |
 | `read_up_to_ms` | i64 | note | "I read this chat up to this time" |
 | `profile` | §4.6 | note | Name and picture. Newest `updated_ms` wins. |
 | `contact_request`, `contact_accept` | §3.3 | note | |
@@ -798,6 +798,15 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 envelopes in order, as Nokor IM sends it: each part is cut at the last line break within 4,096
 characters, else the last space, else at a character, and the line break or space at the cut is
 dropped. `reply_to_id` goes on the first part only. Receivers show each part as it comes.
+
+**Naming a message.** Replies, edits, deletes and reactions name their message by its `random_id`
+(§4.1), which the author chose and every device of both people stores: `reply_to_id` as a number,
+the three `*_target_id` fields as the number written in decimal (`"-4611686018427387903"`), as Nokor
+IM sends them. A receiver looks the `random_id` up within the same conversation; for an edit or a
+delete, only among the sender's own messages. A target it doesn't have yet is ignored. Interop note:
+Lite builds before this change sent the envelope id (64 hex characters) in the `*_target_id` fields
+and their own local row id in `reply_to_id`; a receiver SHOULD still accept a target that isn't a
+decimal number as an envelope id. Apps never put a local id or an envelope id on the wire.
 | `honour_certs` | [cert hex] | note | Honour badges (§2.6) |
 | `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
 | `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
@@ -1951,6 +1960,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-15 | §4.5: replies, edits, deletes and reactions name their message by its `random_id` (the three `*_target_id` fields as a decimal string), as Nokor IM sends them; receivers still accept an envelope id in `*_target_id` from earlier Lite builds. Found in a live Lite ↔ Nokor IM test (issue #58). No new field. |
 | 2026-12-14 | §6.3: in the background a device sends no timed LAN or Quick Drop beacons and runs its round every 2 min, and beacons at once on coming back (battery). No wire change. |
 | 2026-12-14 | §5.2 (new): albums, worked out by every app from the messages it has (image or video, same sender, ≤ 60 s apart, no caption or reply after the first, ≤ 10 items), as in Nokor IM. No wire change. |
 | 2026-12-14 | §4.5: a text over 4,096 characters goes as several messages in order, cut at line breaks, as in Nokor IM; §11 row. §6.3: one LAN address per device, held 25 s (receiving only). §6.6.1: every Nearby beacon heard is answered by unicast, at most every 5 s per address, so devices that can't hear multicast (iOS without the entitlement) find each other. No new frame. |

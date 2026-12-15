@@ -60,13 +60,16 @@ fn add_accept_chat_edit_react_delete() {
     assert_eq!(got[0].text, "Hello Bob");
     assert!(!got[0].outgoing);
 
-    b.send_text(&a.root(), "Hi Alice", Some(got[0].random_id), T0 + 6).expect("reply");
+    // The apps name the answered message by its local id; the wire carries its random_id
+    // (PROTOCOL §4.5), and each side shows the quote by its own local id.
+    b.send_text(&a.root(), "Hi Alice", Some(got[0].id), T0 + 6).expect("reply");
+    assert_eq!(b.messages(&a.root(), 10).expect("m")[1].reply_to_id, Some(got[0].id));
     b.react(&a.root(), &got[0].env_id, "👍", T0 + 7).expect("react");
     carry(&mut b, &mut a, T0 + 8);
     let mine = a.messages(&b_root, 10).expect("m");
     assert_eq!(mine.len(), 2);
     assert_eq!(mine[0].reactions, vec![("👍".to_string(), hex::encode(b.root()))]);
-    assert_eq!(mine[1].reply_to_id, Some(mine[0].random_id));
+    assert_eq!(mine[1].reply_to_id, Some(mine[0].id));
 
     a.edit_text(&b_root, &m.env_id, "Hello, Bob!", T0 + 9).expect("edit");
     carry(&mut a, &mut b, T0 + 10);
