@@ -139,7 +139,8 @@ pub struct Message {
     pub deleted: bool,
     /// Reached at least one of the other side's devices.
     pub delivered: bool,
-    /// The other side read it (their `read_up_to_ms`, §4.5). Outgoing messages only.
+    /// The other side read it (their `read_up_to_ms`, §4.5). Outgoing messages only; for a file
+    /// message, only once it is also `delivered` (the whole file arrived).
     pub read: bool,
     /// `(emoji, sender root hex)`.
     pub reactions: Vec<(String, String)>,
@@ -1321,6 +1322,10 @@ impl Core {
 
     fn row_to_message(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         let body = Body::parse(&r.get::<_, String>(8)?);
+        let delivered: bool = r.get(9)?;
+        // `read` comes from the other side's read-up-to time, which covers a file message whose
+        // file never reached them; a file message shows read only once its file arrived (§4.5).
+        let read: bool = r.get::<_, bool>(10)? && (body.blob.is_none() || delivered);
         Ok(Message {
             id: r.get(0)?,
             env_id: r.get(1)?,
@@ -1334,8 +1339,8 @@ impl Core {
             },
             edited: r.get(6)?,
             deleted: r.get(7)?,
-            delivered: r.get(9)?,
-            read: r.get(10)?,
+            delivered,
+            read,
             reactions: Vec::new(),
             file: self.file_info(&body),
             voice: voice::voice_info(&body),

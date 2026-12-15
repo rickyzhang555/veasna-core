@@ -821,7 +821,7 @@ decimal number as an envelope id. Apps never put a local id or an envelope id on
 | `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
-| `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. A message with a file is reported only once the whole file is here (every part, §5.3), so a tick never claims a file that hasn't arrived. |
+| `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. A message with a file is reported only once the whole file is here (every part, §5.3), so a tick never claims a file that hasn't arrived. Likewise a read mark (`read_up_to_ms`) shows a file message read only once it was also reported delivered. |
 
 A **note** is an `edit` envelope with no `edit_target_id`. Notes carry control data that older
 apps can safely ignore.

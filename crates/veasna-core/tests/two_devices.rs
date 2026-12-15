@@ -596,6 +596,13 @@ fn a_file_in_a_mailbox_stays_queued_until_a_push_brings_it_and_then_settles() {
     let m = b.messages(&a.root(), 5).expect("m").pop().expect("file message");
     assert!(b.file_missing(&m.env_id));
 
+    // Bob reads the chat: the text shows read, the file message not while its file is away.
+    b.mark_read(&a.root(), T0 + 25).expect("read");
+    carry(&mut b, &mut a, T0 + 26);
+    let mine = a.messages(&b.root(), 10).expect("m");
+    assert!(mine.iter().any(|m| m.file.is_none() && m.read), "text read");
+    let f = mine.iter().find(|m| m.file.is_some()).expect("file message");
+    assert!(!f.read && !f.delivered, "no tick for an absent file: {f:?}");
     // Alice's next push repeats the envelope (a duplicate for Bob), whose `need` asks the file.
     let push = a.due(T0 + 3_600_000).expect("due")[0].envelopes.clone();
     assert!(matches!(b.receive(&push[0], T0 + 30).expect("again"), Event::Duplicate));
