@@ -631,3 +631,43 @@ fn the_same_file_sent_three_times_settles() {
     assert!(b.wanted_blobs(&envs).expect("need").is_empty());
     assert!(a.due(i64::MAX / 4).expect("due").is_empty());
 }
+
+#[test]
+fn a_big_file_streams_in_and_out_one_part_at_a_time() {
+    // An app seals a picked file part by part and saves a received one part by part (§5.3), so
+    // neither holds the whole file; forwarding reuses its blobs.
+    use veasna_core::files::{open_file, seal_file};
+    let (mut a, mut b) = friends();
+    let part = veasna_proto::blob::PART_PLAIN;
+    let plain: Vec<u8> = (0..(part + 777) as u32).map(|i| (i % 239) as u8).collect();
+    let mut seen = Vec::new();
+    let sealed = seal_file(
+        &mut std::io::Cursor::new(&plain),
+        plain.len() as u64,
+        |sha, data| a.store_own_blob(sha, data, T0 + 5),
+        |done, total| seen.push((done, total)),
+    )
+    .expect("seal");
+    assert_eq!(seen, vec![(part as u64, plain.len() as u64), (plain.len() as u64, plain.len() as u64)]);
+    // A reader that ends early is refused, and nothing is sent.
+    assert!(seal_file(&mut std::io::Cursor::new(&plain[..10]), 11, |_, _| Ok(()), |_, _| {}).is_err());
+    let sent = a.send_sealed_file(&b.root(), sealed, "video.mp4", "video/mp4", T0 + 10).expect("send");
+    assert_eq!(sent.file.as_ref().expect("f").parts_total, 2);
+
+    let envs = a.due(T0 + 11).expect("due")[0].envelopes.clone();
+    carry(&mut a, &mut b, T0 + 11);
+    carry_blobs(&a, &mut b, &envs, T0 + 12);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let plan = b.file_plan(m.id).expect("plan");
+    let mut out = Vec::new();
+    assert_eq!(open_file(&plan, |sha| b.blob(sha), &mut out).expect("open"), plain.len() as u64);
+    assert_eq!(out, plain);
+
+    // Bob forwards it back to Alice: same blobs, no new encryption.
+    let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
+    let f = fwd.file.expect("file");
+    assert_eq!(
+        (f.sha256_hex, f.size, f.available),
+        (sent.file.expect("f").sha256_hex, plain.len() as u64, true)
+    );
+}

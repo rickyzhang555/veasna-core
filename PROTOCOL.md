@@ -1148,6 +1148,9 @@ part i      = blob (§5) of plain[i·32 MiB .. (i+1)·32 MiB] under part_key(i),
   arrives (checked against its hash) at once, and asks only for parts it doesn't have yet (§6.2
   `need`), so a broken connection or a restart goes on from the parts already here. A part cut
   off half way is asked for again in full.
+- **Memory:** a sender can seal and a receiver open a file one part at a time, so neither has to
+  hold more than 32 MiB of it; Lite does (`veasna_core::files`). Forwarding a file reuses its
+  blobs and key.
 - **Same format as Nokor IM** (its protocol 79), so big files go both ways. Lite builds before this
   showed such a file as unavailable; small files are unchanged, so nothing changes for them.
 

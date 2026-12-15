@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Files stream: `files::seal_file` / `files::open_file` encrypt and open a file of any size a 32 MiB part at a time outside the engine lock (`Core::store_own_blob`, `Core::send_sealed_file`, `Core::file_plan`), so apps need no size cap. `Core::forward_file` forwards a file without encrypting it again. FFI: `send_file_stream` / `save_file_stream` with app-side `ByteSource` / `ByteSink`; the 64 MB cap on `send_file` is gone. The CLI's `file` and `save` stream too.
 - Files have no size limit any more: a file over 32 MiB goes in 32 MiB parts (PROTOCOL §5.3), the same format as Nokor IM, and a broken transfer goes on from the parts already here. Transfers give up only after 60 s without any bytes, not after 10 minutes in all, so big files finish on slow links.
 - A file sent to someone offline now arrives when they come back: its message stays queued for direct pushes after it went to their relay mailbox (§9.4). Before, they saw the message and never got the file.
 - The delivered and read ticks of a file message now mean the whole file arrived (§4.5); reading the chat no longer ticks a file that never came. `FileInfo` gains `parts_here` / `parts_total` for progress; `Core::file_missing`, `Core::ready_file_reports`.
