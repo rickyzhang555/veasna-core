@@ -421,6 +421,25 @@ fn mailbox_passes_and_registration() {
 }
 
 #[test]
+fn presence_beat() {
+    use veasna_proto::mailbox::{self, BeatState};
+    let v = v();
+    let a = party(&v, "alice");
+    let p = &v["presence_beat"];
+    let tag = h32(&p["mailbox"]);
+    assert_eq!(tag, veasna_proto::identity::mailbox_tag(&a.root.public()));
+    assert_eq!(hex::encode(a.dev.sign_public()), p["device"]);
+    let (seq, at) = (p["seq"].as_u64().expect("seq"), p["at_ms"].as_u64().expect("at_ms"));
+    assert_eq!(mailbox::beat_sig(&a.dev, &tag, BeatState::Active, seq, at).to_vec(), bytes(&p["sig_active"]));
+    assert_eq!(
+        mailbox::beat_sig(&a.dev, &tag, BeatState::Offline, seq, at).to_vec(),
+        bytes(&p["sig_offline"])
+    );
+    let f = mailbox::Frame::Beat { beat: mailbox::beat(&a.dev, &tag, BeatState::Active, seq, at) };
+    assert_eq!(mailbox::encode_frame(&f).expect("encodes"), bytes(&p["beat_frame"]));
+}
+
+#[test]
 fn presence_lookup_and_card_relays() {
     use veasna_proto::{card, mailbox};
     let v = v();

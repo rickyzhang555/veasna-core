@@ -96,6 +96,104 @@ pub fn presence_lookup_sig(seed: &[u8; 32], mailbox_tag: &[u8; 32], at_ms: u64) 
     SigningKey::from_bytes(seed).sign(&m).to_bytes()
 }
 
+/// Signature domain of an online-status beat (PROTOCOL §9.8).
+pub const BEAT_DOMAIN: &[u8] = b"veasna-presence-beat-v1\0";
+
+/// What a device says about itself in a beat (PROTOCOL §9.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeatState {
+    /// In use: counts 6 minutes on the relay.
+    Active,
+    /// Running but not in use (in the background): counts 32 minutes.
+    Away,
+    /// Closing: ends what the earlier beats said at once.
+    Offline,
+}
+
+impl BeatState {
+    /// The state byte a beat signature covers: active 1, away 2, offline 3.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Active => 1,
+            Self::Away => 2,
+            Self::Offline => 3,
+        }
+    }
+}
+
+/// One signed beat (PROTOCOL §9.8): fields in hex, as the relay reads them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beat {
+    pub mailbox: String,
+    pub device: String,
+    pub state: BeatState,
+    pub seq: u64,
+    pub at_ms: u64,
+    pub sig: String,
+}
+
+/// The device's signature on a beat: over the domain, the mailbox tag (32), the device key (32),
+/// the state byte, `seq` and `at_ms` (8 bytes big-endian each).
+pub fn beat_sig(
+    dev: &DeviceKeys,
+    mailbox_tag: &[u8; 32],
+    state: BeatState,
+    seq: u64,
+    at_ms: u64,
+) -> [u8; 64] {
+    let mut m = BEAT_DOMAIN.to_vec();
+    m.extend_from_slice(mailbox_tag);
+    m.extend_from_slice(&dev.sign_public());
+    m.push(state.byte());
+    m.extend_from_slice(&seq.to_be_bytes());
+    m.extend_from_slice(&at_ms.to_be_bytes());
+    dev.signing_key().sign(&m).to_bytes()
+}
+
+/// A signed beat ready to send.
+pub fn beat(dev: &DeviceKeys, mailbox_tag: &[u8; 32], state: BeatState, seq: u64, at_ms: u64) -> Beat {
+    Beat {
+        mailbox: hex::encode(mailbox_tag),
+        device: hex::encode(dev.sign_public()),
+        state,
+        seq,
+        at_ms,
+        sig: hex::encode(beat_sig(dev, mailbox_tag, state, seq, at_ms)),
+    }
+}
+
+/// One question in a `status` frame (PROTOCOL §9.8): signed with the pass the person gave us, as
+/// a presence `lookup` is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusAsk {
+    pub mailbox: String,
+    pub at_ms: u64,
+    pub pass_pub: String,
+    pub sig: String,
+}
+
+/// How a person is, by the relay (PROTOCOL §9.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonState {
+    Online,
+    Away,
+    Offline,
+    /// Hidden, unknown, or not for us to see.
+    Recently,
+}
+
+/// One answer in a `status_list` frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEntry {
+    pub mailbox: String,
+    pub state: PersonState,
+    /// When they were last online there (0 with `recently`).
+    #[serde(default)]
+    pub last_seen_ms: u64,
+}
+
 /// One device in a `seen` answer (PROTOCOL §9.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -193,6 +291,10 @@ pub enum Frame {
         sig: String,
         /// Public halves of the passes this mailbox takes mail under, hex.
         passes: Vec<String>,
+        /// Who may see this person's online status (§9.8): `public`, `contacts` or `none`.
+        /// Empty keeps what the relay has.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        visibility: String,
     },
     Registered {
         mailbox: String,
@@ -416,6 +518,23 @@ pub enum Frame {
         online: bool,
         #[serde(default)]
         ttl_ms: u64,
+    },
+    /// This device's online status (`presence_beat`, PROTOCOL §9.8).
+    Beat {
+        beat: Beat,
+    },
+    /// One result per beat: `ok`, `ignored` (over budget) or `refused`.
+    BeatOk {
+        #[serde(default)]
+        results: Vec<String>,
+    },
+    /// How these people are (`presence_status`, at most 64).
+    Status {
+        items: Vec<StatusAsk>,
+    },
+    StatusList {
+        #[serde(default)]
+        items: Vec<StatusEntry>,
     },
     /// Which devices of `mailbox` are online, asked with the pass its owner gave us.
     Lookup {

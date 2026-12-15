@@ -26,6 +26,7 @@ mod pqsig;
 pub mod quickdrop;
 pub mod relay_admin;
 pub mod relays;
+pub mod status;
 mod store;
 mod voice;
 pub use groups::{Group, GroupMember};

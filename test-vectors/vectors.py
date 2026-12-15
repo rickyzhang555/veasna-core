@@ -699,6 +699,18 @@ def main():
             "sig": ed_sign(hkdf(b"imcloud-contact-pass-v1", a_root, ed_pub(b_root)), b"imcloud-presence-lookup-v1\0" + mailbox(A) + be8(T0)).hex(),
             "card_v2_relays_hex": card_v2("Alice", a_cert, a_sign, T0 // 1000, "https://relay.example.org/", [], ["https://relay.example.org/", "https://relay2.example.org/"]).hex(),
         },
+        "presence_beat": {
+            "input": "alice's device beats active (1) then offline (3) on her mailbox; seq T0, at_ms T0; then bob asks her status with her pass (as presence_lookup)",
+            "mailbox": mailbox(A).hex(),
+            "device": ed_pub(a_sign).hex(),
+            "seq": T0,
+            "at_ms": T0,
+            "sig_active": ed_sign(a_sign, b"veasna-presence-beat-v1\0" + mailbox(A) + ed_pub(a_sign) + bytes([1]) + be8(T0) + be8(T0)).hex(),
+            "sig_offline": ed_sign(a_sign, b"veasna-presence-beat-v1\0" + mailbox(A) + ed_pub(a_sign) + bytes([3]) + be8(T0) + be8(T0)).hex(),
+            "beat_frame_note": "a mailbox frame: 4-byte big-endian length, then compact JSON (§9.2)",
+            "beat_frame": (lambda b: (len(b).to_bytes(4, "big") + b).hex())(json.dumps({"t": "beat", "beat": {"mailbox": mailbox(A).hex(), "device": ed_pub(a_sign).hex(), "state": "active", "seq": T0, "at_ms": T0,
+                "sig": ed_sign(a_sign, b"veasna-presence-beat-v1\0" + mailbox(A) + ed_pub(a_sign) + bytes([1]) + be8(T0) + be8(T0)).hex()}}, separators=(",", ":")).encode()),
+        },
         "groups": groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc),
         "frames": {
             "input": "compact JSON; the blob frame carries the empty-file blob above",

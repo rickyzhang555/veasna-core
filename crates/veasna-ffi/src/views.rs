@@ -320,6 +320,16 @@ pub struct ReputationView {
     pub witnesses: u32,
 }
 
+/// How a contact is (PROTOCOL §9.8).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StatusView {
+    pub root_hex: String,
+    /// `online`, `away`, `offline` or `recently` (unknown or hidden).
+    pub state: String,
+    /// When they were last online (ms), 0 when unknown.
+    pub last_seen_ms: i64,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PersonView {
     pub root_hex: String,

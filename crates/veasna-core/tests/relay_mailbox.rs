@@ -5,12 +5,13 @@
 //! ```
 //!
 //! (`GET /imcloud/v1/caps` on the relay shows its endpoint id.) Add `VEASNA_TEST_PRESENCE=1` when
-//! the relay offers `presence` (§9.6).
+//! the relay offers `presence` (§9.6), and `VEASNA_TEST_STATUS=1` when it offers `presence_beat` and
+//! `presence_status` (§9.8).
 
 use std::time::Duration;
 use veasna_core::net::{NetConfig, Node};
 use veasna_core::{Core, Event, Store};
-use veasna_proto::mailbox::MailboxAddr;
+use veasna_proto::mailbox::{MailboxAddr, PersonState};
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as i64
@@ -100,8 +101,28 @@ async fn mail_waits_on_the_relay_while_bob_is_offline() {
         assert!(a.locate(&b_root).await >= 1, "presence finds Bob's device");
     }
 
+    // §9.8: Bob's held session shows him online; his goodbye on shutdown shows him offline with
+    // a last seen, at once.
+    let status = std::env::var("VEASNA_TEST_STATUS").is_ok();
+    if status {
+        let st = a.contact_statuses(&[b_root]).await;
+        assert_eq!(st[0].1.state, PersonState::Online, "Bob online: {st:?}");
+        // The relay takes his signed offline beat (shutdown below says goodbye again).
+        assert_eq!(b.say_goodbye().await, 1, "the relay took Bob's goodbye");
+    }
     b.shutdown().await;
     drop(b);
+    if status {
+        a.forget_statuses();
+        let st = a.contact_statuses(&[b_root]).await;
+        assert_eq!(st[0].1.state, PersonState::Offline, "Bob offline after his goodbye: {st:?}");
+        assert!(st[0].1.last_seen_ms > 0, "with a last seen");
+        // Hiding her own status, Alice sees nobody's.
+        a.core().set_status_visibility(veasna_core::status::Visibility::Nobody).expect("set");
+        a.forget_statuses();
+        assert_eq!(a.contact_statuses(&[b_root]).await[0].1.state, PersonState::Recently);
+        a.core().set_status_visibility(veasna_core::status::Visibility::Contacts).expect("set");
+    }
     a.core().send_text(&b_root, "while you were away", None, now()).expect("send");
     a.kick();
     // The direct try fails, then the envelope goes to Bob's relay mailbox.

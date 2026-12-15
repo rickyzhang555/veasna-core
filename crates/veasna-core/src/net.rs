@@ -31,6 +31,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 const LOCATE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Ask presence for one contact at most this often (§9.6).
 const LOCATE_EVERY: Duration = Duration::from_secs(20);
+/// Ask a contact's status at most this often (§9.8).
+const STATUS_EVERY: Duration = Duration::from_secs(60);
+/// How long a status question or a goodbye may take.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const GOODBYE_BUDGET: Duration = Duration::from_secs(2);
+/// No beats this long after a goodbye.
+const GOODBYE_QUIET: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(30);
 /// The main round while the app is in the background.
 const TICK_BACKGROUND: Duration = Duration::from_secs(120);
@@ -84,6 +91,14 @@ pub struct Node {
     mail_up: Mutex<BTreeSet<String>>,
     /// Own mailbox relays that offer `presence` (§9.6): URL → (relay endpoint id, `presence_mesh`).
     presence: Mutex<HashMap<String, (PublicKey, bool)>>,
+    /// Own mailbox relays that take beats (`presence_beat`, §9.8): URL → relay endpoint id.
+    beat_relays: Mutex<HashMap<String, PublicKey>>,
+    /// What we last told each of them, and when.
+    beats_sent: Mutex<HashMap<String, (mailbox::BeatState, std::time::Instant)>>,
+    /// When we said goodbye (§9.8): no beats for a minute after it.
+    goodbye_at: Mutex<Option<std::time::Instant>>,
+    /// Contacts' status answers this run, and when we asked: at most once a minute each.
+    statuses: Mutex<HashMap<PublicKey, (std::time::Instant, crate::status::ContactStatus)>>,
     /// When we last asked presence for a contact, so we ask at most once every 20 s.
     located: Mutex<HashMap<PublicKey, std::time::Instant>>,
     /// When each device last said hello to us or answered ours (ms), this run.
@@ -276,6 +291,10 @@ impl Node {
             mail_wake: Notify::new(),
             mail_up: Mutex::new(BTreeSet::new()),
             presence: Mutex::new(HashMap::new()),
+            beat_relays: Mutex::new(HashMap::new()),
+            beats_sent: Mutex::new(HashMap::new()),
+            goodbye_at: Mutex::new(None),
+            statuses: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
             device_name: cfg.device_name,
@@ -376,8 +395,9 @@ impl Node {
         self.kick.notify_one();
     }
 
-    /// Stops the endpoint.
+    /// Says goodbye to the relays (offline at once, §9.8), then stops the endpoint.
     pub async fn shutdown(&self) {
+        self.say_goodbye().await;
         self.endpoint.close().await;
     }
 
@@ -1739,6 +1759,179 @@ impl Node {
         Err(last)
     }
 
+    /// What this device says about itself now: away in the background, else active.
+    fn beat_state(&self) -> mailbox::BeatState {
+        if self.in_background() { mailbox::BeatState::Away } else { mailbox::BeatState::Active }
+    }
+
+    /// Sends a beat in an own mailbox session when one is due (§9.8). The relay's `beat_ok`
+    /// comes back before the next `mail` and is skipped there.
+    async fn beat_in_session(&self, s: &mut RelaySessionV2, key: &str) -> NetResult<()> {
+        if self
+            .goodbye_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|t| t.elapsed() < GOODBYE_QUIET)
+        {
+            return Ok(());
+        }
+        let state = self.beat_state();
+        let last = self.beats_sent.lock().unwrap_or_else(|p| p.into_inner()).get(key).copied();
+        if !crate::status::beat_due(last, state) {
+            return Ok(());
+        }
+        let Ok(beat) = self.core().sign_beat(state, now_ms()) else { return Ok(()) };
+        s.write(&mailbox::Frame::Beat { beat }).await?;
+        // Noted even if the relay refuses it, so a relay that won't take beats isn't asked again
+        // before the interval.
+        self.beats_sent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_string(), (state, std::time::Instant::now()));
+        tracing::debug!("beat {state:?} to {key}");
+        Ok(())
+    }
+
+    /// The app is closing (or stopping its network): tells each relay that takes our beats that
+    /// we're offline now (§9.8), so contacts see "last seen just now" at once. All relays at once,
+    /// within 2 seconds; then no beats for a minute. Returns how many relays took it.
+    pub async fn say_goodbye(&self) -> usize {
+        *self.goodbye_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+        let relays: Vec<(String, PublicKey)> = self
+            .beat_relays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(u, id)| (u.clone(), *id))
+            .collect();
+        let jobs = relays.into_iter().map(|(url, id)| async move {
+            let relay = relay_url(&url)?;
+            let beat = self.core().sign_beat(mailbox::BeatState::Offline, now_ms()).ok()?;
+            let mut s =
+                self.relay_session_for(&relay, &id, mailbox::MAILBOX_VERSION, "presence_beat").await.ok()?;
+            s.write(&mailbox::Frame::Beat { beat }).await.ok()?;
+            let ok = loop {
+                match s.inner.read_within(GOODBYE_BUDGET).await {
+                    Ok(mailbox::Frame::BeatOk { results }) => {
+                        break results.first().is_some_and(|r| r == "ok");
+                    }
+                    Ok(mailbox::Frame::Pong { .. } | mailbox::Frame::Unknown) => continue,
+                    _ => break false,
+                }
+            };
+            s.close();
+            self.beats_sent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(url.clone(), (mailbox::BeatState::Offline, std::time::Instant::now()));
+            tracing::debug!("goodbye to {url}: {}", if ok { "ok" } else { "not taken" });
+            ok.then_some(())
+        });
+        // A device keeps at most 2 own mailboxes (§9.2): both at once.
+        let mut jobs: Vec<_> = jobs.collect();
+        let second = if jobs.len() > 1 { jobs.pop() } else { None };
+        let first = jobs.pop();
+        let both = async {
+            let (a, b) = tokio::join!(async { if let Some(f) = first { f.await } else { None } }, async {
+                if let Some(f) = second { f.await } else { None }
+            },);
+            usize::from(a.is_some()) + usize::from(b.is_some())
+        };
+        tokio::time::timeout(GOODBYE_BUDGET, both).await.unwrap_or(0)
+    }
+
+    /// How these contacts are (§9.8): asked from their relay mailboxes at most once a minute
+    /// each, at most 64 a frame; the best answer of two relays wins. When we hide our own status
+    /// we see everyone as "recently" and ask nobody.
+    pub async fn contact_statuses(
+        &self,
+        roots: &[PublicKey],
+    ) -> Vec<(PublicKey, crate::status::ContactStatus)> {
+        use crate::status::{ContactStatus, Visibility};
+        if self.core().status_visibility().unwrap_or_default() == Visibility::Nobody {
+            return roots.iter().map(|r| (*r, ContactStatus::RECENTLY)).collect();
+        }
+        // Who to ask, grouped by relay.
+        let mut by_relay: HashMap<(String, PublicKey), Vec<(PublicKey, mailbox::StatusAsk)>> = HashMap::new();
+        {
+            let cached = self.statuses.lock().unwrap_or_else(|p| p.into_inner());
+            let core = self.core();
+            for root in roots {
+                if cached.get(root).is_some_and(|(t, _)| t.elapsed() < STATUS_EVERY) {
+                    continue;
+                }
+                let Ok(Some((ask, places))) = core.status_ask(root, now_ms()) else { continue };
+                for m in places {
+                    let mut id = [0u8; 32];
+                    if hex::decode_to_slice(&m.endpoint_id_hex, &mut id).is_ok() {
+                        by_relay.entry((m.relay_url.clone(), id)).or_default().push((*root, ask.clone()));
+                    }
+                }
+            }
+        }
+        let mut fresh: HashMap<PublicKey, ContactStatus> = HashMap::new();
+        let mut asked: HashSet<PublicKey> = HashSet::new();
+        for ((url, id), asks) in by_relay {
+            let Some(relay) = relay_url(&url) else { continue };
+            for chunk in asks.chunks(64) {
+                asked.extend(chunk.iter().map(|(r, _)| *r));
+                let items: Vec<mailbox::StatusAsk> = chunk.iter().map(|(_, a)| a.clone()).collect();
+                let answer: NetResult<Vec<mailbox::StatusEntry>> = async {
+                    let mut s = self
+                        .relay_session_for(&relay, &id, mailbox::MAILBOX_VERSION, "presence_status")
+                        .await?;
+                    s.write(&mailbox::Frame::Status { items }).await?;
+                    let list = loop {
+                        match s.inner.read_within(STATUS_TIMEOUT).await? {
+                            mailbox::Frame::StatusList { items } => break items,
+                            mailbox::Frame::Pong { .. } | mailbox::Frame::Unknown => continue,
+                            mailbox::Frame::Error { code, .. } => return Err(NetError::Refused(code)),
+                            _ => return Err(NetError::Protocol("expected status_list".into())),
+                        }
+                    };
+                    s.close();
+                    Ok(list)
+                }
+                .await;
+                match answer {
+                    Ok(list) => {
+                        for e in list {
+                            let Some((root, _)) = chunk.iter().find(|(_, a)| a.mailbox == e.mailbox) else {
+                                continue;
+                            };
+                            let st = ContactStatus { state: e.state, last_seen_ms: e.last_seen_ms };
+                            let best = fresh.get(root).map_or(st, |b| b.best(st));
+                            fresh.insert(*root, best);
+                        }
+                    }
+                    Err(e) => tracing::debug!("status at {url}: {e}"),
+                }
+            }
+        }
+        let mut cached = self.statuses.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        for root in asked {
+            let st = fresh.get(&root).copied().unwrap_or(ContactStatus::RECENTLY);
+            cached.insert(root, (now, st));
+        }
+        roots
+            .iter()
+            .map(|r| (*r, cached.get(r).map(|(_, s)| *s).unwrap_or(ContactStatus::RECENTLY)))
+            .collect()
+    }
+
+    /// Starts the own mailbox sessions again, so the relays get a new registration (passes,
+    /// status visibility) at once.
+    pub fn restart_mailboxes(&self) {
+        self.mail_wake.notify_waiters();
+    }
+
+    /// Forgets the status answers this run, so the next [`Node::contact_statuses`] asks again
+    /// (pull to refresh, tests).
+    pub fn forget_statuses(&self) {
+        self.statuses.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
     /// Asks where a contact's devices are online (§9.6) and adds what it hears as dial paths:
     /// the own home relay first when it offers `presence_mesh`, then the contact's own relay
     /// mailboxes. Returns how many devices were found. At most once every 20 s per contact.
@@ -1848,8 +2041,14 @@ impl Node {
             (hex::encode(c.cert().to_bytes()), hex::encode(c.register_sig(relay_id, &s.challenge)))
         };
         let mut passes = self.core().own_passes().unwrap_or_default();
-        s.write(&mailbox::Frame::Register { cert: cert.clone(), sig: sig.clone(), passes: passes.clone() })
-            .await?;
+        let mut visibility = self.core().status_visibility().unwrap_or_default();
+        s.write(&mailbox::Frame::Register {
+            cert: cert.clone(),
+            sig: sig.clone(),
+            passes: passes.clone(),
+            visibility: visibility.wire().to_string(),
+        })
+        .await?;
         let tag = match s.read().await? {
             mailbox::Frame::Registered { mailbox, .. } => mailbox,
             mailbox::Frame::Error { code, message } => {
@@ -1862,6 +2061,15 @@ impl Node {
         // §9.6: say we are online here, and through which relay to dial us.
         let presence = s.features.iter().any(|f| f == "presence");
         let mesh = s.features.iter().any(|f| f == "presence_mesh");
+        let beats = s.features.iter().any(|f| f == "presence_beat");
+        {
+            let mut b = self.beat_relays.lock().unwrap_or_else(|p| p.into_inner());
+            if beats {
+                b.insert(url.to_string(), *relay_id);
+            } else {
+                b.remove(url.as_str());
+            }
+        }
         let mut announced: Option<String> = None;
         {
             let mut p = self.presence.lock().unwrap_or_else(|p| p.into_inner());
@@ -1877,12 +2085,18 @@ impl Node {
         loop {
             // New contacts: register again so their passes count (same session, same challenge).
             let now_passes = self.core().own_passes().unwrap_or_default();
-            if now_passes != passes || registered_at.elapsed() > Duration::from_secs(86_400) {
+            let now_visibility = self.core().status_visibility().unwrap_or_default();
+            if now_passes != passes
+                || now_visibility != visibility
+                || registered_at.elapsed() > Duration::from_secs(86_400)
+            {
                 passes = now_passes;
+                visibility = now_visibility;
                 s.write(&mailbox::Frame::Register {
                     cert: cert.clone(),
                     sig: sig.clone(),
                     passes: passes.clone(),
+                    visibility: visibility.wire().to_string(),
                 })
                 .await?;
                 if !matches!(s.read().await?, mailbox::Frame::Registered { .. }) {
@@ -1900,6 +2114,10 @@ impl Node {
                     .await?;
                     announced = Some(home);
                 }
+            }
+            // §9.8: active or away, at once on a change, else every 5 / 15 minutes.
+            if beats {
+                self.beat_in_session(&mut s, &key).await?;
             }
             let since = self.core().mail_seq(&key).unwrap_or(0);
             let frame = if ack.is_empty() {
@@ -1926,6 +2144,7 @@ impl Node {
                     // A late answer to something else (another feature): skip it.
                     mailbox::Frame::Pong { .. }
                     | mailbox::Frame::Announced { .. }
+                    | mailbox::Frame::BeatOk { .. }
                     | mailbox::Frame::Unknown => continue,
                     // An `announce` the relay didn't take must not end the session.
                     mailbox::Frame::Error { code, .. } if code == "unknown" => continue,
@@ -2538,7 +2757,7 @@ impl Node {
                     c.own_passes().unwrap_or_default(),
                 )
             };
-            s.write(&mailbox::Frame::Register { cert, sig, passes }).await?;
+            s.write(&mailbox::Frame::Register { cert, sig, passes, visibility: String::new() }).await?;
             match s.read().await? {
                 mailbox::Frame::Registered { .. } => return Ok(s),
                 mailbox::Frame::Error { code, message } => {
