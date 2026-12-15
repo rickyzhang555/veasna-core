@@ -465,7 +465,11 @@ fn a_request_sent_offline_goes_again_once_we_can_be_reached_and_settles() {
     for _ in 0..6 {
         let n = a.resend_requests(t).expect("resend") + b.resend_requests(t).expect("resend");
         let moved = carry(&mut a, &mut b, t + 1).len() + carry(&mut b, &mut a, t + 2).len();
-        if n == 0 && moved == 0 && a.due(t + 3).expect("due").is_empty() && b.due(t + 3).expect("due").is_empty() {
+        if n == 0
+            && moved == 0
+            && a.due(t + 3).expect("due").is_empty()
+            && b.due(t + 3).expect("due").is_empty()
+        {
             quiet = true;
             break;
         }
