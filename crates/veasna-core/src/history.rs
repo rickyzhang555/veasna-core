@@ -152,7 +152,12 @@ impl Core {
         };
         let mut out: Vec<BlobWant> = Vec::new();
         for body in rows {
-            let Some(b) = Body::parse(&body).blob else { continue };
+            let body = Body::parse(&body);
+            // Own devices hand over one-blob files only; a file in parts comes from its sender.
+            if crate::file_parts(&body).is_none_or(|p| p.len() != 1) {
+                continue;
+            }
+            let Some(b) = body.blob else { continue };
             if self.has_blob(&b.sha256_hex) || out.iter().any(|w| w.sha256_hex == b.sha256_hex) {
                 continue;
             }

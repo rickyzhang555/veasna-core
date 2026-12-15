@@ -20,7 +20,7 @@ pub const MAX_BLOB_FRAME: usize = MAX_DIRECT_BLOB + 64;
 /// Envelopes in one `push`.
 pub const MAX_PUSH_ENVELOPES: usize = 500;
 /// Blobs a Lite receiver asks for in one `need`.
-pub const MAX_NEED_BLOBS: usize = 64;
+pub const MAX_NEED_BLOBS: usize = 4096;
 /// Blobs asked for in one `fetch_blobs`.
 pub const MAX_FETCH_BLOBS: usize = 32;
 /// Addresses in one `hint`.

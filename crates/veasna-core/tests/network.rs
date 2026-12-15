@@ -160,6 +160,42 @@ async fn a_file_crosses_with_need_and_blob_frames() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_over_32_mib_crosses_in_parts_and_ticks_once_whole() {
+    // PROTOCOL §5.3: three parts in one push; the delivered tick comes only with the whole file.
+    let (a, b) = (node("Alice").await, node("Bob").await);
+    link_up(&a, &b);
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    let link = b.core().card_link("", &[], now()).expect("link");
+    let b_root = a.core().add_contact(&link, "", now()).expect("add");
+    a.kick();
+    assert!(matches!(next(&mut b_rx).await, Event::ContactRequest { .. }));
+    let a_root = a.core().root();
+    b.core().accept_contact(&a_root, now()).expect("accept");
+    b.kick();
+    assert!(matches!(next(&mut a_rx).await, Event::ContactAccepted { .. }));
+
+    let size = 2 * veasna_proto::blob::PART_PLAIN + 12_345;
+    let plain: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(13) % 241) as u8).collect();
+    let sent = a.core().send_file(&b_root, &plain, "fonts.zip", "application/zip", now()).expect("send");
+    a.kick();
+    assert!(matches!(next_shown(&mut b_rx).await, Event::MessageAdded { .. }));
+    let Event::FileReady { message_id, .. } = next_shown(&mut b_rx).await else { panic!("file") };
+    assert_eq!(&b.core().file_bytes(message_id).expect("open")[..], &plain[..]);
+    let mut ticked = false;
+    for _ in 0..200 {
+        if a.core().message(sent.id).expect("m").expect("m").delivered {
+            ticked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ticked, "delivered once whole");
+    assert!(a.core().due(now() + 36_000_000).expect("due").is_empty(), "settled");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lan_beacon_finds_a_contact() {
     // Two nodes that only know each other's keys: the beacon supplies the address.
     let mk = |name: &'static str| async move {

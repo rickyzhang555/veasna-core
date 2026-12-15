@@ -185,10 +185,15 @@ pub struct FileInfo {
     /// Size of the file itself (not of its encrypted blob).
     pub size: u64,
     pub sha256_hex: String,
-    /// The encrypted blob is on this device, so [`Core::file_bytes`] can open it.
+    /// Every encrypted blob of the file is on this device, so [`Core::file_bytes`] can open it.
     pub available: bool,
-    /// Sent in several parts by another app; Lite v0.1 can't fetch it (PROTOCOL §5).
+    /// A file over 32 MiB, sent in parts (PROTOCOL §5.3).
     pub multi_part: bool,
+    /// Parts on this device and parts in all (1 and 1 for a one-blob file), for progress.
+    #[serde(default)]
+    pub parts_here: u32,
+    #[serde(default)]
+    pub parts_total: u32,
 }
 
 /// What an incoming envelope changed, for the UI.
@@ -1366,14 +1371,17 @@ impl Core {
 
     fn file_info(&self, body: &Body) -> Option<FileInfo> {
         let b = body.blob.as_ref()?;
-        let multi_part = body.parts.as_ref().is_some_and(|p| !p.is_empty());
+        let parts = file_parts(body).unwrap_or_default();
+        let here = parts.iter().filter(|s| self.has_blob(s)).count();
         Some(FileInfo {
             file_name: b.file_name.clone(),
             mime_type: b.mime_type.clone(),
             size: b.size,
             sha256_hex: b.sha256_hex.to_ascii_lowercase(),
-            available: !multi_part && self.has_blob(&b.sha256_hex),
-            multi_part,
+            available: !parts.is_empty() && here == parts.len(),
+            multi_part: parts.len() > 1,
+            parts_here: here as u32,
+            parts_total: parts.len() as u32,
         })
     }
 
@@ -1465,8 +1473,9 @@ impl Core {
     // -----------------------------------------------------------------------------------------
     // Files (PROTOCOL §5)
 
-    /// Sends a file: encrypts it into one blob, keeps the blob to hand out when the other side's
-    /// devices ask for it (`need`, §6.2), and sends a message that points at it.
+    /// Sends a file: encrypts it into one blob, or 32 MiB parts for a bigger file (§5.3), keeps the
+    /// blobs to hand out when the other side's devices ask for them (`need`, §6.2), and sends a
+    /// message that points at them. There is no size limit below 4096 parts (128 GiB).
     pub fn send_file(
         &mut self,
         to: &PublicKey,
@@ -1489,13 +1498,27 @@ impl Core {
         now_ms: i64,
     ) -> Result<Message> {
         self.require_approved(to)?;
-        if blob::blob_len(plain.len() as u64) > blob::MAX_BLOB as u64 {
-            return Err(Error::Invalid("file is too big (one blob holds at most 64 MiB)"));
+        if plain.len() as u64 > blob::PART_PLAIN as u64 * blob::MAX_PARTS as u64 {
+            return Err(Error::Invalid("file is too big (at most 128 GiB)"));
         }
         let key = blob::new_file_key();
-        let data = blob::encrypt(plain, &key)?;
-        let sha = hex::encode(blob::address(&data));
-        self.put_blob(&sha, &data, now_ms)?;
+        let mut shas: Vec<String> = Vec::new();
+        if plain.len() <= blob::PART_PLAIN {
+            let data = blob::encrypt(plain, &key)?;
+            let sha = hex::encode(blob::address(&data));
+            self.put_blob(&sha, &data, now_ms)?;
+            shas.push(sha);
+        } else {
+            for (i, chunk) in plain.chunks(blob::PART_PLAIN).enumerate() {
+                let part_key = blob::part_key(&key, i as u32);
+                let data = blob::encrypt(chunk, &part_key)?;
+                let sha = hex::encode(blob::address(&data));
+                self.put_blob(&sha, &data, now_ms)?;
+                shas.push(sha);
+            }
+        }
+        let sha = shas.remove(0);
+        let parts = if shas.is_empty() { None } else { Some(shas) };
         let mut body = Body::text("", Some(&self.name));
         body.text = None;
         body.blob = Some(BlobRef {
@@ -1508,6 +1531,7 @@ impl Core {
             },
             file_name: clean_file_name(file_name),
             file_key_hex: hex::encode(&key[..]),
+            parts,
         });
         body.voice_note = voice;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
@@ -1522,11 +1546,30 @@ impl Core {
             .query_row("SELECT body FROM messages WHERE id = ?1", params![message_id], |r| r.get(0))
             .optional()?
             .ok_or(Error::Invalid("no such message"))?;
-        let b = Body::parse(&body).blob.ok_or(Error::Invalid("that message has no file"))?;
-        let data = self.blob(&b.sha256_hex)?.ok_or(Error::Invalid("the file has not arrived yet"))?;
+        let body = Body::parse(&body);
+        let b = body.blob.as_ref().ok_or(Error::Invalid("that message has no file"))?;
+        let parts = file_parts(&body).ok_or(Error::Invalid("the file's parts are not valid"))?;
         let mut key = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(&b.file_key_hex, &mut key[..]).map_err(|_| Error::Invalid("bad file key"))?;
-        Ok(blob::decrypt(&data, &key)?)
+        if parts.len() == 1 {
+            let data = self.blob(&parts[0])?.ok_or(Error::Invalid("the file has not arrived yet"))?;
+            return Ok(blob::decrypt(&data, &key)?);
+        }
+        // A file in parts (§5.3): every part, each under its own key, adding up to `size`.
+        let mut out = Zeroizing::new(Vec::with_capacity(b.size.min(1 << 32) as usize));
+        let last = parts.len() - 1;
+        for (i, sha) in parts.iter().enumerate() {
+            let data = self.blob(sha)?.ok_or(Error::Invalid("the file has not arrived yet"))?;
+            let plain = blob::decrypt(&data, &blob::part_key(&key, i as u32))?;
+            if (i < last && plain.len() != blob::PART_PLAIN) || (i == last && plain.is_empty()) {
+                return Err(Error::Invalid("a part of the file has the wrong size"));
+            }
+            out.extend_from_slice(&plain);
+        }
+        if out.len() as u64 != b.size {
+            return Err(Error::Invalid("the file has the wrong size"));
+        }
+        Ok(out)
     }
 
     /// The blobs that these envelopes' messages point at and this device holds: what a dialer may
@@ -1534,11 +1577,10 @@ impl Core {
     pub fn blobs_of(&self, envelopes: &[Envelope]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for e in envelopes {
-            if let Some(sha) = self.blob_ref_of(&e.id)?
-                && self.has_blob(&sha)
-                && !out.contains(&sha)
-            {
-                out.push(sha);
+            for sha in self.blob_refs_of(&e.id)? {
+                if self.has_blob(&sha) && !out.contains(&sha) {
+                    out.push(sha);
+                }
             }
         }
         Ok(out)
@@ -1548,50 +1590,103 @@ impl Core {
     /// are not here yet, at most [`veasna_proto::frames::MAX_NEED_BLOBS`].
     pub fn wanted_blobs(&self, envelopes: &[Envelope]) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        for e in envelopes {
-            if out.len() >= veasna_proto::frames::MAX_NEED_BLOBS {
-                break;
-            }
-            if let Some(sha) = self.blob_ref_of(&e.id)?
-                && !self.has_blob(&sha)
-                && !out.contains(&sha)
-            {
-                out.push(sha);
+        'all: for e in envelopes {
+            for sha in self.blob_refs_of(&e.id)? {
+                if out.len() >= veasna_proto::frames::MAX_NEED_BLOBS {
+                    break 'all;
+                }
+                if !self.has_blob(&sha) && !out.contains(&sha) {
+                    out.push(sha);
+                }
             }
         }
         Ok(out)
     }
 
-    /// Keeps a blob that arrived, if a stored message points at it and its bytes hash to it.
-    /// Returns the messages (with their contact) that can now open their file.
+    /// Keeps a blob that arrived (a whole file or one part of one, §5.3), if a stored message
+    /// points at it and its bytes hash to it. Returns the messages (with their contact) whose file
+    /// is now whole, so they can open it; a part that leaves the file incomplete returns none.
     pub fn store_blob(&mut self, sha256_hex: &str, data: &[u8], now_ms: i64) -> Result<Vec<Event>> {
         let sha = sha256_hex.to_ascii_lowercase();
         if data.len() > blob::MAX_BLOB || hex::encode(blob::address(data)) != sha {
             return Err(Error::Invalid("blob does not match its address"));
         }
-        let mut st = self.store.db.prepare("SELECT id, conv, body FROM messages WHERE deleted = 0")?;
-        let rows: Vec<(i64, Vec<u8>, String)> =
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|r| r.ok()).collect();
+        let mut st = self.store.db.prepare(
+            "SELECT id, conv, body FROM messages WHERE deleted = 0 AND instr(lower(body), ?1) > 0",
+        )?;
+        let rows: Vec<(i64, Vec<u8>, String)> = st
+            .query_map(params![sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
         drop(st);
-        let mut events = Vec::new();
+        let mut files: Vec<(i64, PublicKey, Vec<String>)> = Vec::new();
         for (id, conv, body) in rows {
-            let Some(b) = Body::parse(&body).blob else { continue };
-            if !b.sha256_hex.eq_ignore_ascii_case(&sha) {
+            let Some(parts) = file_parts(&Body::parse(&body)) else { continue };
+            if !parts.contains(&sha) {
                 continue;
             }
-            let conv = key32(&conv)?;
-            if let Some(peer) = self.peer_of_conv(&conv)? {
-                events.push(Event::FileReady { contact_hex: hex::encode(peer), message_id: id });
+            if let Some(peer) = self.peer_of_conv(&key32(&conv)?)? {
+                files.push((id, peer, parts));
             }
         }
-        for root in self.avatar_owners(&sha)? {
-            events.push(Event::ProfileChanged { root_hex: hex::encode(root) });
-        }
-        if events.is_empty() {
+        let avatars = self.avatar_owners(&sha)?;
+        if files.is_empty() && avatars.is_empty() {
             return Err(Error::Invalid("no message points at that blob"));
         }
         self.put_blob(&sha, data, now_ms)?;
+        let mut events = Vec::new();
+        for (id, peer, parts) in files {
+            if parts.iter().all(|s| self.has_blob(s)) {
+                events.push(Event::FileReady { contact_hex: hex::encode(peer), message_id: id });
+            }
+        }
+        for root in avatars {
+            events.push(Event::ProfileChanged { root_hex: hex::encode(root) });
+        }
         Ok(events)
+    }
+
+    /// True when this stored message carries a file that is not whole on this device yet: its
+    /// delivery report waits for the file (§4.5).
+    pub fn file_missing(&self, env_id: &str) -> bool {
+        let body: Option<String> = self
+            .store
+            .db
+            .query_row("SELECT body FROM messages WHERE env_id = ?1 AND deleted = 0", params![env_id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten();
+        body.and_then(|b| file_parts(&Body::parse(&b))).is_some_and(|p| p.iter().any(|s| !self.has_blob(s)))
+    }
+
+    /// Delivery report items (sender → `(env_id, random_id)`) for contacts' messages whose file
+    /// just became whole (`FileReady`, §4.5).
+    pub fn ready_file_reports(&self, events: &[Event]) -> Vec<(PublicKey, (String, i64))> {
+        let me = self.root();
+        let mut out = Vec::new();
+        for ev in events {
+            let Event::FileReady { message_id, .. } = ev else { continue };
+            let row: Option<(String, i64, Vec<u8>, bool)> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT env_id, random_id, sender_root, outgoing FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((env_id, rid, sender, false)) = row
+                && let Ok(sender) = key32(&sender)
+                && sender != me
+            {
+                out.push((sender, (env_id, rid)));
+            }
+        }
+        out
     }
 
     fn put_blob(&self, sha: &str, data: &[u8], now_ms: i64) -> Result<()> {
@@ -1629,8 +1724,8 @@ impl Core {
             .is_some()
     }
 
-    /// The single-blob file a stored message points at (multi-part files are skipped).
-    fn blob_ref_of(&self, env_id: &str) -> Result<Option<String>> {
+    /// The blobs of the file a stored message points at, part 0 first (§5.3); empty for none.
+    fn blob_refs_of(&self, env_id: &str) -> Result<Vec<String>> {
         let body: Option<String> = self
             .store
             .db
@@ -1638,18 +1733,10 @@ impl Core {
                 r.get(0)
             })
             .optional()?;
-        if body.is_none() {
-            return Ok(self.avatar_of_env(env_id)?.filter(|s| s.len() == 64));
+        match body {
+            None => Ok(self.avatar_of_env(env_id)?.filter(|s| is_sha_hex(s)).into_iter().collect()),
+            Some(b) => Ok(file_parts(&Body::parse(&b)).unwrap_or_default()),
         }
-        Ok(body
-            .map(|b| Body::parse(&b))
-            .and_then(|b| {
-                if b.parts.as_ref().is_some_and(|p| !p.is_empty()) {
-                    return None;
-                }
-                b.blob.map(|r| r.sha256_hex.to_ascii_lowercase())
-            })
-            .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1768,7 +1855,8 @@ impl Core {
         let me = self.root();
         let mut st = self.store.db.prepare(
             "SELECT DISTINCT o.root, e.json FROM outbox o JOIN envelopes e ON e.env_id = o.env_id
-             WHERE o.attempts > 0 AND o.next_at_ms <= ?1 + 3600000 ORDER BY o.root, e.hlc_ms",
+             WHERE o.attempts > 0 AND o.mailed = 0 AND o.next_at_ms <= ?1 + 3600000
+             ORDER BY o.root, e.hlc_ms",
         )?;
         let rows: Vec<(Vec<u8>, String)> =
             st.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
@@ -1801,10 +1889,24 @@ impl Core {
     }
 
     /// These envelopes wait in the contact's relay mailbox now: stop trying its devices directly.
+    /// Relays never hold files, so a message whose file we hold stays queued for direct pushes
+    /// (never mailed again) until a push of it is acked, which brings the file across (§9.4).
     pub fn mailboxed(&mut self, root: &PublicKey, env_ids: &[String]) -> Result<()> {
-        let tx = self.store.db.unchecked_transaction()?;
+        let mut with_file = Vec::new();
         for id in env_ids {
-            tx.execute("DELETE FROM outbox WHERE env_id = ?1 AND root = ?2", params![id, &root[..]])?;
+            let blobs = self.blob_refs_of(id)?;
+            with_file.push(!blobs.is_empty() && blobs.iter().any(|s| self.has_blob(s)));
+        }
+        let tx = self.store.db.unchecked_transaction()?;
+        for (id, file) in env_ids.iter().zip(with_file) {
+            if file {
+                tx.execute(
+                    "UPDATE outbox SET mailed = 1 WHERE env_id = ?1 AND root = ?2",
+                    params![id, &root[..]],
+                )?;
+            } else {
+                tx.execute("DELETE FROM outbox WHERE env_id = ?1 AND root = ?2", params![id, &root[..]])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1931,7 +2033,8 @@ impl Core {
         for id in env_ids {
             tx.execute(
                 "UPDATE outbox SET attempts = attempts + 1,
-                 next_at_ms = ?3 + min(3600000, 5000 * (1 << min(attempts, 10)))
+                 next_at_ms = ?3 + min(CASE WHEN mailed = 1 THEN 600000 ELSE 3600000 END,
+                                       5000 * (1 << min(attempts, 10)))
                  WHERE env_id = ?1 AND device_sign = ?2",
                 params![id, &device_sign[..], now_ms],
             )?;
@@ -2015,6 +2118,24 @@ pub fn clean_file_name(name: &str) -> String {
     }
     let out = out.trim().trim_start_matches('.').to_string();
     if out.is_empty() { "file".into() } else { out }
+}
+
+fn is_sha_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The blobs of a message's file, part 0 first (PROTOCOL §5.3): `blob.sha256_hex`, then
+/// `blob.parts` (or the top-level `parts` earlier notes of the format used). `None` for no file or
+/// a malformed list.
+pub(crate) fn file_parts(body: &Body) -> Option<Vec<String>> {
+    let b = body.blob.as_ref()?;
+    let rest = b.parts.as_ref().filter(|p| !p.is_empty()).or(body.parts.as_ref());
+    let mut out = vec![b.sha256_hex.to_ascii_lowercase()];
+    out.extend(rest.into_iter().flatten().map(|s| s.to_ascii_lowercase()));
+    if out.len() > blob::MAX_PARTS || !out.iter().all(|s| is_sha_hex(s)) {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

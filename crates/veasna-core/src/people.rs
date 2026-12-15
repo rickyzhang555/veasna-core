@@ -218,6 +218,7 @@ impl Core {
                     _ => "jpg",
                 };
                 Some(BlobRef {
+                    parts: None,
                     sha256_hex: sha,
                     size: bytes.len() as u64,
                     mime_type,

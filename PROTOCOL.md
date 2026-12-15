@@ -1769,7 +1769,9 @@ in a mailbox again), until one of the contact's devices `ack`s a push of it, whi
 after it took every blob it asked for (§6.2). Each such push repeats the envelope, which the
 receiver already holds (a duplicate); its `need` then asks for the file's missing blobs. So the
 file follows its message as soon as both devices are online, for as long as the sender keeps
-outgoing envelopes (30 days). Text-only envelopes stop at the mailbox, as before.
+outgoing envelopes (30 days). Lite tries such a message at least every 10 minutes (instead of every
+hour), at once when the receiver's device shows up. Text-only envelopes stop at the mailbox, as
+before.
 
 ### 9.5 How long mail waits
 
