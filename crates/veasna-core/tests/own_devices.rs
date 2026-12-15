@@ -379,3 +379,74 @@ fn relay_admin_access_reaches_the_other_own_device() {
     carry(&mut a1, &mut a2, T0 + 116);
     assert!(a2.relay_admin_inbox(T0 + 117).expect("inbox").is_empty());
 }
+
+#[test]
+fn the_delivered_tick_reaches_every_own_device() {
+    // Alice writes from her laptop; Bob's device reports it delivered. Her phone, which only has
+    // the copy, shows the tick too, and nothing bounces back and forth after it.
+    let mut a1 = Core::create(store(), "Alice", T0).expect("a1");
+    let mut bob = Core::create(store(), "Bob", T0).expect("bob");
+    friends(&mut a1, &mut bob, T0);
+    let mut a2 = Core::restore(store(), &a1.phrase(), "Alice", T0 + 100).expect("a2");
+    a2.announce_self(T0 + 101).expect("announce");
+    carry(&mut a2, &mut a1, T0 + 102);
+    a1.sync_contacts(T0 + 103).expect("sync");
+    carry(&mut a1, &mut a2, T0 + 104);
+    a2.announce_self(T0 + 7 * 3_600_000).expect("tell bob");
+    carry(&mut a2, &mut bob, T0 + 7 * 3_600_000 + 1);
+    let t = T0 + 7 * 3_600_000 + 10;
+
+    a2.send_text(&bob.root(), "from my laptop", None, t).expect("send");
+    let to_bob: Vec<_> = a2.due(t + 1).expect("due").into_iter().filter(|o| o.root == bob.root()).collect();
+    let env = to_bob[0].envelopes[0].clone();
+    assert!(matches!(bob.receive(&env, t + 2).expect("rx"), Event::MessageAdded { .. }));
+    carry(&mut a2, &mut a1, t + 3);
+    let copy = a1.messages(&bob.root(), 10).expect("m");
+    let copy = copy.iter().find(|m| m.text == "from my laptop").expect("copy on the phone");
+    assert!(copy.outgoing && !copy.delivered);
+
+    // Clear what is still queued, so the loop check below sees only what the report causes.
+    for c in [&mut a1, &mut a2] {
+        for o in c.due(t + 3).expect("due") {
+            let ids: Vec<String> = o.envelopes.iter().map(|e| e.id.clone()).collect();
+            c.delivered(&o.device_sign_pub, &ids).expect("ack");
+        }
+        let ids: Vec<String> = c.own_mail_due().expect("own").iter().map(|e| e.id.clone()).collect();
+        c.own_mailed(&ids, t + 3).expect("mailed");
+    }
+
+    // Bob's device reports it (as it does after a push or a mailbox fetch).
+    bob.report_delivered(&a1.root(), &[(env.id.clone(), env.random_id)], "direct P2P", "Bob's phone", t + 4)
+        .expect("report");
+    let mut to_a1 = Vec::new();
+    let mut to_a2 = Vec::new();
+    for o in bob.due(t + 5).expect("due") {
+        if o.device_sign_pub == a1.cert().device_sign_pub {
+            to_a1.extend(o.envelopes);
+        } else if o.device_sign_pub == a2.cert().device_sign_pub {
+            to_a2.extend(o.envelopes);
+        }
+    }
+    assert!(!to_a1.is_empty(), "the report goes to the phone too");
+    assert!(!to_a2.is_empty(), "and to the laptop that wrote it");
+    let ev: Vec<_> = to_a1.iter().map(|e| a1.receive(e, t + 6).expect("rx")).collect();
+    assert!(ev.iter().any(|e| matches!(e, Event::MessageUpdated { .. })), "{ev:?}");
+    for e in &to_a2 {
+        a2.receive(e, t + 6).expect("rx");
+    }
+    let m1 = a1.messages(&bob.root(), 10).expect("m");
+    assert!(m1.iter().find(|m| m.text == "from my laptop").expect("m").delivered, "phone shows the tick");
+    let m2 = a2.messages(&bob.root(), 10).expect("m");
+    assert!(m2.iter().find(|m| m.text == "from my laptop").expect("m").delivered, "laptop shows the tick");
+
+    // Loop check: taking a report sends nothing new to anyone, so nothing comes back.
+    for c in [&mut a1, &mut a2] {
+        let due = c.due(t + 7).expect("due");
+        assert!(
+            due.iter().all(|o| o.envelopes.is_empty()),
+            "a report starts no traffic: {:?}",
+            due.iter().map(|o| (hex::encode(o.root), o.envelopes.len())).collect::<Vec<_>>()
+        );
+        assert!(c.own_mail_due().expect("own").is_empty());
+    }
+}
