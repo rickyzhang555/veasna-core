@@ -118,6 +118,8 @@ pub struct Message {
     pub outgoing: bool,
     pub hlc_ms: i64,
     pub text: String,
+    /// The local id of the message this one answers, when it is on this device. (The wire
+    /// carries that message's `random_id`, PROTOCOL §4.5.)
     pub reply_to_id: Option<i64>,
     pub edited: bool,
     pub deleted: bool,
@@ -725,6 +727,21 @@ impl Core {
             return Err(Error::Invalid("empty message"));
         }
         self.require_approved(to)?;
+        // The apps name the answered message by its local id; the reply carries its random_id
+        // (PROTOCOL §4.5), the one name every device and Nokor IM know it by.
+        let conv = self.conv_of(to)?;
+        let reply_to_id = match reply_to_id {
+            Some(local) => self
+                .store
+                .db
+                .query_row(
+                    "SELECT random_id FROM messages WHERE id = ?1 AND conv = ?2",
+                    params![local, &conv[..]],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?,
+            None => None,
+        };
         // A long text (a pasted log, say) goes as several messages in order, the reply on the first.
         let mut first = None;
         for (n, part) in
@@ -744,7 +761,7 @@ impl Core {
         self.require_approved(to)?;
         let body = Body {
             text: Some(text.into()),
-            edit_target_id: Some(env_id.into()),
+            edit_target_id: Some(self.target_ref(env_id)?),
             p2p_only: Some(true),
             ..Body::default()
         };
@@ -755,7 +772,11 @@ impl Core {
     /// Deletes one of our own messages for everyone.
     pub fn delete_message(&mut self, to: &PublicKey, env_id: &str, now_ms: i64) -> Result<()> {
         self.require_approved(to)?;
-        let body = Body { delete_target_id: Some(env_id.into()), p2p_only: Some(true), ..Body::default() };
+        let body = Body {
+            delete_target_id: Some(self.target_ref(env_id)?),
+            p2p_only: Some(true),
+            ..Body::default()
+        };
         self.send(to, Kind::Delete, &body, true, now_ms)?;
         Ok(())
     }
@@ -764,13 +785,43 @@ impl Core {
     pub fn react(&mut self, to: &PublicKey, env_id: &str, emoji: &str, now_ms: i64) -> Result<()> {
         self.require_approved(to)?;
         let body = Body {
-            reaction_target_id: Some(env_id.into()),
+            reaction_target_id: Some(self.target_ref(env_id)?),
             reaction_emoji: Some(emoji.into()),
             p2p_only: Some(true),
             ..Body::default()
         };
         self.send(to, Kind::Reaction, &body, true, now_ms)?;
         Ok(())
+    }
+
+    /// What an edit, delete or reaction names its message by on the wire (PROTOCOL §4.5): the
+    /// message's `random_id` as a decimal string. The apps pass the envelope id.
+    fn target_ref(&self, env_id: &str) -> Result<String> {
+        let rid: Option<i64> = self
+            .store
+            .db
+            .query_row("SELECT random_id FROM messages WHERE env_id = ?1", params![env_id], |r| r.get(0))
+            .optional()?;
+        rid.map(|r| r.to_string()).ok_or(Error::Invalid("no such message"))
+    }
+
+    /// The envelope id of the message an incoming edit, delete or reaction names (PROTOCOL §4.5):
+    /// a decimal `random_id` within the chat (the sender's own message first), or, from earlier
+    /// Lite builds, the envelope id itself.
+    fn resolve_target(&self, conv: &[u8; 32], sender: &PublicKey, target: &str) -> Result<Option<String>> {
+        let Ok(rid) = target.parse::<i64>() else {
+            return Ok(Some(target.to_string()));
+        };
+        Ok(self
+            .store
+            .db
+            .query_row(
+                "SELECT env_id FROM messages WHERE conv = ?1 AND random_id = ?2
+                 ORDER BY sender_root = ?3 DESC, id LIMIT 1",
+                params![&conv[..], rid, &sender[..]],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     fn require_approved(&self, root: &PublicKey) -> Result<()> {
@@ -1132,6 +1183,9 @@ impl Core {
                     _ => body.reaction_target_id.clone(),
                 }
                 .ok_or(Error::Invalid("no target"))?;
+                let Some(target) = self.resolve_target(conv, sender, &target)? else {
+                    return Ok(Event::Ignored);
+                };
                 let n = match kind {
                     // Only the author may edit or delete.
                     Kind::Edit => self.store.db.execute(
@@ -1179,7 +1233,10 @@ impl Core {
             outgoing: r.get(3)?,
             hlc_ms: r.get(4)?,
             text: r.get(5)?,
-            reply_to_id: body.reply_to_id,
+            reply_to_id: match body.reply_to_id {
+                Some(rid) => self.reply_local_id(&r.get::<_, Vec<u8>>(13)?, rid, r.get(3)?),
+                None => None,
+            },
             edited: r.get(6)?,
             deleted: r.get(7)?,
             delivered: r.get(9)?,
@@ -1192,6 +1249,29 @@ impl Core {
             sender_name: body.sender_name.clone().unwrap_or_default(),
             album_id: 0,
         })
+    }
+
+    /// The local id of the message a reply answers: the wire names it by `random_id` in the same
+    /// chat (PROTOCOL §4.5). Earlier Lite builds put their own local id there, so an
+    /// own reply that matches no `random_id` still finds that message. None when it isn't here.
+    fn reply_local_id(&self, conv: &[u8], rid: i64, outgoing: bool) -> Option<i64> {
+        let db = &self.store.db;
+        let by_rid = db
+            .query_row(
+                "SELECT id FROM messages WHERE conv = ?1 AND random_id = ?2 ORDER BY id LIMIT 1",
+                params![conv, rid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if by_rid.is_some() || !outgoing {
+            return by_rid;
+        }
+        db.query_row("SELECT id FROM messages WHERE conv = ?1 AND id = ?2", params![conv, rid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
     }
 
     fn file_info(&self, body: &Body) -> Option<FileInfo> {
@@ -1219,7 +1299,7 @@ impl Core {
         Ok(m)
     }
 
-    const MSG_COLS: &'static str = "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read, listened, sender_root";
+    const MSG_COLS: &'static str = "id, env_id, random_id, outgoing, hlc_ms, text, edited, deleted, body, delivered, read, listened, sender_root, conv";
 
     fn message_by_env(&self, env_id: &str) -> Result<Option<Message>> {
         let m = self
@@ -1845,4 +1925,68 @@ pub fn clean_file_name(name: &str) -> String {
     }
     let out = out.trim().trim_start_matches('.').to_string();
     if out.is_empty() { "file".into() } else { out }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    const T0: i64 = 1_767_225_600_000;
+
+    fn friends() -> (Core, Core) {
+        let mk = |n: &str| {
+            Core::create(Store::open(":memory:", &[7; 32]).expect("store"), n, T0).expect("account")
+        };
+        let (mut a, mut b) = (mk("Alice"), mk("Bob"));
+        let link = b.card_link("https://relay.example.org/", &[], T0).expect("link");
+        a.add_contact(&link, "hi", T0).expect("add");
+        carry(&mut a, &mut b, T0 + 1);
+        b.accept_contact(&a.root(), T0 + 2).expect("accept");
+        carry(&mut b, &mut a, T0 + 3);
+        (a, b)
+    }
+
+    fn carry(from: &mut Core, to: &mut Core, now: i64) {
+        for o in from.due(now).expect("due") {
+            if o.device_sign_pub != to.cert().device_sign_pub {
+                continue;
+            }
+            let ids: Vec<String> = o.envelopes.iter().map(|e| e.id.clone()).collect();
+            for e in &o.envelopes {
+                to.receive(e, now).expect("receive");
+            }
+            from.delivered(&o.device_sign_pub, &ids).expect("delivered");
+        }
+    }
+
+    /// PROTOCOL §4.5: targets are the decimal `random_id` (what Nokor IM sends); an envelope id
+    /// from an earlier Lite build still names its message.
+    #[test]
+    fn targets_by_random_id_and_by_envelope_id() {
+        let (mut a, mut b) = friends();
+        let m = a.send_text(&b.root(), "Hello", None, T0 + 4).expect("send");
+        carry(&mut a, &mut b, T0 + 5);
+        let conv = b.conv_of(&a.root()).expect("conv");
+        let got = &b.messages(&a.root(), 10).expect("m")[0];
+        assert_eq!(a.target_ref(&m.env_id).expect("ref"), m.random_id.to_string());
+        let by_rid = b.resolve_target(&conv, &a.root(), &m.random_id.to_string()).expect("rid");
+        assert_eq!(by_rid.as_deref(), Some(got.env_id.as_str()));
+        let legacy = b.resolve_target(&conv, &a.root(), &got.env_id).expect("env");
+        assert_eq!(legacy.as_deref(), Some(got.env_id.as_str()));
+        assert_eq!(b.resolve_target(&conv, &a.root(), "12345").expect("none"), None);
+    }
+
+    /// A reply names its message by `random_id` on the wire; an own reply from an earlier Lite
+    /// build (which put its local id there) still finds its message.
+    #[test]
+    fn reply_quotes_by_random_id_and_old_local_ids() {
+        let (mut a, mut b) = friends();
+        let m = a.send_text(&b.root(), "Hello", None, T0 + 4).expect("send");
+        carry(&mut a, &mut b, T0 + 5);
+        let conv = b.conv_of(&a.root()).expect("conv");
+        let got = b.messages(&a.root(), 10).expect("m")[0].clone();
+        assert_eq!(b.reply_local_id(&conv, m.random_id, false), Some(got.id));
+        assert_eq!(b.reply_local_id(&conv, got.id, true), Some(got.id), "old own reply");
+        assert_eq!(b.reply_local_id(&conv, got.id, false), None, "a contact's local id means nothing here");
+    }
 }
