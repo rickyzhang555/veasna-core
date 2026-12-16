@@ -1758,13 +1758,24 @@ contact's relay mailboxes:
 
 ```
 → hello {v: 2}            ← welcome
-→ put {envelopes: [envelope], passes: [{id, pass_pub_hex, sig_hex}]}
+→ put {envelopes: [envelope], passes: [{id, pass_pub_hex, sig_hex, slot?}]}
 ← put_result {items: [{id, ok, reason?}]}
 ```
 
 Lite puts up to 16 envelopes per frame (relays take 64), each ≤ 256 KiB. No registration is
 needed to `put`. Both `ok` and reason `duplicate` mean delivered: the envelope then waits for all of
 that contact's devices, and the sender stops trying them directly.
+
+**Replaceable slots (`slot`, optional).** A contact pass in `passes` may carry an optional 16-byte
+opaque slot tag (32 lowercase hex chars) for latest-wins control notes:
+
+```
+slot = SHA-256("nokor-slot-v1" ‖ pass_seed (32 bytes) ‖ type)[..16]
+```
+
+Relays replace any held envelope in `(mailbox, pass_pub_hex, slot)` when `new.hlc_ms >= old.hlc_ms`
+(and refuse strictly older puts as `duplicate`, keeping the newer envelope). Older relays ignore
+`slot`. Unslotted mail (chat messages, own-device copies) omits `slot`.
 
 **Files in mail.** Relays hold envelopes only, never blobs. When the envelope of a message with a
 file goes to a relay mailbox, the sender keeps it queued for its direct pushes (and never puts it
@@ -1778,8 +1789,10 @@ before.
 
 ### 9.5 How long mail waits
 
-- A relay keeps unfetched mail for its `mail_ttl_days` setting. The relays in the official list
-  keep it for **30 days**.
+- A relay keeps unfetched mail for its `mail_ttl_days` setting, shortened by the envelope's
+  `expires_at_ms` when set. The relays in the official list keep it for up to **30 days**;
+  senders set per-type TTLs on control notes (e.g. **7 days** for `p2p_profile` and
+  `key_directory`, **30 days** for `mailbox_helper` hints).
 - After the owner fetches and acknowledges an envelope, the relay deletes it. It still remembers
   the envelope's `fetched` stamp for **7 days**, and a `put` of the same envelope in that time is
   answered `duplicate`.

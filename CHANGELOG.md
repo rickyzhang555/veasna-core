@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- PROTOCOL §9.4 / §9.5 (nokor #242 Part B): documented optional replaceable `slot` on `put` contact passes (`SHA-256("nokor-slot-v1" ‖ pass_seed ‖ type)[..16]`, latest-wins per `(mailbox, pass_pub_hex, slot)` when `new.hlc_ms >= old.hlc_ms`) and per-type control-note TTLs (`expires_at_ms`: 7 d for `p2p_profile` / `key_directory`, 30 d for `mailbox_helper` hints); added `PutPass.slot` and `mailbox::derive_slot` to `veasna-proto`.
 - Files stream: `files::seal_file` / `files::open_file` encrypt and open a file of any size a 32 MiB part at a time outside the engine lock (`Core::store_own_blob`, `Core::send_sealed_file`, `Core::file_plan`), so apps need no size cap. `Core::forward_file` forwards a file without encrypting it again. FFI: `send_file_stream` / `save_file_stream` with app-side `ByteSource` / `ByteSink`; the 64 MB cap on `send_file` is gone. The CLI's `file` and `save` stream too.
 - Files have no size limit any more: a file over 32 MiB goes in 32 MiB parts (PROTOCOL §5.3), the same format as Nokor IM, and a broken transfer goes on from the parts already here. Transfers give up only after 60 s without any bytes, not after 10 minutes in all, so big files finish on slow links.
 - A file sent to someone offline now arrives when they come back: its message stays queued for direct pushes after it went to their relay mailbox (§9.4). Before, they saw the message and never got the file.

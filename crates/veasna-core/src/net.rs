@@ -1780,6 +1780,7 @@ impl Node {
                             id: e.id.clone(),
                             pass_pub_hex: pass_pub.clone(),
                             sig_hex: hex::encode(mailbox::pass_sign(&out.pass_seed, &env_id)),
+                            slot: String::new(),
                         });
                     }
                     s.write(&mailbox::Frame::Put { envelopes, passes }).await?;

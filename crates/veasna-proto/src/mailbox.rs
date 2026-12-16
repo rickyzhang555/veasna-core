@@ -245,6 +245,22 @@ pub struct PutPass {
     pub id: String,
     pub pass_pub_hex: String,
     pub sig_hex: String,
+    /// Optional 16-byte opaque slot tag (32 lowercase hex chars) for latest-wins replacement
+    /// per `(mailbox, pass_pub_hex, slot)` when `new.hlc_ms >= old.hlc_ms` (PROTOCOL §9.4).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slot: String,
+}
+
+/// Derives the 16-byte opaque slot tag (32 lowercase hex chars) for a replaceable control
+/// envelope under a contact pass: `SHA-256("nokor-slot-v1" || pass_seed || slot_type)[..16]`.
+pub fn derive_slot(pass_seed: &[u8; 32], slot_type: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"nokor-slot-v1");
+    h.update(pass_seed);
+    h.update(slot_type.as_bytes());
+    let d = h.finalize();
+    hex::encode(&d[..16])
 }
 
 /// What became of one envelope of a `put`.
@@ -679,7 +695,12 @@ mod tests {
     fn frames_round_trip_and_unknown_frames_are_kept_apart() {
         let f = Frame::Put {
             envelopes: vec![serde_json::json!({"id": "00", "mailbox_tag": "11"})],
-            passes: vec![PutPass { id: "00".into(), pass_pub_hex: "aa".into(), sig_hex: "bb".into() }],
+            passes: vec![PutPass {
+                id: "00".into(),
+                pass_pub_hex: "aa".into(),
+                sig_hex: "bb".into(),
+                slot: String::new(),
+            }],
         };
         let bytes = encode_frame(&f).expect("encode");
         let len = frame_len(bytes[..4].try_into().expect("4"), true).expect("len");
