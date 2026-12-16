@@ -1490,10 +1490,26 @@ impl Core {
         mime_type: &str,
         now_ms: i64,
     ) -> Result<Message> {
-        self.send_blob(to, plain, file_name, mime_type, None, now_ms)
+        self.send_blob(to, plain, file_name, mime_type, None, None, None, now_ms)
     }
 
-    /// [`Core::send_file`], with the voice facts of a voice message (§5.1).
+    /// Sends a file with an optional caption and reply target (PROTOCOL §5, §5.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_file_with_caption(
+        &mut self,
+        to: &PublicKey,
+        plain: &[u8],
+        file_name: &str,
+        mime_type: &str,
+        caption: Option<&str>,
+        reply_to: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Message> {
+        self.send_blob(to, plain, file_name, mime_type, None, caption, reply_to, now_ms)
+    }
+
+    /// [`Core::send_file`], with optional voice facts (§5.1), caption and reply target.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_blob(
         &mut self,
         to: &PublicKey,
@@ -1501,6 +1517,8 @@ impl Core {
         file_name: &str,
         mime_type: &str,
         voice: Option<veasna_proto::body::VoiceNote>,
+        caption: Option<&str>,
+        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
         self.require_approved(to)?;
@@ -1510,7 +1528,7 @@ impl Core {
             |sha, data| self.put_blob(sha, data, now_ms),
             |_, _| {},
         )?;
-        self.send_sealed(to, sealed, file_name, mime_type, voice, now_ms)
+        self.send_sealed(to, sealed, file_name, mime_type, voice, caption, reply_to, now_ms)
     }
 
     /// Keeps a blob of a file this device is sending ([`files::seal_file`] hands them over one by
@@ -1533,13 +1551,29 @@ impl Core {
         mime_type: &str,
         now_ms: i64,
     ) -> Result<Message> {
+        self.send_sealed_file_with_caption(to, sealed, file_name, mime_type, None, None, now_ms)
+    }
+
+    /// [`Core::send_sealed_file`], with an optional caption and reply target (§5, §5.2, §5.3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_sealed_file_with_caption(
+        &mut self,
+        to: &PublicKey,
+        sealed: files::SealedFile,
+        file_name: &str,
+        mime_type: &str,
+        caption: Option<&str>,
+        reply_to: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Message> {
         self.require_approved(to)?;
         if !sealed.shas.iter().all(|s| self.has_blob(s)) {
             return Err(Error::Invalid("a part of the file was not stored"));
         }
-        self.send_sealed(to, sealed, file_name, mime_type, None, now_ms)
+        self.send_sealed(to, sealed, file_name, mime_type, None, caption, reply_to, now_ms)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_sealed(
         &mut self,
         to: &PublicKey,
@@ -1547,6 +1581,8 @@ impl Core {
         file_name: &str,
         mime_type: &str,
         voice: Option<veasna_proto::body::VoiceNote>,
+        caption: Option<&str>,
+        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
         let files::SealedFile { key, mut shas, size } = sealed;
@@ -1555,8 +1591,25 @@ impl Core {
         }
         let sha = shas.remove(0);
         let parts = if shas.is_empty() { None } else { Some(shas) };
+        let conv = self.conv_of(to)?;
+        let reply_to_id = match reply_to {
+            Some(local) => self
+                .store
+                .db
+                .query_row(
+                    "SELECT random_id FROM messages WHERE id = ?1 AND conv = ?2",
+                    params![local, &conv[..]],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?,
+            None => None,
+        };
         let mut body = Body::text("", Some(&self.name));
-        body.text = None;
+        body.text = caption
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(veasna_proto::body::MAX_TEXT_CHARS).collect());
+        body.reply_to_id = reply_to_id;
         body.blob = Some(BlobRef {
             sha256_hex: sha,
             size,
@@ -1603,6 +1656,58 @@ impl Core {
         body.voice_note = old.voice_note;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Pinned messages (local encrypted store)
+
+    /// Pins a message in `chat` so the UI can keep it at the top of the conversation.
+    pub fn pin_message(&mut self, chat: &PublicKey, message_id: i64, now_ms: i64) -> Result<()> {
+        let conv = self.conv_of(chat)?;
+        let exists: bool = self.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND conv = ?2 AND deleted = 0)",
+            params![message_id, &conv[..]],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(Error::Invalid("no such message in this chat"));
+        }
+        self.store.db.execute(
+            "INSERT INTO pinned_messages (conv, message_id, pinned_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(conv, message_id) DO UPDATE SET pinned_ms = ?3",
+            params![&conv[..], message_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a pinned message from `chat`.
+    pub fn unpin_message(&mut self, chat: &PublicKey, message_id: i64) -> Result<()> {
+        let conv = self.conv_of(chat)?;
+        self.store.db.execute(
+            "DELETE FROM pinned_messages WHERE conv = ?1 AND message_id = ?2",
+            params![&conv[..], message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Pinned messages for `chat`, newest pinned first (skipping any that were later deleted).
+    pub fn pinned_messages(&self, chat: &PublicKey) -> Result<Vec<Message>> {
+        let conv = self.conv_of(chat)?;
+        let mut stmt = self.store.db.prepare(
+            "SELECT p.message_id FROM pinned_messages p
+             JOIN messages m ON m.id = p.message_id
+             WHERE p.conv = ?1 AND m.deleted = 0
+             ORDER BY p.pinned_ms DESC",
+        )?;
+        let ids: Vec<i64> =
+            stmt.query_map(params![&conv[..]], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(m) = self.message(id)? {
+                out.push(m);
+            }
+        }
+        Ok(out)
     }
 
     /// What opening a message's file needs ([`files::open_file`]): an app streams a big file to
@@ -2258,5 +2363,56 @@ mod target_tests {
         assert_eq!(b.reply_local_id(&conv, m.random_id, false), Some(got.id));
         assert_eq!(b.reply_local_id(&conv, got.id, true), Some(got.id), "old own reply");
         assert_eq!(b.reply_local_id(&conv, got.id, false), None, "a contact's local id means nothing here");
+    }
+
+    #[test]
+    fn pin_and_unpin_messages_per_chat() {
+        let (mut a, b) = friends();
+        let m1 = a.send_text(&b.root(), "First", None, T0 + 4).expect("m1");
+        let m2 = a.send_text(&b.root(), "Second", None, T0 + 5).expect("m2");
+        assert!(a.pinned_messages(&b.root()).expect("empty").is_empty());
+
+        a.pin_message(&b.root(), m1.id, T0 + 10).expect("pin1");
+        a.pin_message(&b.root(), m2.id, T0 + 20).expect("pin2");
+        let pins = a.pinned_messages(&b.root()).expect("pins");
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].id, m2.id, "newest pinned first");
+        assert_eq!(pins[1].id, m1.id);
+
+        a.unpin_message(&b.root(), m2.id).expect("unpin2");
+        let pins = a.pinned_messages(&b.root()).expect("pins after unpin");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].id, m1.id);
+
+        // Deleting a pinned message hides it from pinned_messages.
+        a.delete_message(&b.root(), &m1.env_id, T0 + 30).expect("del");
+        assert!(a.pinned_messages(&b.root()).expect("deleted hidden").is_empty());
+    }
+
+    #[test]
+    fn send_file_with_caption_and_album_grouping() {
+        let (mut a, mut b) = friends();
+        let m1 = a
+            .send_file_with_caption(
+                &b.root(),
+                b"img1",
+                "a.jpg",
+                "image/jpeg",
+                Some("Trip photos"),
+                None,
+                T0 + 10,
+            )
+            .expect("img1");
+        let m2 = a
+            .send_file_with_caption(&b.root(), b"img2", "b.jpg", "image/jpeg", None, None, T0 + 11)
+            .expect("img2");
+        assert_eq!(m1.text, "Trip photos");
+        assert_eq!(m2.text, "");
+        carry(&mut a, &mut b, T0 + 12);
+        let msgs = b.messages(&a.root(), 10).expect("msgs");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "Trip photos");
+        assert_eq!(msgs[0].album_id, msgs[0].id);
+        assert_eq!(msgs[1].album_id, msgs[0].id);
     }
 }
