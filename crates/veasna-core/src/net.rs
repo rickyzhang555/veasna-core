@@ -7,10 +7,11 @@
 use crate::{Core, Event};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
 use veasna_proto::beacon;
 use veasna_proto::frames::{self, Frame, Hint, Message};
@@ -80,6 +81,40 @@ pub struct NetConfig {
 type Inbound = (Connection, BTreeSet<TransportAddr>);
 
 /// A running device: the engine, its endpoint and its background tasks.
+/// Direction of a live blob transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+/// Lifecycle state of a live blob transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Active,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+/// Progress update for a blob upload or download (PROTOCOL §5 / §6.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferEvent {
+    pub sha256_hex: String,
+    pub direction: TransferDirection,
+    pub done: u64,
+    pub total: u64,
+    pub bytes_per_sec: u64,
+    pub state: TransferState,
+}
+
+/// Chunk size for streaming blob reads/writes so progress updates and cancellation stay responsive.
+const BLOB_CHUNK: usize = 64 * 1024;
+/// Minimum interval between intermediate progress events for one transfer.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
 pub struct Node {
     core: Mutex<Core>,
     endpoint: Endpoint,
@@ -107,6 +142,9 @@ pub struct Node {
     /// When each device last said hello to us or answered ours (ms), this run.
     heard: Mutex<HashMap<PublicKey, i64>>,
     events: broadcast::Sender<Event>,
+    transfers: broadcast::Sender<TransferEvent>,
+    /// Blob sha256 hashes the user explicitly cancelled; skipped until resumed.
+    cancelled_transfers: Mutex<HashSet<String>>,
     kick: Notify,
     /// Envelopes being pushed to a device right now, `(device, env id)`: a round never waits
     /// for them, and never pushes them twice.
@@ -143,6 +181,9 @@ pub enum NetError {
     /// Pairing with a code failed; the text says why in plain words.
     #[error("{0}")]
     Pairing(String),
+    /// The user cancelled an in-flight blob transfer.
+    #[error("transfer cancelled")]
+    Cancelled,
 }
 
 type NetResult<T> = Result<T, NetError>;
@@ -168,6 +209,7 @@ async fn stalled<T>(f: impl std::future::Future<Output = NetResult<T>>) -> NetRe
 }
 
 /// Writes a (big) frame in steps, giving up only when a step makes no progress for a minute.
+#[allow(dead_code)]
 async fn write_steps(send: &mut SendStream, bytes: &[u8]) -> NetResult<()> {
     for step in bytes.chunks(STEP) {
         stalled(async { send.write_all(step).await.map_err(io) }).await?;
@@ -307,11 +349,14 @@ impl Node {
         tracing::debug!("{lookups} address lookup service(s)");
         let endpoint = b.bind().await.map_err(|e| NetError::Bind(e.to_string()))?;
         let (events, _) = broadcast::channel(256);
+        let (transfers, _) = broadcast::channel(256);
         let node = Arc::new(Self {
             core: Mutex::new(core),
             endpoint,
             addrs: Mutex::new(HashMap::new()),
             events,
+            transfers,
+            cancelled_transfers: Mutex::new(HashSet::new()),
             kick: Notify::new(),
             in_flight: Mutex::new(HashSet::new()),
             mail_busy: std::sync::atomic::AtomicBool::new(false),
@@ -423,6 +468,184 @@ impl Node {
     /// Wakes the delivery loop now (after sending something).
     pub fn kick(&self) {
         self.kick.notify_one();
+    }
+
+    /// Subscribes to live blob upload/download progress and cancellation updates.
+    pub fn subscribe_transfers(&self) -> broadcast::Receiver<TransferEvent> {
+        self.transfers.subscribe()
+    }
+
+    /// Cancels an active or pending blob transfer by its `sha256_hex`.
+    pub fn cancel_transfer(&self, sha256_hex: &str) {
+        let sha = sha256_hex.to_ascii_lowercase();
+        self.cancelled_transfers.lock().unwrap_or_else(|p| p.into_inner()).insert(sha.clone());
+        let _ = self.transfers.send(TransferEvent {
+            sha256_hex: sha,
+            direction: TransferDirection::Receive,
+            done: 0,
+            total: 0,
+            bytes_per_sec: 0,
+            state: TransferState::Cancelled,
+        });
+    }
+
+    /// Clears a previous cancellation for `sha256_hex` and wakes the delivery loop to retry.
+    pub fn resume_transfer(&self, sha256_hex: &str) {
+        let sha = sha256_hex.to_ascii_lowercase();
+        self.cancelled_transfers.lock().unwrap_or_else(|p| p.into_inner()).remove(&sha);
+        self.kick();
+    }
+
+    fn is_transfer_cancelled(&self, sha256_hex: &str) -> bool {
+        let sha = sha256_hex.to_ascii_lowercase();
+        self.cancelled_transfers.lock().unwrap_or_else(|p| p.into_inner()).contains(&sha)
+    }
+
+    fn emit_transfer(
+        &self,
+        sha256_hex: &str,
+        direction: TransferDirection,
+        done: u64,
+        total: u64,
+        started: Instant,
+        state: TransferState,
+    ) {
+        let elapsed = started.elapsed().as_secs_f64();
+        let bytes_per_sec = if elapsed > 0.01 { (done as f64 / elapsed) as u64 } else { 0 };
+        let _ = self.transfers.send(TransferEvent {
+            sha256_hex: sha256_hex.to_string(),
+            direction,
+            done,
+            total,
+            bytes_per_sec,
+            state,
+        });
+    }
+
+    /// Streams a blob frame in chunks, reporting upload progress and aborting if cancelled.
+    async fn write_blob_with_progress(&self, send: &mut SendStream, sha: &str, data: &[u8]) -> NetResult<()> {
+        let frame = frames::encode_blob(data).map_err(|e| NetError::Protocol(e.to_string()))?;
+        let header_end = (frames::HEADER + 64).min(frame.len());
+        let total = data.len() as u64;
+        let started = Instant::now();
+        let mut last_emit = started;
+        self.emit_transfer(sha, TransferDirection::Send, 0, total, started, TransferState::Active);
+
+        if let Err(e) = stalled(async { send.write_all(&frame[..header_end]).await.map_err(io) }).await {
+            self.emit_transfer(sha, TransferDirection::Send, 0, total, started, TransferState::Failed);
+            return Err(e);
+        }
+
+        let mut offset = header_end;
+        let mut done: u64 = 0;
+        while offset < frame.len() {
+            if self.is_transfer_cancelled(sha) {
+                self.emit_transfer(
+                    sha,
+                    TransferDirection::Send,
+                    done,
+                    total,
+                    started,
+                    TransferState::Cancelled,
+                );
+                return Err(NetError::Cancelled);
+            }
+            let end = (offset + BLOB_CHUNK).min(frame.len());
+            if let Err(e) = stalled(async { send.write_all(&frame[offset..end]).await.map_err(io) }).await {
+                self.emit_transfer(sha, TransferDirection::Send, done, total, started, TransferState::Failed);
+                return Err(e);
+            }
+            done += (end - offset) as u64;
+            offset = end;
+            if last_emit.elapsed() >= PROGRESS_EVERY {
+                last_emit = Instant::now();
+                self.emit_transfer(sha, TransferDirection::Send, done, total, started, TransferState::Active);
+            }
+        }
+        self.emit_transfer(sha, TransferDirection::Send, total, total, started, TransferState::Done);
+        Ok(())
+    }
+
+    /// Reads one frame; for a blob frame, streams chunks with download progress and cancellation.
+    async fn read_frame_with_progress(&self, recv: &mut RecvStream) -> NetResult<Frame> {
+        let mut h = [0u8; frames::HEADER];
+        stalled(async { recv.read_exact(&mut h).await.map_err(io) }).await?;
+        let (t, len) = frames::read_header(&h).map_err(|e| NetError::Protocol(e.to_string()))?;
+        if t != frames::F_BLOB || len < 64 {
+            let mut payload = vec![0u8; len];
+            let mut at = 0;
+            while at < len {
+                let end = (at + STEP).min(len);
+                let got = stalled(async { recv.read(&mut payload[at..end]).await.map_err(io) }).await?;
+                match got {
+                    Some(n) if n > 0 => at += n,
+                    _ => return Err(NetError::Protocol("stream ended inside a frame".into())),
+                }
+            }
+            return frames::decode_payload(t, payload).map_err(|e| NetError::Protocol(e.to_string()));
+        }
+
+        let mut payload = vec![0u8; len];
+        stalled(async { recv.read_exact(&mut payload[..64]).await.map_err(io) }).await?;
+        let sha = std::str::from_utf8(&payload[..64]).unwrap_or("").to_ascii_lowercase();
+        let total = (len - 64) as u64;
+        let started = Instant::now();
+        let mut last_emit = started;
+        self.emit_transfer(&sha, TransferDirection::Receive, 0, total, started, TransferState::Active);
+
+        let mut offset = 64;
+        while offset < len {
+            if self.is_transfer_cancelled(&sha) {
+                self.emit_transfer(
+                    &sha,
+                    TransferDirection::Receive,
+                    (offset - 64) as u64,
+                    total,
+                    started,
+                    TransferState::Cancelled,
+                );
+                return Err(NetError::Cancelled);
+            }
+            let end = (offset + BLOB_CHUNK).min(len);
+            if let Err(e) =
+                stalled(async { recv.read_exact(&mut payload[offset..end]).await.map_err(io) }).await
+            {
+                self.emit_transfer(
+                    &sha,
+                    TransferDirection::Receive,
+                    (offset - 64) as u64,
+                    total,
+                    started,
+                    TransferState::Failed,
+                );
+                return Err(e);
+            }
+            offset = end;
+            if last_emit.elapsed() >= PROGRESS_EVERY {
+                last_emit = Instant::now();
+                self.emit_transfer(
+                    &sha,
+                    TransferDirection::Receive,
+                    (offset - 64) as u64,
+                    total,
+                    started,
+                    TransferState::Active,
+                );
+            }
+        }
+        let decoded = frames::decode_payload(t, payload).map_err(|e| {
+            self.emit_transfer(
+                &sha,
+                TransferDirection::Receive,
+                total,
+                total,
+                started,
+                TransferState::Failed,
+            );
+            NetError::Protocol(e.to_string())
+        })?;
+        self.emit_transfer(&sha, TransferDirection::Receive, total, total, started, TransferState::Done);
+        Ok(decoded)
     }
 
     /// Says goodbye to the relays (offline at once, §9.8), then stops the endpoint.
@@ -685,11 +908,15 @@ impl Node {
             }
             // Files of messages we now hold (only approved senders' messages are stored, so an
             // unapproved sender is asked for nothing).
-            core.wanted_blobs(&envelopes).unwrap_or_default()
+            core.wanted_blobs(&envelopes)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|sha| !self.is_transfer_cancelled(sha))
+                .collect::<Vec<_>>()
         };
         write_msg(&mut send, &Message::Need { blobs: wanted.clone() }).await?;
         loop {
-            match read_frame_steps(&mut recv).await? {
+            match self.read_frame_with_progress(&mut recv).await? {
                 Frame::Json(Message::BlobsDone) => break,
                 Frame::Blob { sha256, bytes } => {
                     let sha = hex::encode(sha256);
@@ -789,7 +1016,16 @@ impl Node {
 
     /// Starts a push for every device with due envelopes that aren't already on their way.
     fn start_pushes(self: &Arc<Self>) {
-        let due = self.core().due(now_ms()).unwrap_or_default();
+        let due = match self.core().due(now_ms()) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("start_pushes due() failed: {e}");
+                return;
+            }
+        };
+        if !due.is_empty() {
+            tracing::debug!("start_pushes: {} device(s) due", due.len());
+        }
         for mut out in due {
             {
                 let mut busy = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
@@ -957,11 +1193,12 @@ impl Node {
                 tracing::debug!("need {} of {} offered blobs", need.len(), offered.len());
                 // Send at most what was asked, and only blobs of this push.
                 for sha in need.iter().map(|h| h.to_ascii_lowercase()).filter(|h| offered.contains(h)) {
+                    if self.is_transfer_cancelled(&sha) {
+                        continue;
+                    }
                     let data = self.core().blob(&sha).ok().flatten();
                     if let Some(data) = data {
-                        let frame =
-                            frames::encode_blob(&data).map_err(|e| NetError::Protocol(e.to_string()))?;
-                        write_steps(&mut send, &frame).await?;
+                        self.write_blob_with_progress(&mut send, &sha, &data).await?;
                     }
                 }
                 write_msg(&mut send, &Message::BlobsDone).await?;
@@ -1023,11 +1260,13 @@ impl Node {
                 }
                 Message::FetchBlobs { blobs } => {
                     for w in blobs.iter().take(frames::MAX_FETCH_BLOBS) {
-                        let data = self.core().blob(&w.sha256_hex).ok().flatten();
+                        let sha = w.sha256_hex.to_ascii_lowercase();
+                        if self.is_transfer_cancelled(&sha) {
+                            continue;
+                        }
+                        let data = self.core().blob(&sha).ok().flatten();
                         if let Some(data) = data {
-                            let frame =
-                                frames::encode_blob(&data).map_err(|e| NetError::Protocol(e.to_string()))?;
-                            write_steps(&mut send, &frame).await?;
+                            self.write_blob_with_progress(&mut send, &sha, &data).await?;
                         }
                     }
                     write_msg(&mut send, &Message::BlobsDone).await?;
@@ -1118,12 +1357,18 @@ impl Node {
             write_msg(&mut send, &Message::SyncWanted { envelopes: give }).await?;
             let _ = timed(read_msg(&mut recv)).await?;
         }
-        let missing = self.core().missing_blobs().unwrap_or_default();
+        let missing: Vec<_> = self
+            .core()
+            .missing_blobs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| !self.is_transfer_cancelled(&w.sha256_hex))
+            .collect();
         let mut files = 0;
         if !missing.is_empty() {
             write_msg(&mut send, &Message::FetchBlobs { blobs: missing }).await?;
             loop {
-                match read_frame_steps(&mut recv).await {
+                match self.read_frame_with_progress(&mut recv).await {
                     Ok(Frame::Json(Message::BlobsDone)) => break,
                     Ok(Frame::Blob { sha256, bytes }) => {
                         let ready = self.core().store_blob(&hex::encode(sha256), &bytes, now_ms());

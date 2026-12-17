@@ -224,6 +224,16 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE outbox ADD COLUMN mailed INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 17: local pinned messages per chat (not on the wire).
+    r#"
+    CREATE TABLE IF NOT EXISTS pinned_messages (
+        conv BLOB NOT NULL,
+        message_id INTEGER NOT NULL,
+        pinned_ms INTEGER NOT NULL,
+        PRIMARY KEY (conv, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS pinned_conv ON pinned_messages(conv, pinned_ms);
+    "#,
 ];
 
 /// An open store.
