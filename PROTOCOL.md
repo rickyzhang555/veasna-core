@@ -1531,6 +1531,23 @@ device that unblocked someone ignores older entries that still block them.
 are imported, so the device can write to the person at once. `archived` entries (chat archive
 marks) may be present; Lite ignores them.
 
+#### 7.1.1 Private chat wallpapers
+
+An optional standalone own-device note uses §7.1 sealing and the single field
+`wallpaper: {chat_id, updated_ms, value}`. Only accept it from the same account in its own
+conversation. It is never a chat message. The positive integer chat_id for a DM is the §2.5
+local DM id. For a P2P group use 1 400 000 000 000 000 + (big-endian u64 of the first eight
+bytes of SHA-256("imcloud-p2p-group-v1\0" || group_uid) modulo 10¹⁴). Other chat IDs are
+application-specific. Devices never match by contact name, phone number or display order.
+
+The value is `default` (persistent reset), `none`, `doodle`, `dawn`, `ocean`, `forest` or
+`jpeg:` followed by lowercase hex for an orientation-corrected, metadata-free JPEG up to
+16 KiB. Bound the decoded dimensions to 1024 pixels on either side. Ignore invalid notes
+and timestamps outside (0, now + 600000]. Keep the greatest (updated_ms, value) per chat
+using bytewise order, including resets. Local edits advance past the stored timestamp.
+Receiving never triggers a reply. Old clients can ignore the field. Existing local photos
+require an explicit new selection before sharing. Defaults and theme remain device-local.
+
 ### 7.2 History
 
 These frames are exchanged **only** between two devices of the same root: both certificates in

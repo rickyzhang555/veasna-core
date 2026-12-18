@@ -209,6 +209,14 @@ pub struct P2pSync {
     pub entries: Vec<P2pSyncEntry>,
 }
 
+/// A private per-conversation background (§7.1.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wallpaper {
+    pub chat_id: u64,
+    pub updated_ms: i64,
+    pub value: String,
+}
+
 /// The body fields Lite v0.1 sends or reads. Everything else is ignored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Body {
@@ -276,6 +284,9 @@ pub struct Body {
     /// "I played these voice messages" (envelope ids, §5.1). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub voice_played: Option<Vec<String>>,
+    /// Private background for one chat on linked devices.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub wallpaper: Option<Wallpaper>,
     /// Contacts on all own devices (§7.1).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub p2p_sync: Option<P2pSync>,

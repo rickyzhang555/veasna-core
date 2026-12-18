@@ -427,6 +427,13 @@ impl Core {
         new_device: bool,
         now_ms: i64,
     ) -> Result<Event> {
+        if let Some(wall) = &body.wallpaper {
+            return Ok(if self.merge_wallpaper(wall, now_ms)? {
+                Event::ContactsChanged
+            } else {
+                Event::Ignored
+            });
+        }
         if (body.relay_admin_share.is_some() || body.relay_admin_done.is_some())
             && self.take_relay_admin_note(body, from, now_ms)?
         {

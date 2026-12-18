@@ -19,6 +19,7 @@ pub mod nearby;
 pub mod net;
 mod own;
 mod people;
+mod wallpaper;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
 mod groups;

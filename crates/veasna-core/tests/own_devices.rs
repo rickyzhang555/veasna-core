@@ -450,3 +450,23 @@ fn the_delivered_tick_reaches_every_own_device() {
         assert!(c.own_mail_due().expect("own").is_empty());
     }
 }
+
+#[test]
+fn wallpaper_follows_only_the_owner_and_reset_survives_replay() {
+    let mut a = Core::create(store(), "A", T0).expect("wallpaper fixture");
+    let mut b = Core::restore(store(), &a.phrase(), "B", T0 + 1).expect("wallpaper fixture");
+    let peer = Core::create(store(), "C", T0).expect("wallpaper fixture").root();
+    a.set_wallpaper(&peer, "ocean", T0 + 2).expect("wallpaper fixture");
+    let old = a.own_mail_due().expect("wallpaper fixture");
+    assert!(a.set_wallpaper(&peer, "jpeg:invalid", T0 + 3).is_err());
+    carry(&mut a, &mut b, T0 + 4);
+    assert_eq!(b.wallpaper(&peer).expect("wallpaper fixture"), "ocean");
+    assert!(b.own_mail_due().expect("wallpaper fixture").is_empty());
+    b.set_wallpaper(&peer, "default", T0 + 5).expect("wallpaper fixture");
+    carry(&mut b, &mut a, T0 + 6);
+    assert_eq!(a.wallpaper(&peer).expect("wallpaper fixture"), "default");
+    for env in old {
+        b.receive(&env, T0 + 7).expect("wallpaper fixture");
+    }
+    assert_eq!(b.wallpaper(&peer).expect("wallpaper fixture"), "default");
+}
