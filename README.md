@@ -12,6 +12,12 @@ your messages or see your contact list.
 > its test vectors are in place. The code comes next, following [ROADMAP.md](ROADMAP.md). Good
 > first contributions are listed there.
 
+## Try it on iPhone and iPad
+
+Join the public beta in TestFlight: **https://testflight.apple.com/join/HVvbrfvJ**. Install
+Apple's TestFlight app first, then open the link on your iPhone or iPad. The link works once
+Apple has reviewed the beta build. Send feedback from the TestFlight app.
+
 ## What it does
 
 - One identity for each person, backed up as **24 words**. Add phones and computers to it by
