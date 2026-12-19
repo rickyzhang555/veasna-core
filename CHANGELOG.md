@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- A test now checks, against a real relay, that a private chat background chosen on one device reaches a linked device that was away, and that a change there comes back (veasna-desktop #43).
 - Linked devices can exchange private chat backgrounds and resets through their own mailbox.
 
 - PROTOCOL §9.4 / §9.5 (nokor #242 Part B): documented optional replaceable `slot` on `put` contact passes (`SHA-256("nokor-slot-v1" ‖ pass_seed ‖ type)[..16]`, latest-wins per `(mailbox, pass_pub_hex, slot)` when `new.hlc_ms >= old.hlc_ms`) and per-type control-note TTLs (`expires_at_ms`: 7 d for `p2p_profile` / `key_directory`, 30 d for `mailbox_helper` hints); added `PutPass.slot` and `mailbox::derive_slot` to `veasna-proto`.
