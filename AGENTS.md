@@ -69,3 +69,9 @@ Run all of them before you say a task is done, and report what you ran.
 ## 6. When unsure
 
 Ask in the pull request or issue rather than guess. That matters most for anything in §1.
+
+## Coding guidelines
+
+Read `CODING-GUIDELINES.md` before you write code. It holds the rules shared by every Nokor IM and
+Veasna Messenger repository: where code goes, errors, sync loops, compatibility, style by
+language and pull requests. Run its checklist before you open a pull request.
