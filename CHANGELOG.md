@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- A video or sound can play while its file is still arriving (PROTOCOL §5.5): `Node::read_range` / `Core::read_range` hand a player the plaintext of any byte range, opening only the 64 KiB chunks it needs, from stored parts or from the part arriving right now (`net::partial`). A read that reaches a part that isn't here asks for that part first in the next `need`. Received blobs are no longer copied a second time while their frame is read (veasna-desktop #44).
 - Photos and videos can carry a preview: their size, length and a tiny picture (PROTOCOL §5.4, new), so a chat shows them at the right size with a blurred picture before the file arrives. Every app encodes media the same way (one profile, the same numbers as Nokor IM). §5.5 (new) says how a video plays while it downloads. `veasna_core::media` (`FileMeta`, `Core::send_media`, `Core::send_sealed_media`), `FileInfo.preview`, FFI `FileView.preview`; `veasna_proto::media` and `blob::decrypt_chunk` / `chunk_span`; vector `media_preview` (veasna-desktop #44).
 - A test now checks, against a real relay, that a private chat background chosen on one device reaches a linked device that was away, and that a change there comes back (veasna-desktop #43).
 - Linked devices can exchange private chat backgrounds and resets through their own mailbox.

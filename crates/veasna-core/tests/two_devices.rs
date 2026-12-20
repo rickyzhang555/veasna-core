@@ -663,6 +663,19 @@ fn a_big_file_streams_in_and_out_one_part_at_a_time() {
     assert_eq!(open_file(&plan, |sha| b.blob(sha), &mut out).expect("open"), plain.len() as u64);
     assert_eq!(out, plain);
 
+    // A player reads it by ranges (§5.5): within a chunk, across chunks, across the two parts,
+    // and at the end.
+    for (at, n) in [(0u64, 10usize), (65_530, 20), (part as u64 - 5, 300), (plain.len() as u64 - 3, 10)] {
+        let got = b.read_range(m.id, at, n).expect("range").expect("here");
+        let end = (at as usize + n).min(plain.len());
+        // A read stops at the end of a part: the rest comes with the next one.
+        let end = if (at as usize) < part { end.min(part) } else { end };
+        assert_eq!(&got[..], &plain[at as usize..end], "at {at}");
+    }
+    assert!(b.read_range(m.id, plain.len() as u64, 10).expect("past the end").expect("end").is_empty());
+    let big = b.read_range(m.id, 0, usize::MAX).expect("capped").expect("here");
+    assert_eq!(big.len(), veasna_core::media::MAX_RANGE);
+
     // Bob forwards it back to Alice: same blobs, no new encryption.
     let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
     let f = fwd.file.expect("file");
@@ -696,6 +709,7 @@ fn a_video_carries_its_preview_and_a_forward_keeps_it() {
     let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
     let f = m.file.as_ref().expect("file");
     assert!(!f.available, "the preview shows before the file is here");
+    assert!(b.read_range(m.id, 0, 10).expect("read").is_none(), "nothing to play yet");
     let p = f.preview.clone().expect("preview");
     assert_eq!((p.width, p.height, p.duration_ms), (Some(1280), Some(720), Some(12_345)));
     let as_sent = veasna_proto::body::BlobRef { thumb_b64: p.thumb_b64, ..Default::default() };
@@ -711,6 +725,39 @@ fn a_video_carries_its_preview_and_a_forward_keeps_it() {
 
     // Forwarding keeps the whole `blob`, preview and all.
     carry_blobs(&a, &mut b, &envs, T0 + 14);
+    assert_eq!(&b.read_range(m.id, 4, 100).expect("read").expect("here now")[..], b"bytes");
     let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
     assert_eq!(fwd.file.and_then(|f| f.preview).and_then(|p| p.width), Some(1280));
+}
+
+#[test]
+fn a_video_plays_from_the_chunks_that_arrived() {
+    // PROTOCOL §5.5: each chunk opens on its own, before the whole blob is here.
+    use std::sync::Arc;
+    use veasna_core::net::partial::Partials;
+    let (mut a, mut b) = friends();
+    let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = a.send_file(&b.root(), &plain, "video.mp4", "video/mp4", T0 + 10).expect("send");
+    let sha = sent.file.expect("f").sha256_hex;
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let blob = a.blob(&sha).expect("blob").expect("a has it");
+
+    let arriving = Arc::new(Partials::default());
+    let incoming = arriving.start(&sha, blob.len());
+    let get = |s: &str| arriving.get(s);
+    assert!(b.read_range_from(m.id, 0, 10, &get).expect("read").is_none(), "nothing yet");
+    // The header and two whole chunks (12 + 2 × 65 552 bytes) and a bit of the third.
+    incoming.push(&blob[..12 + 2 * 65_552 + 100]);
+    let got = b.read_range_from(m.id, 65_000, 200_000, &get).expect("read").expect("some");
+    assert_eq!(&got[..], &plain[65_000..131_072], "up to where whole chunks end");
+    assert!(b.read_range_from(m.id, 131_072, 10, &get).expect("read").is_none(), "chunk 2 isn't whole");
+    // A chunk with a changed byte doesn't open: nothing unchecked reaches the player.
+    drop(incoming);
+    let bent = Arc::new(Partials::default());
+    let mut bad = blob[..12 + 65_552].to_vec();
+    bad[40] ^= 1;
+    let held = bent.start(&sha, blob.len());
+    held.push(&bad);
+    assert!(b.read_range_from(m.id, 0, 10, &|s| bent.get(s)).is_err());
 }
