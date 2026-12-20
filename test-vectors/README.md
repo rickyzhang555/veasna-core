@@ -29,6 +29,7 @@ python3 test-vectors/vectors.py | diff - test-vectors/vectors.json && echo OK
 | `groups` | §4.8 (group mailbox tag; an `init` key hand-out to Bob; a group message with its `msg_key` and AAD). Opened by ImCloud's own code. |
 | `mailbox` | §9.1–9.2 (a pass derived for one contact, its public key and signature over an envelope id, a registration signature, the `hello` v2 frame) |
 | `quick_drop` | §6.5 (beacon; a classic Noise XX handshake and a whole one-file drop, frame by frame; a hybrid XXpsk3 + ML-KEM handshake with a fixed ciphertext, as in `pq_wrap`). Checked against ImCloud's own code (snow with the same fixed ephemeral keys). |
+| `own_pins` | §7.4 (six own-device notes to a second device of Alice, applied in order: a delta, a snapshot with a tombstone, an `ask`, an item 11 minutes ahead, two items with one clock and different `dev`, and a note sealed by Bob; with the pins held at the end) |
 | `mldsa` | §2.4.1 (ML-DSA-65 keys, `pq_cert` v1/v2, `pq_device_claim`, `sender_pq_sig`, relay list `pq_sig`). `cryptography` signs with fresh randomness, so the records in `mldsa_records.json` were made by ImCloud's own code (deterministic signing); `vectors.py` rebuilds every signed byte from the spec and verifies each signature. |
 
 Cross-checked on 2026-12-10: a second, independent implementation of the protocol reproduces every

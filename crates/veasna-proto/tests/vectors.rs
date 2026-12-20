@@ -1070,3 +1070,96 @@ fn sticker() {
         assert_eq!(s.check(), None, "{b}");
     }
 }
+
+#[test]
+fn own_pins() {
+    use std::collections::BTreeMap;
+    use veasna_proto::body::Body;
+    use veasna_proto::pins::{CheckedPin, PinItem};
+    let v = v();
+    let (a, b, ac, bc) = certs(&v);
+    let t = &v["own_pins"];
+    let now = t["now_ms"].as_i64().expect("now");
+    let d2 = DeviceKeys::from_secrets(
+        &h32(&t["device2"]["device_sign_seed"]),
+        &h32(&t["device2"]["device_enc_sk"]),
+    );
+    assert_eq!(hex::encode(d2.sign_public()), t["device2"]["device_sign_pub"].as_str().expect("pub"));
+    let me = a.root.public();
+    let sync = a.root.account_sync_keys();
+    let mut held: BTreeMap<([u8; 32], [u8; 32], i64), CheckedPin> = BTreeMap::new();
+    for (n, case) in t["cases"].as_array().expect("cases").iter().enumerate() {
+        let name = case["name"].as_str().expect("name");
+        let body = case["body_json"].as_str().expect("body");
+        // The note seals the same way here (§7.1): to device 2 and the account-sync key.
+        let by_bob = name == "sealed_by_another_root";
+        let (dev, cert) = if by_bob { (&b.dev, &bc) } else { (&a.dev, &ac) };
+        let hlc = T0 + 1000 + n as i64;
+        let k = |base: u8| base + n as u8;
+        let sealed = envelope::seal_with(
+            &Seal {
+                kind: Kind::Edit,
+                conv_uid: dm_conv_uid(&me, &me),
+                mailbox_tag: mailbox_tag(&me),
+                hlc_ms: hlc,
+                random_id: 500 + n as i64,
+                expires_at_ms: hlc + envelope::DEFAULT_TTL_MS,
+                body_json: body,
+                sender: dev,
+                sender_cert: cert,
+                recipients: &[d2.enc_public(), sync.enc_public()],
+                pq_keys: &[],
+                pq_signer: None,
+            },
+            &Randomness {
+                cek: [k(0x70); 32],
+                payload_nonce: [k(0x80); 12],
+                wraps: vec![([k(0x90); 32], [k(0xa0); 12]), ([k(0xb0); 32], [k(0xc0); 12])],
+                kem: vec![],
+            },
+        )
+        .expect("seals");
+        let env: Envelope = serde_json::from_value(case["envelope"].clone()).expect("envelope");
+        assert_eq!(sealed, env, "{name}");
+        // Device 2 opens it, and so does the account-sync key.
+        let opened = env.open(&d2, now, &[]).expect("device 2 opens");
+        assert_eq!(env.open(&sync, now, &[]).expect("sync key opens").body_json, body);
+        // §7.4 Sender: own root, another device; anything else is not applied.
+        if opened.sender_cert.user_root_pub != me || opened.sender_cert.device_sign_pub == d2.sign_public() {
+            assert_eq!(case["expect"], "ignored", "{name}");
+            continue;
+        }
+        let pins = Body::parse(&opened.body_json).own_pins.expect("own_pins");
+        assert_eq!(pins.v, 1);
+        if pins.ask && !pins.snapshot {
+            assert_eq!(case["expect"], "answered", "{name}");
+            assert!(pins.items.is_empty());
+            continue;
+        }
+        let mut applied = 0;
+        for item in &pins.items {
+            let Some(p) = item.check(now) else { continue };
+            let key = (p.conv, p.author, p.random_id);
+            if p.beats(held.get(&key).map(|h| (h.clock, &h.dev[..]))) {
+                held.insert(key, p);
+                applied += 1;
+            }
+        }
+        match case["expect"].as_str().expect("expect") {
+            "merged" => assert_eq!(applied, pins.items.len(), "{name}"),
+            "ignored" => assert_eq!(applied, 0, "{name}"),
+            "higher dev wins" => {
+                let top = pins.items.iter().max_by(|x, y| x.dev.cmp(&y.dev)).expect("items");
+                let key = held.values().find(|p| p.random_id == 8).expect("held");
+                assert_eq!(&key.to_item(), top, "{name}");
+            }
+            other => panic!("unknown expectation {other}"),
+        }
+    }
+    let sort = |mut l: Vec<PinItem>| {
+        l.sort_by(|x, y| (&x.author, &x.target_id).cmp(&(&y.author, &y.target_id)));
+        l
+    };
+    let want: Vec<PinItem> = serde_json::from_value(t["final"].clone()).expect("final");
+    assert_eq!(sort(held.values().map(CheckedPin::to_item).collect()), sort(want));
+}

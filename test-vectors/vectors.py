@@ -463,6 +463,61 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
         "message": {"body_json": msg_body.decode(), "msg_key": key.hex(), "aad_hex": aad.hex(), "envelope": env},
     }
 
+
+# §7.4: own-device pins
+def own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert):
+    """Notes from alice's device 1 to her device 2 (sign 04 x 32, enc 05 x 32), applied in order."""
+    DAY = 86_400_000
+    A, B = ed_pub(a_root), ed_pub(b_root)
+    a2_sign, a2_enc = b"\x04" * 32, b"\x05" * 32
+    sync_pub = x_pub(hkdf(None, a_root, b"ImCloud-AccountSync-X25519-v1\0"))
+    own_conv, own_mbox = dm_uid(A, A), mailbox(A)
+    chat = dm_uid(A, B).hex()
+    d1, d2 = ed_pub(a_sign).hex(), ed_pub(a2_sign).hex()
+    now = T0 + 3_600_000  # the receiver's clock
+
+    def item(author, target, pinned, clock, dev):
+        return {"conv": chat, "author": author.hex(), "target_id": target, "pinned": pinned,
+                "clock": clock, "dev": dev}
+
+    def note(n, own_pins, sign=a_sign, cert_raw=a_cert):
+        body = json.dumps({"p2p_only": True, "own_pins": own_pins}, separators=(",", ":")).encode()
+        hlc = T0 + 1000 + n
+        env, _, _ = seal("edit", own_conv, own_mbox, hlc, 500 + n, hlc + 30 * DAY, sign, cert_raw, body,
+                         bytes([0x70 + n]) * 32, bytes([0x80 + n]) * 12,
+                         [(x_pub(a2_enc), bytes([0x90 + n]) * 32, bytes([0xa0 + n]) * 12),
+                          (sync_pub, bytes([0xb0 + n]) * 32, bytes([0xc0 + n]) * 12)])
+        return {"body_json": body.decode(), "envelope": env}
+
+    tie_hi = max(d1, d2)
+    cases = [
+        dict(note(0, {"v": 1, "items": [item(B, "42", True, T0 + 100, d1)]}), name="delta", expect="merged"),
+        dict(note(1, {"v": 1, "snapshot": True, "as_of": T0 + 200, "items": [
+            item(B, "42", False, T0 + 150, d1),
+            item(A, "-4611686018427387903", True, T0 + 120, d1)]}), name="snapshot_with_tombstone", expect="merged"),
+        dict(note(2, {"v": 1, "ask": True}), name="ask", expect="answered"),
+        dict(note(3, {"v": 1, "items": [item(A, "7", True, now + 11 * 60_000, d1)]}), name="eleven_minutes_ahead",
+             expect="ignored"),
+        dict(note(4, {"v": 1, "items": [item(A, "8", True, T0 + 300, d1), item(A, "8", False, T0 + 300, d2)]}),
+             name="one_clock_two_devs", expect="higher dev wins"),
+        dict(note(5, {"v": 1, "items": [item(A, "9", True, T0 + 400, ed_pub(b_sign).hex())]}, b_sign, b_cert),
+             name="sealed_by_another_root", expect="ignored"),
+    ]
+    return {
+        "input": ("alice's device 1 (the alice keys) seals own-device notes (§7.1) to her device 2 (sign seed 04 x 32, "
+                  "enc sk 05 x 32) and the account-sync key; note n has hlc T0+1000+n, random_id 500+n, CEK (70+n) x 32, "
+                  "payload nonce (80+n) x 12, wraps ((90+n) x 32, (a0+n) x 12) and ((b0+n) x 32, (c0+n) x 12). The last "
+                  "one is sealed by bob's device into alice's own conversation. Device 2 applies them in order at now_ms."),
+        "now_ms": now,
+        "device2": {"device_sign_seed": a2_sign.hex(), "device_sign_pub": d2, "device_enc_sk": a2_enc.hex()},
+        "cases": cases,
+        "final": [
+            {"conv": chat, "author": A.hex(), "target_id": "-4611686018427387903", "pinned": True, "clock": T0 + 120, "dev": d1},
+            {"conv": chat, "author": A.hex(), "target_id": "8", "pinned": tie_hi == d1, "clock": T0 + 300, "dev": tie_hi},
+            {"conv": chat, "author": B.hex(), "target_id": "42", "pinned": False, "clock": T0 + 150, "dev": d1},
+        ],
+    }
+
 # ---------------------------------------------------------------- Noise (§6.5.3)
 
 def noise_hkdf(ck, ikm, n):
@@ -784,6 +839,7 @@ def main():
         "cert_announcement": cert_announcement(A, a_cert, T0),
         "link": link_vectors(),
         "quick_drop": quick_drop_vectors(T0, a_sign, a_enc, a_cert, b_sign, b_enc, b_cert),
+        "own_pins": own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert),
         "mldsa": mldsa_vectors(T0, a_root, a_sign, a_cert, sig_input, rl_seed,
                                b"imcloud-relay-list-v1\0" + list_str.encode()),
     }

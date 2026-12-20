@@ -802,6 +802,7 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `p2p_sync` | §7.1 | note to own mailbox | Contacts on all own devices |
 | `mailbox_helper` | §9.3 | note | Where my offline mail waits |
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
+| `own_pins` | §7.4 | note to own mailbox, own devices only | Personal pins on all own devices |
 
 **Long text.** A text over 4,096 characters (Unicode scalar values) goes as several `message`
 envelopes in order, as Nokor IM sends it: each part is cut at the last line break within 4,096
@@ -1824,6 +1825,68 @@ this device's local networks change.
 (§3.1) and the `hello` / `hello_ok` `hint` (§6.2) sent to any other account carry only the relay
 and public addresses.
 
+### 7.4 Pins
+
+Pins are personal: each account pins messages for itself. They follow the account's devices,
+and nobody else ever sees them. Secret chats put no pins on the wire.
+
+An `own_pins` note carries changes, an ask, or a snapshot, with this field alone (§4.5):
+
+```json
+"own_pins": { "v": 1,
+  "items": [ { "conv": "<the conversation: DM conversation id or group_uid, 64 hex>",
+               "author": "<the message author's root, 64 hex>",
+               "target_id": "-4611686018427387903",
+               "pinned": true, "clock": 1760000000123,
+               "dev": "<the device that pinned: its signing key, 64 hex>" } ] }
+```
+
+**Addressing.** As every own-device note (§7.1): `conv_uid` = the DM conversation id of (root,
+root), `mailbox_tag` = the account's own mailbox, sealed to every known device of the account
+**and** the account-sync key. `expires_at_ms` = `hlc_ms` + 30 days.
+
+| Rule | |
+|---|---|
+| Key | `(conv, author, target_id)`. `conv` is the conversation the message is in (§2.5 DM conversation id, or the `group_uid`, §4.8). `target_id` is the message's `random_id` as a decimal string, like the other `*_target_id` fields (§4.5). A local row id never leaves the device. |
+| Order | The larger `(clock, dev)` wins: `clock` as a number, then `dev` as hex text. Equal means already known: nothing happens. |
+| Merge | An item wins when its `(clock, dev)` is greater than what is held for that key, and loses otherwise. An unpin is an item with `pinned: false`. It is kept as a tombstone for as long as the chat exists. A device's own pin or unpin takes a `clock` past the one it holds for that key. |
+| Ahead of time | Ignore an item whose `clock` is more than 10 minutes ahead of your clock (§12). |
+| Malformed | An item with a key that isn't 64 lowercase hex, or a `target_id` that isn't a decimal i64, is ignored on its own; the rest of the note still counts. |
+| Cap | The newest 100 pinned items of a conversation are shown. Nothing is evicted or sent for the cap. |
+| Sender | Own root, another device. Anything else is ignored and not applied. |
+| Size | At most 200 items per note, and never more than keeps the envelope under 64 KiB (§11). More items go in more notes. |
+| Secret chats | Never in a note. |
+
+**Sending.** A pin or unpin on this device marks its row *to send*. To-send rows leave within
+about 3 s: one note per conversation, each row once with its latest state. A row stays *to send*
+until its note is queued, so a restart sends it once. A failed send keeps the delivery back-off;
+nothing is re-marked on a short timer. Applying a note never marks anything.
+
+**Snapshot.** `{"own_pins": {"v": 1, "ask": true}}` asks for one. A device answers with
+`{"own_pins": {"v": 1, "snapshot": true, "as_of": <its clock>, "items": […]}}`: everything it
+holds, tombstones included, newest first, at most 2,000 items, in as many notes as it takes. A
+device answers even when it holds nothing (one note with no `items`). It answers a given device at
+most once per 30 minutes, and a snapshot is never answered.
+
+A snapshot is merged item by item like any other note. It never means "not listed = unpinned".
+
+A device asks at most once a day: when it starts or comes back online and its last ask was more
+than 24 hours ago. Asking matters because the own mailbox is shared: the first device to fetch a
+note acknowledges it (§9.2), so a device that was away can miss a pin or an unpin made meanwhile.
+
+**Older pins.** An app that kept pins on one device only (by its local message id) converts them
+once: it looks up each pinned message's `random_id` and author, and marks the row to send. Rows
+whose message is gone or deleted are dropped, and the app says how many. Until that conversion is
+in, an app must not send `own_pins`.
+
+*Note (Lite):* Lite has no secret chats. It asks whenever it runs and its last ask is more than
+24 hours old (checked every few seconds), and its own pins and the converted ones carry this
+device's signing key in `dev`.
+
+**Why it can't loop.** Applying a note never marks a row; a snapshot is sent only to answer an
+`ask`, at most once per 30 minutes per asking device, and is never answered; an `ask` goes at
+most once a day per device. No digest that devices compare includes pins.
+
 ## 8. Linking a new device
 
 **Goal:** add a computer or phone to your account by typing a code or scanning a QR code,
@@ -2237,6 +2300,9 @@ stays.
 | Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
 | Media preview thumbnail (`thumb_b64`) | JPEG, long side 96 px, 4 096 bytes before base64 (§5.4) |
 | Sticker file | static WebP, one side 512 px, 256 KiB (§5.6) |
+| Items per `own_pins` note | 200, and the envelope under 64 KiB (§7.4) |
+| Items per `own_pins` snapshot answer | 2,000 (§7.4) |
+| Pins shown per conversation | 100, the newest by `(clock, dev)` (§7.4) |
 
 ## 12. Time
 
@@ -2258,6 +2324,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | §7.4 (new): personal pins on all of an account's devices. An `own_pins` own-device note (§7.1 sealing) carries items keyed by `(conv, author, target_id)` with `pinned`, `clock` and `dev`; the larger `(clock, dev)` wins, unpins stay as tombstones, items over 10 minutes ahead are ignored. Pins made on a device leave within about 3 s, one note per conversation; applying a note marks nothing. A device asks for a snapshot (`ask`) at most once a day, and answers an asking device at most once per 30 minutes (`snapshot`, `as_of`, ≤ 2,000 items); a snapshot is never answered. Local pins of older Lite builds convert once. §4.5 row, §11 rows, vector `own_pins`. Optional field that travels alone; no version bump (veasna-core#71). |
 | 2026-12-20 | §5.6.3 (new): P2P sticker packs. The app makes any picture into a 512 px static WebP under 256 KiB; one of the creator's devices signs the pack document (`veasna-stpack-v1`, at most 64 KiB, 1–100 stickers, `version` going up) and hands it and its files to up to two of the person's mailbox relays that offer `stickers` (`stk_put`, `stk_file`); anyone reads `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>` over HTTPS. Relays sign a first-seen claim per file (`veasna-stclaim-v1`), so a copied picture shows its first publisher. Packs stay 30 days after their last use. `p2p:` stickers can now be sent (nokor-im/nokor #335). |
 | 2026-12-20 | §5.6 (new): stickers. A `message` with `text` = the emoji and a `sticker` reference `{src, pack, id, sha256, size, w, h, emoji, kind}`; no bytes travel. Sources `builtin` (the shared `veasna-im/stickers` packs), `server:<host>` (a Nokor IM Main Server's public `/stickers/` files and packs, §5.6.2) and `p2p:<root>` (reserved, §5.6.3). The receiver checks every file against `size` and `sha256` wherever it came from, shows a fixed 160 pt box with the emoji until then, never in an album. §11 row. Older apps show the emoji as text (nokor-im/nokor #335). |
 | 2026-12-20 | §5.4 (new): one media profile for every app (photos JPEG 85 at most 2048 px; video faststart MP4, H.264, short side at most 720 px, 30 fps, about 2 Mbit/s, keyframes every 2 s, AAC 96 kbit/s; voice AAC-LC mono about 32 kbit/s), the same numbers as Nokor IM; files sent as files keep their bytes and open in the system's app. Optional preview fields in `blob`: `width`, `height`, `duration_ms`, `thumb_b64` (JPEG, long side 96 px, 4 KiB), each ignored on its own when out of range; §11 row. §5.5 (new): play while downloading: chunks may be opened before the blob's hash is checked, parts are asked for in order, a seek may move a part to the front of the next `need`. No new frame; older apps show the file without a preview (veasna-desktop #44). |

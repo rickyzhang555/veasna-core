@@ -20,6 +20,7 @@ pub mod nearby;
 pub mod net;
 mod own;
 mod people;
+mod pins;
 mod wallpaper;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
@@ -1681,58 +1682,6 @@ impl Core {
         body.voice_note = old.voice_note;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Pinned messages (local encrypted store)
-
-    /// Pins a message in `chat` so the UI can keep it at the top of the conversation.
-    pub fn pin_message(&mut self, chat: &PublicKey, message_id: i64, now_ms: i64) -> Result<()> {
-        let conv = self.conv_of(chat)?;
-        let exists: bool = self.store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND conv = ?2 AND deleted = 0)",
-            params![message_id, &conv[..]],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(Error::Invalid("no such message in this chat"));
-        }
-        self.store.db.execute(
-            "INSERT INTO pinned_messages (conv, message_id, pinned_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(conv, message_id) DO UPDATE SET pinned_ms = ?3",
-            params![&conv[..], message_id, now_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Removes a pinned message from `chat`.
-    pub fn unpin_message(&mut self, chat: &PublicKey, message_id: i64) -> Result<()> {
-        let conv = self.conv_of(chat)?;
-        self.store.db.execute(
-            "DELETE FROM pinned_messages WHERE conv = ?1 AND message_id = ?2",
-            params![&conv[..], message_id],
-        )?;
-        Ok(())
-    }
-
-    /// Pinned messages for `chat`, newest pinned first (skipping any that were later deleted).
-    pub fn pinned_messages(&self, chat: &PublicKey) -> Result<Vec<Message>> {
-        let conv = self.conv_of(chat)?;
-        let mut stmt = self.store.db.prepare(
-            "SELECT p.message_id FROM pinned_messages p
-             JOIN messages m ON m.id = p.message_id
-             WHERE p.conv = ?1 AND m.deleted = 0
-             ORDER BY p.pinned_ms DESC",
-        )?;
-        let ids: Vec<i64> =
-            stmt.query_map(params![&conv[..]], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(m) = self.message(id)? {
-                out.push(m);
-            }
-        }
-        Ok(out)
     }
 
     /// What opening a message's file needs ([`files::open_file`]): an app streams a big file to

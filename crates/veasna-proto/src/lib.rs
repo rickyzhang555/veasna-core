@@ -24,6 +24,7 @@ pub mod mldsa;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nearby;
 pub mod pairing;
+pub mod pins;
 pub mod pq;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quickdrop;

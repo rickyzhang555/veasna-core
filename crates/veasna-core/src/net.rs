@@ -21,6 +21,7 @@ use veasna_proto::pairing;
 use zeroize::Zeroizing;
 
 pub mod partial;
+mod pins;
 mod relay_admin;
 mod stickers;
 pub use relay_admin::AdminActionDone;
@@ -394,6 +395,7 @@ impl Node {
         tokio::spawn(Self::reputation_loop(node.clone()));
         tokio::spawn(Self::history_loop(node.clone()));
         tokio::spawn(Self::relay_admin_loop(node.clone()));
+        tokio::spawn(Self::pins_loop(node.clone()));
         if let Some(dir) = cfg.quick_drop {
             match crate::quickdrop::QuickDrop::start(&node, dir).await {
                 Ok(q) => {

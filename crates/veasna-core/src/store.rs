@@ -6,7 +6,7 @@
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     // 1: account, devices, contacts, envelopes, messages, outbox
     r#"
     CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB NOT NULL);
@@ -233,6 +233,35 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conv, message_id)
     );
     CREATE INDEX IF NOT EXISTS pinned_conv ON pinned_messages(conv, pinned_ms);
+    "#,
+    // 18: pins that follow the account's devices (§7.4): keyed by conversation, author root and
+    // the message's random_id, with the (clock, dev) that set them; an unpin stays as a tombstone.
+    // The local pins of 17 are converted once (dev = this device's signing key, read from its
+    // certificate: bytes 48..80, §2.2) and marked to send; rows whose message is gone or deleted
+    // are dropped and counted. The old table is kept, empty.
+    r#"
+    CREATE TABLE IF NOT EXISTS own_pins (
+        conv BLOB NOT NULL,
+        author BLOB NOT NULL,
+        random_id INTEGER NOT NULL,
+        pinned INTEGER NOT NULL,
+        clock INTEGER NOT NULL,
+        dev BLOB NOT NULL,
+        to_send INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (conv, author, random_id)
+    );
+    CREATE INDEX IF NOT EXISTS own_pins_shown ON own_pins(conv, pinned, clock);
+    CREATE TABLE IF NOT EXISTS own_pins_answered (device BLOB PRIMARY KEY, at_ms INTEGER NOT NULL);
+    INSERT INTO meta (k, v) SELECT 'own_pins_dropped', CAST(CAST(count(*) AS TEXT) AS BLOB) FROM pinned_messages p
+        WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = p.message_id AND m.conv = p.conv AND m.deleted = 0)
+        ON CONFLICT(k) DO UPDATE
+        SET v = CAST(CAST(CAST(v AS TEXT) + CAST(excluded.v AS TEXT) AS TEXT) AS BLOB);
+    INSERT OR IGNORE INTO own_pins (conv, author, random_id, pinned, clock, dev, to_send)
+        SELECT p.conv, m.sender_root, m.random_id, 1, p.pinned_ms,
+               coalesce((SELECT substr(v, 49, 32) FROM meta WHERE k = 'cert'), zeroblob(32)), 1
+        FROM pinned_messages p JOIN messages m ON m.id = p.message_id AND m.conv = p.conv
+        WHERE m.deleted = 0;
+    DELETE FROM pinned_messages;
     "#,
 ];
 

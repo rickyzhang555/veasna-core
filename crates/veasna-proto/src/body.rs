@@ -310,6 +310,9 @@ pub struct Body {
     /// Relays (URLs) the sending device is now an admin of, so the others stop inviting it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub relay_admin_done: Option<Vec<String>>,
+    /// Personal pins on all own devices (§7.4). Own notes only.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub own_pins: Option<crate::pins::OwnPins>,
 }
 
 /// The longest text one message carries, in characters. A longer text goes as several messages
