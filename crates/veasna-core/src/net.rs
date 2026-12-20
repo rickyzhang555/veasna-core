@@ -1035,6 +1035,10 @@ impl Node {
             if let Err(e) = self.core().announce_pq_sig(now_ms()) {
                 tracing::debug!("post-quantum signature records: {e}");
             }
+            // Group healing rekeys, invites going again and capability notes (§4.8.7–§4.8.10).
+            if let Err(e) = self.core().run_group_tasks(now_ms()) {
+                tracing::debug!("group tasks: {e}");
+            }
             // Unanswered contact requests go again, above all once we can be reached (§3.3).
             match self.core().resend_requests(now_ms()) {
                 Ok(n) if n > 0 => tracing::debug!("sent {n} unanswered contact requests again"),

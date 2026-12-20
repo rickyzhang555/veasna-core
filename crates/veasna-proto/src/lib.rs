@@ -14,6 +14,7 @@ pub mod envelope;
 mod error;
 pub mod frames;
 pub mod group;
+pub mod group_admin;
 pub mod honour;
 pub mod identity;
 pub mod link;

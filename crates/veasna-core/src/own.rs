@@ -427,6 +427,12 @@ impl Core {
         new_device: bool,
         now_ms: i64,
     ) -> Result<Event> {
+        if let Some(c) = &body.device_caps {
+            if let Some(cert) = self.known_device(from, now_ms)? {
+                self.take_caps(&cert, c, now_ms)?;
+            }
+            return Ok(Event::Ignored);
+        }
         if let Some(wall) = &body.wallpaper {
             return Ok(if self.merge_wallpaper(wall, now_ms)? {
                 Event::ContactsChanged

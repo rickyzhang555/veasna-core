@@ -304,6 +304,18 @@ pub struct Body {
     /// Contacts on all own devices (§7.1).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub p2p_sync: Option<P2pSync>,
+    /// Asks an approved contact to join a group (§4.8.8). Alone in a 1:1 note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_invite: Option<crate::group_admin::GroupInvite>,
+    /// The answer to a `group_invite` (§4.8.8). Alone in a 1:1 note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_invite_reply: Option<crate::group_admin::GroupInviteReply>,
+    /// "Your account is no longer in this group" (§4.8.9). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_removed: Option<crate::group_admin::GroupRemoved>,
+    /// What the sending device's app supports (§4.8.10). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub device_caps: Option<crate::group_admin::DeviceCaps>,
     /// Relay admin invites for the account's other devices (§9.7.1). Own notes only.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub relay_admin_share: Option<Vec<crate::relay_admin::AdminShare>>,

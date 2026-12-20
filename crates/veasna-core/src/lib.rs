@@ -24,6 +24,7 @@ mod pins;
 mod wallpaper;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
+mod group_admin;
 mod groups;
 mod pq;
 mod pqsig;
@@ -35,6 +36,7 @@ pub mod sticker_maker;
 pub mod stickers;
 mod store;
 mod voice;
+pub use group_admin::GroupInviteView;
 pub use groups::{Group, GroupMember};
 pub use pq::PqStatus;
 
@@ -270,6 +272,12 @@ pub enum Event {
     /// A group was created, got a new key, member list or title, or we left it (§4.8).
     GroupChanged {
         group_hex: String,
+    },
+    /// An approved contact invites this account into a group (§4.8.8): ask to accept or decline.
+    GroupInvite {
+        group_hex: String,
+        from_hex: String,
+        title: String,
     },
 }
 
@@ -764,6 +772,30 @@ impl Core {
         chat_item: bool,
         now_ms: i64,
     ) -> Result<Envelope> {
+        self.send_with(to, kind, body, chat_item, envelope::DEFAULT_TTL_MS, now_ms)
+    }
+
+    /// A 1:1 note that lives `ttl_ms` (§4.8.8 invites live 7 days).
+    pub(crate) fn send_ttl(
+        &mut self,
+        to: &PublicKey,
+        kind: Kind,
+        body: &Body,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Envelope> {
+        self.send_with(to, kind, body, false, ttl_ms, now_ms)
+    }
+
+    fn send_with(
+        &mut self,
+        to: &PublicKey,
+        kind: Kind,
+        body: &Body,
+        chat_item: bool,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Envelope> {
         if self.is_group(to)? {
             return self.send_group(to, kind, body, chat_item, now_ms);
         }
@@ -791,7 +823,7 @@ impl Core {
             mailbox_tag: mailbox_tag(to),
             hlc_ms: hlc,
             random_id: random_i64(),
-            expires_at_ms: hlc + envelope::DEFAULT_TTL_MS,
+            expires_at_ms: hlc + ttl_ms,
             body_json: &body_json,
             sender: &self.dev,
             sender_cert: &self.cert,
@@ -999,6 +1031,8 @@ impl Core {
                 self.take_group_event(&opened, ev, now_ms)?
             } else if let Some(d) = &body.group_devices {
                 self.take_group_devices(&opened, d, now_ms)?
+            } else if let Some(r) = &body.group_removed {
+                self.take_group_removed(&opened, r)?
             } else {
                 return Ok(Event::Ignored);
             };
@@ -1156,6 +1190,17 @@ impl Core {
             }
             if let Some(up_to) = body.read_up_to_ms {
                 return self.take_read(&sender, &peer, up_to);
+            }
+            // Groups (§4.8.8, §4.8.10): only approved contacts and our own devices get this far.
+            if let Some(inv) = &body.group_invite {
+                return self.take_group_invite(&opened, &peer, inv, now_ms);
+            }
+            if let Some(r) = &body.group_invite_reply {
+                return self.take_group_invite_reply(&opened, r, now_ms);
+            }
+            if let Some(c) = &body.device_caps {
+                self.take_caps(&opened.sender_cert, c, opened.hlc_ms)?;
+                return Ok(Event::Ignored);
             }
             if let Some(ids) = &body.voice_played {
                 return self.take_played(&sender, &peer, ids);

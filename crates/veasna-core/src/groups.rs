@@ -29,6 +29,17 @@ pub struct Group {
     pub members: Vec<GroupMember>,
     /// This device left the group: it keeps the history but sends and receives nothing.
     pub left: bool,
+    /// An admin took this account out of the group (§4.8.9); `left` is set too.
+    pub removed: bool,
+    /// The admins of the newest epoch (§4.8.7), root hex. Empty: an unmanaged group.
+    pub admins: Vec<String>,
+    /// This account is an admin.
+    pub i_admin: bool,
+    /// Every member's app supports group admins (§4.8.10): admin tools, Claim admin and invites
+    /// are shown only then.
+    pub all_support_admin: bool,
+    /// The last change of this group that was refused, in plain words; empty when none.
+    pub notice: String,
     pub last: Option<Message>,
     pub unread: u32,
     pub updated_ms: i64,
@@ -43,13 +54,38 @@ pub struct GroupMember {
     pub me: bool,
     /// An approved contact.
     pub contact: bool,
+    /// An admin of the newest epoch (§4.8.7).
+    pub admin: bool,
+    /// Their app supports group admins (§4.8.10).
+    pub supports_admin: bool,
 }
 
-struct Row {
-    title: String,
-    epoch: u64,
-    members: Vec<PublicKey>,
-    left: bool,
+pub(crate) struct Row {
+    pub(crate) title: String,
+    pub(crate) epoch: u64,
+    pub(crate) members: Vec<PublicKey>,
+    pub(crate) left: bool,
+    /// As stored; only those who are members count (§4.8.7).
+    pub(crate) admins: Vec<PublicKey>,
+    pub(crate) claim_by: Option<PublicKey>,
+    pub(crate) removed: bool,
+}
+
+impl Row {
+    /// The admins of the newest epoch.
+    pub(crate) fn current_admins(&self) -> Vec<PublicKey> {
+        self.admins.iter().filter(|a| self.members.contains(a)).copied().collect()
+    }
+
+    pub(crate) fn held(&self) -> veasna_proto::group_admin::Held {
+        veasna_proto::group_admin::Held {
+            epoch: self.epoch,
+            members: self.members.clone(),
+            admins: self.admins.clone(),
+            title: self.title.clone(),
+            claim_by: self.claim_by,
+        }
+    }
 }
 
 fn random32() -> [u8; 32] {
@@ -58,11 +94,11 @@ fn random32() -> [u8; 32] {
     b
 }
 
-fn members_json(m: &[PublicKey]) -> String {
+pub(crate) fn members_json(m: &[PublicKey]) -> String {
     serde_json::to_string(&m.iter().map(hex::encode).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
 }
 
-fn parse_members(s: &str) -> Vec<PublicKey> {
+pub(crate) fn parse_members(s: &str) -> Vec<PublicKey> {
     serde_json::from_str::<Vec<String>>(s)
         .unwrap_or_default()
         .iter()
@@ -71,12 +107,12 @@ fn parse_members(s: &str) -> Vec<PublicKey> {
 }
 
 impl Core {
-    fn group_row(&self, uid: &[u8; 32]) -> Result<Option<Row>> {
+    pub(crate) fn group_row(&self, uid: &[u8; 32]) -> Result<Option<Row>> {
         Ok(self
             .store
             .db
             .query_row(
-                "SELECT title, epoch, members, left FROM groups WHERE uid = ?1",
+                "SELECT title, epoch, members, left, admins, claim_by, removed FROM groups WHERE uid = ?1",
                 params![&uid[..]],
                 |r| {
                     Ok(Row {
@@ -84,6 +120,9 @@ impl Core {
                         epoch: r.get::<_, i64>(1)? as u64,
                         members: parse_members(&r.get::<_, String>(2)?),
                         left: r.get(3)?,
+                        admins: parse_members(&r.get::<_, String>(4)?),
+                        claim_by: r.get::<_, Option<Vec<u8>>>(5)?.and_then(|b| key32(&b).ok()),
+                        removed: r.get(6)?,
                     })
                 },
             )
@@ -113,7 +152,7 @@ impl Core {
         k.map(|k| key32(&k)).transpose()
     }
 
-    fn check_new_members(&self, members: &[PublicKey], now_ms: i64) -> Result<Vec<PublicKey>> {
+    pub(crate) fn check_new_members(&self, members: &[PublicKey], now_ms: i64) -> Result<Vec<PublicKey>> {
         let me = self.root();
         let mut list: Vec<PublicKey> = vec![me];
         for m in members {
@@ -147,20 +186,24 @@ impl Core {
         }
         let uid = random32();
         let key = random32();
+        let me = [self.root()];
         self.store.db.execute(
-            "INSERT INTO groups (uid, title, epoch, members, created_ms, updated_ms) VALUES (?1, ?2, 1, ?3, ?4, ?4)",
-            params![&uid[..], title, members_json(&list), now_ms],
+            "INSERT INTO groups (uid, title, epoch, members, admins, created_ms, updated_ms) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5)",
+            params![&uid[..], title, members_json(&list), members_json(&me), now_ms],
         )?;
         self.store.db.execute(
             "INSERT INTO group_keys (uid, epoch, key) VALUES (?1, 1, ?2)",
             params![&uid[..], &key[..]],
         )?;
-        self.hand_out(&uid, "init", &title, 1, &key, &list, &list, now_ms)?;
+        // The creator is the first admin (§4.8.5).
+        self.hand_out(&uid, "init", &title, 1, &key, &list, Some(&me), &list, now_ms)?;
         self.group(&uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
     /// A new key for a new member list or title (`rotate_key`, §4.8.5). Removed members never get
-    /// it. Only members who are approved contacts can be added.
+    /// it, and are told (§4.8.9). Only members who are approved contacts can be added. In a group
+    /// with admins only an admin may change members or title, and no admin can be taken out
+    /// (§4.8.7).
     pub fn update_group(
         &mut self,
         uid: &[u8; 32],
@@ -168,7 +211,21 @@ impl Core {
         members: Option<&[PublicKey]>,
         now_ms: i64,
     ) -> Result<Group> {
+        self.rotate_group(uid, title, members, None, now_ms)
+    }
+
+    /// [`Core::update_group`], with admins to add (`add_admins`, members only).
+    pub(crate) fn rotate_group(
+        &mut self,
+        uid: &[u8; 32],
+        title: Option<&str>,
+        members: Option<&[PublicKey]>,
+        add_admins: Option<&[PublicKey]>,
+        now_ms: i64,
+    ) -> Result<Group> {
         let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
+        let me = self.root();
+        let cur = g.current_admins();
         let list = match members {
             None => g.members.clone(),
             Some(m) => {
@@ -186,9 +243,28 @@ impl Core {
                 keep
             }
         };
-        let title = match title {
+        let title: String = match title {
             Some(t) if !t.trim().is_empty() => t.trim().chars().take(MAX_TITLE).collect(),
             _ => g.title.clone(),
+        };
+        let changes = list != g.members || title != g.title || add_admins.is_some_and(|a| !a.is_empty());
+        let admins: Option<Vec<PublicKey>> = if cur.is_empty() {
+            None
+        } else {
+            if changes && !cur.contains(&me) {
+                return Err(Error::Invalid("only an admin can change this group"));
+            }
+            if cur.iter().any(|a| !list.contains(a)) {
+                return Err(Error::Invalid("an admin can't be taken out of the group"));
+            }
+            let mut a = cur.clone();
+            for x in add_admins.unwrap_or_default() {
+                if list.contains(x) && !a.contains(x) {
+                    a.push(*x);
+                }
+            }
+            a.sort();
+            Some(a)
         };
         let epoch = self.highest_epoch(uid)? + 1;
         let key = random32();
@@ -197,10 +273,22 @@ impl Core {
             params![&uid[..], epoch as i64, &key[..]],
         )?;
         self.store.db.execute(
-            "UPDATE groups SET title = ?2, epoch = ?3, members = ?4, updated_ms = ?5 WHERE uid = ?1",
-            params![&uid[..], title, epoch as i64, members_json(&list), now_ms],
+            "UPDATE groups SET title = ?2, epoch = ?3, members = ?4, updated_ms = ?5, admins = ?6, claim_by = NULL,
+             notice = '' WHERE uid = ?1",
+            params![
+                &uid[..],
+                title,
+                epoch as i64,
+                members_json(&list),
+                now_ms,
+                members_json(admins.as_deref().unwrap_or(&g.admins))
+            ],
         )?;
-        self.hand_out(uid, "rotate_key", &title, epoch, &key, &list, &list, now_ms)?;
+        self.hand_out(uid, "rotate_key", &title, epoch, &key, &list, admins.as_deref(), &list, now_ms)?;
+        // Members taken out are told, so their group stops (§4.8.9).
+        for gone in g.members.iter().filter(|m| !list.contains(m) && **m != me) {
+            self.send_removed(uid, gone, epoch, false, now_ms)?;
+        }
         self.group(uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
@@ -211,17 +299,24 @@ impl Core {
         let Some(g) = self.group_row(uid)? else { return Ok(()) };
         if !g.left {
             let rest: Vec<PublicKey> = g.members.iter().filter(|m| **m != me).copied().collect();
+            let cur = g.current_admins();
+            if !rest.is_empty() && cur == [me] {
+                return Err(Error::Invalid("make someone else an admin before you leave"));
+            }
             if !rest.is_empty() {
                 let epoch = self.highest_epoch(uid)? + 1;
                 let key = random32();
+                let admins: Option<Vec<PublicKey>> =
+                    (!cur.is_empty()).then(|| cur.iter().filter(|a| **a != me).copied().collect());
                 // Our own other devices get the new list too, so they leave as well.
                 let mut to = rest.clone();
                 to.push(me);
-                self.hand_out(uid, "rotate_key", "", epoch, &key, &rest, &to, now_ms)?;
+                self.hand_out(uid, "rotate_key", "", epoch, &key, &rest, admins.as_deref(), &to, now_ms)?;
                 self.store.db.execute(
                     "UPDATE groups SET epoch = ?2, members = ?3 WHERE uid = ?1",
                     params![&uid[..], epoch as i64, members_json(&rest)],
                 )?;
+                self.send_removed(uid, &me, epoch, true, now_ms)?;
             }
         }
         self.store.db.execute(
@@ -231,7 +326,7 @@ impl Core {
         Ok(())
     }
 
-    fn highest_epoch(&self, uid: &[u8; 32]) -> Result<u64> {
+    pub(crate) fn highest_epoch(&self, uid: &[u8; 32]) -> Result<u64> {
         let e: Option<i64> = self.store.db.query_row(
             "SELECT max(epoch) FROM group_keys WHERE uid = ?1",
             params![&uid[..]],
@@ -251,10 +346,14 @@ impl Core {
         epoch: u64,
         key: &[u8; 32],
         members: &[PublicKey],
+        admins: Option<&[PublicKey]>,
         to: &[PublicKey],
         now_ms: i64,
     ) -> Result<()> {
-        let ev = GroupEvent::new(action, uid, title, epoch, key, members);
+        let mut ev = GroupEvent::new(action, uid, title, epoch, key, members);
+        if let Some(a) = admins {
+            ev = ev.with_admins(a);
+        }
         let body = Body {
             text: Some(String::new()),
             group_event: Some(ev),
@@ -265,14 +364,19 @@ impl Core {
             Body { group_devices: Some(self.member_devices(uid, members, now_ms)?), ..Body::default() };
         for root in to {
             for json in [body.to_json(), devices_note.to_json()] {
-                self.hand_out_one(uid, root, &json, now_ms)?;
+                self.hand_out_one(uid, root, &json, 0, now_ms)?;
             }
         }
         Ok(())
     }
 
     /// What we know of the members' devices and relays, for `group_devices` (§4.8.6).
-    fn member_devices(&self, uid: &[u8; 32], members: &[PublicKey], now_ms: i64) -> Result<GroupDevices> {
+    pub(crate) fn member_devices(
+        &self,
+        uid: &[u8; 32],
+        members: &[PublicKey],
+        now_ms: i64,
+    ) -> Result<GroupDevices> {
         let me = self.root();
         let mut out = Vec::new();
         for m in members {
@@ -362,7 +466,15 @@ impl Core {
     }
 
     /// One sealed kind-7 envelope to one account (§4.8.2).
-    fn hand_out_one(&mut self, uid: &[u8; 32], root: &PublicKey, json: &str, now_ms: i64) -> Result<()> {
+    /// `ttl_ms` 0 makes it sticky (`expires_at_ms` 0), as key hand-outs are.
+    pub(crate) fn hand_out_one(
+        &mut self,
+        uid: &[u8; 32],
+        root: &PublicKey,
+        json: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<()> {
         let me = self.root();
         {
             let devices: Vec<DeviceCert> = if *root == me {
@@ -389,7 +501,7 @@ impl Core {
                 mailbox_tag: mailbox_tag(root),
                 hlc_ms: hlc,
                 random_id: 0,
-                expires_at_ms: 0,
+                expires_at_ms: if ttl_ms > 0 { hlc + ttl_ms } else { 0 },
                 body_json: json,
                 sender: &self.dev,
                 sender_cert: self.cert(),
@@ -472,13 +584,14 @@ impl Core {
         Ok(env)
     }
 
-    /// A `group_event` (kind 7), opened as a 1:1 envelope (§4.8.2 "Receiving").
+    /// A `group_event` (kind 7), opened as a 1:1 envelope (§4.8.2 "Receiving", §4.8.7).
     pub(crate) fn take_group_event(
         &mut self,
         opened: &Opened,
         ev: &GroupEvent,
         now_ms: i64,
     ) -> Result<Event> {
+        use veasna_proto::group_admin::{Change, Judge, judge};
         let me = self.root();
         let sender = opened.sender_cert.user_root_pub;
         let k: EpochKey = ev.check()?;
@@ -490,7 +603,7 @@ impl Core {
         // leave too); anything else is ignored.
         if !k.members.contains(&me) {
             if sender == me && held.is_some() {
-                self.store_epoch(&k, now_ms)?;
+                self.store_epoch(&k, &[], None, now_ms)?;
                 self.store.db.execute(
                     "UPDATE groups SET left = 1, updated_ms = ?2 WHERE uid = ?1",
                     params![&k.group_uid[..], now_ms],
@@ -500,7 +613,12 @@ impl Core {
             return Ok(Event::Ignored);
         }
         if sender != me {
-            if self.contact_state(&sender)? != Some(crate::ContactState::Approved) {
+            // An approved contact, or a member of the epoch we hold (§4.8.7 step 3).
+            let member = held.as_ref().is_some_and(|g| !g.left && g.members.contains(&sender));
+            if !member && self.contact_state(&sender)? != Some(crate::ContactState::Approved) {
+                return Err(Error::NotAllowed);
+            }
+            if self.is_blocked(&sender)? {
                 return Err(Error::NotAllowed);
             }
             if let Some(g) = &held
@@ -520,32 +638,113 @@ impl Core {
         if k.members.len() > MAX_MEMBERS * 4 {
             return Err(Error::Invalid("group too large"));
         }
-        self.store_epoch(&k, now_ms)?;
+        // §4.8.7: judged against the newest epoch held, while we are in the group.
+        let live = held.as_ref().filter(|g| !g.left);
+        let held_state = live.map(Row::held);
+        let verdict = judge(
+            held_state.as_ref(),
+            &Change {
+                sender,
+                epoch: k.epoch,
+                members: &k.members,
+                title: &k.title,
+                admins: k.admins.as_deref(),
+            },
+        );
+        let (admins, claim) = match verdict {
+            Judge::Accept { admins, claim } => (admins, claim),
+            Judge::Refuse => {
+                self.refused(&k, &sender, held.as_ref(), now_ms)?;
+                return Ok(Event::GroupChanged { group_hex: hex::encode(k.group_uid) });
+            }
+        };
+        // A claim that wins a tie over our own: one of our devices sends one plain rekey, so
+        // everyone ends up on one key (§4.8.7 "Healing after a tie").
+        if claim
+            && let Some(g) = live
+            && k.epoch == g.epoch
+            && g.claim_by == Some(me)
+            && sender != me
+        {
+            self.store.db.execute(
+                "UPDATE groups SET admins = ?2, claim_by = ?3 WHERE uid = ?1",
+                params![&k.group_uid[..], members_json(&admins), &sender[..]],
+            )?;
+            let place = self.own_place(now_ms)?;
+            self.schedule_heal(&k.group_uid, k.epoch, now_ms + 60_000 * place as i64)?;
+            return Ok(Event::GroupChanged { group_hex: hex::encode(k.group_uid) });
+        }
+        if claim
+            && let Some(g) = live
+            && k.epoch == g.epoch
+        {
+            // The winner of a tie replaces the loser's claim: only the admins change.
+            self.store.db.execute(
+                "UPDATE groups SET admins = ?2, claim_by = ?3 WHERE uid = ?1",
+                params![&k.group_uid[..], members_json(&admins), &sender[..]],
+            )?;
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO group_keys (uid, epoch, key) VALUES (?1, ?2, ?3)",
+                params![&k.group_uid[..], k.epoch as i64, &k.key[..]],
+            )?;
+            return Ok(Event::GroupChanged { group_hex: hex::encode(k.group_uid) });
+        }
+        self.store_epoch(&k, &admins, claim.then_some(sender), now_ms)?;
         // Messages that came before their key open now; the app reloads the group on this event.
         self.retry_waiting(&k.group_uid, k.epoch, now_ms)?;
         Ok(Event::GroupChanged { group_hex: hex::encode(k.group_uid) })
     }
 
-    fn store_epoch(&mut self, k: &EpochKey, now_ms: i64) -> Result<()> {
+    /// Keeps the key of `k`'s epoch and, when it is at least the newest held, makes it current
+    /// with `admins` (§4.8.2 steps 5–6).
+    fn store_epoch(
+        &mut self,
+        k: &EpochKey,
+        admins: &[PublicKey],
+        claim_by: Option<PublicKey>,
+        now_ms: i64,
+    ) -> Result<()> {
         // The first key for an epoch stays (ImCloud opens an epoch with the first key it got).
         self.store.db.execute(
             "INSERT OR IGNORE INTO group_keys (uid, epoch, key) VALUES (?1, ?2, ?3)",
             params![&k.group_uid[..], k.epoch as i64, &k.key[..]],
         )?;
         let current = self.group_row(&k.group_uid)?;
+        let claim: Option<Vec<u8>> = claim_by.map(|c| c.to_vec());
         match current {
             None => {
                 self.store.db.execute(
-                    "INSERT INTO groups (uid, title, epoch, members, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![&k.group_uid[..], k.title, k.epoch as i64, members_json(&k.members), now_ms],
+                    "INSERT INTO groups (uid, title, epoch, members, admins, claim_by, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![
+                        &k.group_uid[..],
+                        k.title,
+                        k.epoch as i64,
+                        members_json(&k.members),
+                        members_json(admins),
+                        claim,
+                        now_ms
+                    ],
                 )?;
             }
             Some(g) if k.epoch >= g.epoch => {
                 let title = if k.title.is_empty() { g.title } else { k.title.clone() };
+                let back = g.left && k.epoch > g.epoch;
                 self.store.db.execute(
                     "UPDATE groups SET title = ?2, epoch = ?3, members = ?4, updated_ms = ?5,
-                     left = CASE WHEN left = 1 AND ?3 > epoch THEN 0 ELSE left END WHERE uid = ?1",
-                    params![&k.group_uid[..], title, k.epoch as i64, members_json(&k.members), now_ms],
+                     left = CASE WHEN ?8 THEN 0 ELSE left END, removed = CASE WHEN ?8 THEN 0 ELSE removed END,
+                     admins = ?6, claim_by = ?7, notice = CASE WHEN ?3 > epoch THEN '' ELSE notice END
+                     WHERE uid = ?1",
+                    params![
+                        &k.group_uid[..],
+                        title,
+                        k.epoch as i64,
+                        members_json(&k.members),
+                        now_ms,
+                        members_json(admins),
+                        claim,
+                        back
+                    ],
                 )?;
             }
             Some(_) => {}
@@ -598,7 +797,10 @@ impl Core {
             )?;
         }
         if opened.kind == Kind::Edit && body.edit_target_id.is_none() {
-            // Notes in groups: nothing this version acts on.
+            // Notes in groups: only `device_caps` (§4.8.10).
+            if let Some(c) = &body.device_caps {
+                self.take_caps(&opened.sender_cert, c, opened.hlc_ms)?;
+            }
             return Ok(Event::Ignored);
         }
         let me = self.root();
@@ -666,11 +868,12 @@ impl Core {
     pub fn group(&self, uid: &[u8; 32]) -> Result<Option<Group>> {
         let me = self.root();
         let Some(g) = self.group_row(uid)? else { return Ok(None) };
-        let (updated_ms, read_ms): (i64, i64) = self.store.db.query_row(
-            "SELECT updated_ms, my_read_ms FROM groups WHERE uid = ?1",
+        let (updated_ms, read_ms, notice): (i64, i64, String) = self.store.db.query_row(
+            "SELECT updated_ms, my_read_ms, notice FROM groups WHERE uid = ?1",
             params![&uid[..]],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        let admins = g.current_admins();
         let mut members = Vec::with_capacity(g.members.len());
         for m in &g.members {
             let contact: Option<(String, String)> = self
@@ -691,7 +894,14 @@ impl Core {
             } else {
                 contact.map(|c| c.0).filter(|n| !n.is_empty()).or(sent).unwrap_or_default()
             };
-            members.push(GroupMember { root_hex: hex::encode(m), name, me: *m == me, contact: is_contact });
+            members.push(GroupMember {
+                root_hex: hex::encode(m),
+                name,
+                me: *m == me,
+                contact: is_contact,
+                admin: admins.contains(m),
+                supports_admin: self.supports_group_admin(m)?,
+            });
         }
         let last = self.messages(uid, 1)?.pop();
         let unread: u32 = self.store.db.query_row(
@@ -703,8 +913,13 @@ impl Core {
             uid_hex: hex::encode(uid),
             title: g.title,
             epoch: g.epoch,
+            all_support_admin: members.iter().all(|m| m.supports_admin),
             members,
             left: g.left,
+            removed: g.removed,
+            i_admin: admins.contains(&me),
+            admins: admins.iter().map(hex::encode).collect(),
+            notice,
             last,
             unread,
             updated_ms,

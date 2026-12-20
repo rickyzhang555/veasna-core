@@ -263,6 +263,32 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         WHERE m.deleted = 0;
     DELETE FROM pinned_messages;
     "#,
+    // 19: group admins (§4.8.7), invites (§4.8.8), removal (§4.8.9) and device capabilities
+    // (§4.8.10): the admins of the newest epoch and who claimed it, invites sent and received,
+    // healing rekeys waiting to go, and what each device's app supports.
+    r#"
+    ALTER TABLE groups ADD COLUMN admins TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE groups ADD COLUMN claim_by BLOB;
+    ALTER TABLE groups ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE groups ADD COLUMN notice TEXT NOT NULL DEFAULT '';
+    CREATE TABLE group_invites_out (
+        invite_id BLOB PRIMARY KEY, uid BLOB NOT NULL, root BLOB NOT NULL, dev BLOB NOT NULL,
+        sent_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 1,
+        next_ms INTEGER NOT NULL, answered INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE group_invites_in (
+        uid BLOB PRIMARY KEY, invite_id BLOB NOT NULL, from_root BLOB NOT NULL, title TEXT NOT NULL,
+        members TEXT NOT NULL, admins TEXT NOT NULL, received_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL
+    );
+    CREATE TABLE group_invites_closed (invite_id BLOB PRIMARY KEY, closed_ms INTEGER NOT NULL);
+    CREATE TABLE group_heals (
+        uid BLOB NOT NULL, epoch INTEGER NOT NULL, due_ms INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (uid, epoch)
+    );
+    CREATE TABLE device_caps (device_sign BLOB PRIMARY KEY, root BLOB NOT NULL, caps TEXT NOT NULL, hlc_ms INTEGER NOT NULL);
+    CREATE TABLE caps_sent_group (uid BLOB PRIMARY KEY, epoch INTEGER NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE caps_sent_contact (root BLOB PRIMARY KEY, devices INTEGER NOT NULL, caps TEXT NOT NULL);
+    "#,
 ];
 
 /// An open store.

@@ -1072,6 +1072,71 @@ fn sticker() {
 }
 
 #[test]
+fn groups_admins() {
+    use veasna_proto::body::Body;
+    use veasna_proto::group::GroupEvent;
+    use veasna_proto::group_admin::{Change, Held, Judge, heal_delay_ms, judge};
+    let v = v();
+    let g = &v["groups_admins"];
+    let key = |s: &serde_json::Value| -> [u8; 32] {
+        hex::decode(s.as_str().expect("hex")).expect("hex").try_into().expect("32")
+    };
+    let keys =
+        |s: &serde_json::Value| -> Vec<[u8; 32]> { s.as_array().expect("list").iter().map(key).collect() };
+    for c in g["judge"].as_array().expect("cases") {
+        let name = c["case"].as_str().expect("name");
+        let held = (!c["held"].is_null()).then(|| Held {
+            epoch: c["held"]["epoch"].as_u64().expect("epoch"),
+            members: keys(&c["held"]["members"]),
+            admins: keys(&c["held"]["admins"]),
+            title: c["held"]["title"].as_str().expect("title").to_owned(),
+            claim_by: (!c["held"]["claim_by"].is_null()).then(|| key(&c["held"]["claim_by"])),
+        });
+        let e = &c["event"];
+        let members = keys(&e["members"]);
+        let admins = (!e["admins"].is_null()).then(|| keys(&e["admins"]));
+        let got = judge(
+            held.as_ref(),
+            &Change {
+                sender: key(&e["sender"]),
+                epoch: e["epoch"].as_u64().expect("epoch"),
+                members: &members,
+                title: e["title"].as_str().expect("title"),
+                admins: admins.as_deref(),
+            },
+        );
+        let want = if c["expect"] == "refuse" {
+            Judge::Refuse
+        } else {
+            Judge::Accept {
+                admins: keys(&c["expect"]["accept"]["admins"]),
+                claim: c["expect"]["accept"]["claim"].as_bool().expect("claim"),
+            }
+        };
+        assert_eq!(got, want, "{name}");
+    }
+    // `admins_hex` inside `group_event`, after the members.
+    let b = Body::parse(g["group_event_with_admins"].as_str().expect("body"));
+    let ev = b.group_event.expect("group_event");
+    let k = ev.check().expect("checks");
+    assert_eq!(k.admins.as_ref().map(Vec::len), Some(2));
+    let made = GroupEvent::new("rotate_key", &k.group_uid, "", 4, &k.key, &k.members)
+        .with_admins(k.admins.as_deref().expect("admins"));
+    assert_eq!(made, ev);
+    // The notes, byte for byte as Lite writes them.
+    for f in ["group_invite", "group_invite_reply", "group_removed", "device_caps"] {
+        let json = g[f].as_str().expect("note");
+        assert_eq!(Body::parse(json).to_json(), json, "{f}");
+    }
+    let inv = Body::parse(g["group_invite"].as_str().expect("inv")).group_invite.expect("invite");
+    assert!(inv.ids().is_ok());
+    for d in g["heal_delay_ms"].as_array().expect("delays") {
+        let (r, p) = (d["rank"].as_u64().expect("r") as usize, d["place"].as_u64().expect("p") as usize);
+        assert_eq!(heal_delay_ms(r, p), d["ms"].as_i64().expect("ms"));
+    }
+}
+
+#[test]
 fn own_pins() {
     use std::collections::BTreeMap;
     use veasna_proto::body::Body;

@@ -69,6 +69,9 @@ pub struct GroupEvent {
     pub group_key_hex: String,
     #[serde(default)]
     pub member_root_pubs_hex: Vec<String>,
+    /// The group's admins from this epoch on, sorted (§4.8.7). Absent: the admins stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admins_hex: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readable_by: Option<Vec<String>>,
 }
@@ -83,6 +86,8 @@ pub struct EpochKey {
     pub key: [u8; 32],
     /// Sorted, without duplicates.
     pub members: Vec<PublicKey>,
+    /// `admins_hex`, sorted, without duplicates; `None` when the event leaves it out (§4.8.7).
+    pub admins: Option<Vec<PublicKey>>,
 }
 
 impl GroupEvent {
@@ -106,8 +111,18 @@ impl GroupEvent {
             epoch,
             group_key_hex: hex::encode(key),
             member_root_pubs_hex: m,
+            admins_hex: None,
             readable_by: None,
         }
+    }
+
+    /// The same event with `admins_hex` set to the sorted `admins` (§4.8.7).
+    pub fn with_admins(mut self, admins: &[PublicKey]) -> Self {
+        let mut a: Vec<String> = admins.iter().map(hex::encode).collect();
+        a.sort();
+        a.dedup();
+        self.admins_hex = Some(a);
+        self
     }
 
     /// Checks the fields (§4.8.2). Any of the four actions is read the same way.
@@ -128,6 +143,20 @@ impl GroupEvent {
             }
         }
         members.sort();
+        let admins = match &self.admins_hex {
+            None => None,
+            Some(list) => {
+                let mut a: Vec<PublicKey> = Vec::with_capacity(list.len());
+                for h in list.iter().take(MAX_MEMBERS * 4) {
+                    let r: PublicKey = hex_n(h, "admins_hex")?;
+                    if !a.contains(&r) {
+                        a.push(r);
+                    }
+                }
+                a.sort();
+                Some(a)
+            }
+        };
         Ok(EpochKey {
             group_uid,
             cloud: self.cloud_chat_id.is_some(),
@@ -135,6 +164,7 @@ impl GroupEvent {
             epoch: self.epoch,
             key,
             members,
+            admins,
         })
     }
 }

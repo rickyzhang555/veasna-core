@@ -464,6 +464,84 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
     }
 
 
+# ---------------------------------------------------------------- group admins (§4.8.7–§4.8.10)
+
+def judge(held, ev):
+    """§4.8.7, written from the text: ("refuse", None) or ("accept", (admins, claim))."""
+    members = sorted(set(ev["members"]))
+    given = None if ev.get("admins") is None else [a for a in sorted(set(ev["admins"])) if a in members]
+    if held is None:
+        return {"accept": {"admins": given or [], "claim": False}}
+    hm = sorted(held["members"])
+    cur = sorted(a for a in held["admins"] if a in hm)
+    s = ev["sender"]
+    same_m = members == hm
+    same_t = ev["title"] == "" or ev["title"] == held["title"]
+    member = s in hm
+    claim = same_m and same_t and member and given == [s]
+    leave = member and members == [m for m in hm if m != s] and same_t
+    if claim and ev["epoch"] < held["epoch"]:
+        return {"accept": {"admins": cur, "claim": False}}
+    if claim and ev["epoch"] == held["epoch"] and held.get("claim_by") and cur == [held["claim_by"]]:
+        return {"accept": {"admins": [s], "claim": True}} if s <= held["claim_by"] else "refuse"
+    if not cur:
+        return {"accept": {"admins": [s], "claim": True}} if claim else {"accept": {"admins": [], "claim": False}}
+    if leave and (given is None or given == cur or given == [a for a in cur if a != s]):
+        return {"accept": {"admins": [a for a in cur if a != s], "claim": False}}
+    if s in cur:
+        nxt = given if given is not None else [a for a in cur if a in members]
+        if all(a in members and a in nxt for a in cur):
+            return {"accept": {"admins": nxt, "claim": False}}
+        return "refuse"
+    if same_m and same_t and (given is None or given == cur):
+        return {"accept": {"admins": cur, "claim": False}}
+    return "refuse"
+
+
+def group_admin_vectors():
+    A, B, C, X = "a1" * 32, "b2" * 32, "c3" * 32, "e9" * 32
+    abc = [A, B, C]
+    def held(admins, epoch=3, claim_by=None, members=abc):
+        return {"epoch": epoch, "members": members, "admins": admins, "title": "Trip", "claim_by": claim_by}
+    def ev(sender, members=abc, title="", admins=None, epoch=4):
+        return {"sender": sender, "epoch": epoch, "members": members, "title": title, "admins": admins}
+    cases = [
+        ("init with alice as admin", None, ev(A, title="Trip", admins=[A], epoch=1)),
+        ("alice (admin) renames", held([A]), ev(A, title="Beach")),
+        ("bob (member) renames", held([A]), ev(B, title="Beach")),
+        ("bob rekeys with the same state", held([A]), ev(B)),
+        ("bob leaves", held([A]), ev(B, members=[A, C])),
+        ("bob takes chan out", held([A]), ev(B, members=[A, B])),
+        ("alice takes chan out and makes bob admin", held([A]), ev(A, members=[A, B], admins=[A, B])),
+        ("a claim in an unmanaged group", held([]), ev(B, admins=[B])),
+        ("an older app changes an unmanaged group", held([]), ev(C, members=[A, B], title="X")),
+        ("bob's claim held, alice's (lower) arrives", held([B], epoch=4, claim_by=B), ev(A, admins=[A])),
+        ("alice's claim held, bob's arrives", held([A], epoch=4, claim_by=A), ev(B, admins=[B])),
+        ("a claim below the newest epoch held", held([A], epoch=5), ev(B, admins=[B], epoch=4)),
+        ("the only admin leaves from an app without admins_hex", held([A]), ev(A, members=[B, C])),
+        ("admins_hex names a root that isn't a member", held([A]), ev(A, admins=[A, X])),
+        ("an admin's event drops another admin", held([A, B]), ev(A, admins=[A])),
+    ]
+    out = [{"case": n, "held": h, "event": e, "expect": judge(h, e)} for n, h, e in cases]
+    inv_id = "5e" * 32
+    guid = "61" * 32
+    compact = lambda o: json.dumps(o, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), e9 x 32 (not a member); held title Trip; 'held' is the newest epoch a receiver holds, 'expect' is refuse or the admins from then on and whether it was a claim",
+        "judge": out,
+        "group_event_with_admins": compact({"text": "", "group_event": {"action": "rotate_key", "group_uid_hex": guid,
+            "title": "", "epoch": 4, "group_key_hex": "62" * 32, "member_root_pubs_hex": abc, "admins_hex": [A, B]},
+            "sender_name": "Alice"}),
+        "group_invite": compact({"p2p_only": True, "group_invite": {"v": 1, "invite_id": inv_id, "group_uid_hex": guid,
+            "title": "Trip", "epoch": 3, "members_hex": abc, "admins_hex": [A]}}),
+        "group_invite_reply": compact({"p2p_only": True, "group_invite_reply": {"v": 1, "invite_id": inv_id,
+            "group_uid_hex": guid, "accept": True}}),
+        "group_removed": compact({"group_removed": {"v": 1, "group_uid_hex": guid, "epoch": 5, "left": False}}),
+        "device_caps": compact({"p2p_only": True, "device_caps": {"v": 1, "caps": ["group_admin"]}}),
+        "heal_delay_ms": [{"rank": r, "place": p, "ms": r * 120_000 + p * 60_000} for r, p in [(0, 0), (0, 1), (1, 0), (2, 3)]],
+    }
+
+
 # §7.4: own-device pins
 def own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert):
     """Notes from alice's device 1 to her device 2 (sign 04 x 32, enc 05 x 32), applied in order."""
@@ -822,6 +900,7 @@ def main():
                 "sig": ed_sign(a_sign, b"veasna-presence-beat-v1\0" + mailbox(A) + ed_pub(a_sign) + bytes([1]) + be8(T0) + be8(T0)).hex()}}, separators=(",", ":")).encode()),
         },
         "groups": groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc),
+        "groups_admins": group_admin_vectors(),
         "frames": {
             "input": "compact JSON; the blob frame carries the empty-file blob above",
             "blobs_done": json_frame({"t": "blobs_done"}).hex(),

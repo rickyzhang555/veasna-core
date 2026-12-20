@@ -821,6 +821,9 @@ decimal number as an envelope id. Apps never put a local id or an envelope id on
 | `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
 | `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
 | `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
+| `group_invite`, `group_invite_reply` | object | note | Adding a member with their agreement (§4.8.8) |
+| `group_removed` | object | `group_event` envelope | "Your account is no longer in this group" (§4.8.9) |
+| `device_caps` | object | note | What the sending device's app supports (§4.8.10) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
 | `sticker` | object | `message`, with `text` = its emoji | A sticker (§5.6) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
@@ -951,6 +954,7 @@ ImCloud always writes):
 | `epoch` | u64 | 1 for `init`, then +1 for each new key |
 | `group_key_hex` | 64 hex | The 32-byte epoch key, random |
 | `member_root_pubs_hex` | [64 hex] | Every member's root key in this epoch, the sender included, **sorted** as hex text |
+| `admins_hex` | [64 hex], optional | The group's admins from this epoch on, **sorted** as hex text (§4.8.7). A sender that doesn't know the field leaves it out, and that changes nothing: the admins stay as they were. Written after `member_root_pubs_hex`. |
 | `readable_by` | [64 hex], optional | ImCloud only: set on a copy sealed to a Mini LAN Agent. Members never see it. |
 
 Field order above is the order ImCloud writes, which the vector uses. Receivers verify the exact
@@ -961,11 +965,16 @@ bytes (§4.4), so order doesn't matter to them.
 1. Open it as a 1:1 envelope (§4.4).
 2. Ignore it unless your own root key is in `member_root_pubs_hex`.
 3. For a group without `cloud_chat_id`, ignore it unless the sender is an approved contact or your own
-   account. ImCloud checks nothing more. Apps SHOULD also require the sender to be in the member list
-   of the epoch they hold, if they hold one.
-4. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
-5. If `epoch` is at least the newest one held, make it current: take its member list, and its title
-   unless the title is empty. A lower epoch never replaces a higher one.
+   account. If you hold the group, a root in the member list of the epoch you hold may also send,
+   contact or not. ImCloud checks only the contact.
+4. Apply §4.8.7. It says whether to refuse the whole event.
+5. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
+6. If `epoch` is at least the newest one held, make it current: take its member list, its admins
+   (§4.8.7) and its title unless the title is empty. A lower epoch never replaces a higher one: only
+   its key is kept.
+
+`action` stays as it is. Apps send `rotate_key` for every change after `init`, and a receiver
+treats all four actions the same way.
 
 **Agent routes.** ImCloud also sends each member a second kind-7 envelope after the key, whose body
 holds only `group_routes` (`{group_uid_hex, routes:[{root_hex, hints_hex}]}`): the members' Mini LAN
@@ -1038,18 +1047,19 @@ work the same way; `read_up_to_ms` isn't used in groups.
 
 - **Creating:** pick `group_uid` and a key, set epoch 1, list yourself and the members (approved
   contacts only, each with at least one known device), and send `init` to everyone, yourself
-  included.
+  included. The `init` carries `admins_hex = [creator]` (§4.8.7).
 - **Changing members:** send `rotate_key` with a new random key, `epoch + 1` and the new list, to the
   members of the new list only. A removed member never gets the new key, so they can't read what
   follows. A new member gets only the new key, so they can't read what came before.
-- **Leaving:** ImCloud removes the group on the leaving device only and tells no one. The others keep
-  sending to that member until someone rotates the key without them. Apps MAY send a `rotate_key`
-  without themselves before leaving.
-- **Who may rotate:** any member. There are no admins in P2P groups. When two members rotate at the
-  same time, the higher epoch wins everywhere. Two rotations to the **same** epoch leave members with
-  different keys for it (ImCloud opens that epoch with the first key it got, and sends with the last).
-  So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until your own rotation
-  has gone out.
+- **Leaving:** §4.8.9. ImCloud removes the group on the leaving device only and tells no one; the
+  others keep sending to that member until someone rotates the key without them.
+- **Who may rotate:** §4.8.7. In a group without admins, any member may change the members and
+  the title, as ImCloud does. In a group with admins, only an admin may; any member may still rekey
+  with the same members and title, and leave. When two members rotate at the same time, the higher
+  epoch wins everywhere. Two rotations to the **same** epoch leave members with different keys for
+  it (ImCloud opens that epoch with the first key it got, and sends with the last); the next
+  rotation ends that. So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until
+  your own rotation has gone out.
 - **Size:** ImCloud puts no limit. Veasna Lite allows 50 members. Every message is pushed to each
   member's devices, so large groups cost the sender bandwidth.
 
@@ -1070,6 +1080,161 @@ A receiver acts on it only when it holds the group and the sender is in its curr
 It keeps a certificate only when it verifies (§2.2) and names that member's root, and only for
 members in that list. Apps that don't know the field ignore it, as ImCloud does `group_routes`.
 Members who are still unreachable get the message when the sender reaches them later.
+
+An app that implements §4.8.7 MUST also send `group_devices` after every `init` and `rotate_key`, as
+this section says, and apply it as written. It never shares an envelope with `group_event`.
+
+#### 4.8.7 Admins
+
+A root is an **admin** of an epoch when it is in both `admins_hex` and `member_root_pubs_hex` of
+that epoch. A root that isn't a member is never an admin. The group is **managed** when the newest
+epoch you hold has at least one admin. Otherwise it is **unmanaged**, and every member may still
+change the members and the title, as before this section.
+
+So a member who leaves is never still an admin, and an app that leaves `admins_hex` out changes
+nothing: the admins stay as they were.
+
+Compare an event with the newest epoch you hold. "Unchanged" means the same as that epoch; an empty
+`title` means unchanged.
+
+| The group is | The sender is | The event | You |
+|---|---|---|---|
+| (not held yet) | | any | **accept all**; its admins are its `admins_hex` that are members |
+| unmanaged | a member | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *claim*: the group is now managed, with that admin |
+| unmanaged | a member | anything else | accept it as before this section; leave `admins_hex` out |
+| managed | any member | members are yours minus the sender, same title, `admins_hex` left out or the admins held (with or without the sender) | **accept all**. The sender stops being an admin |
+| managed | an admin | no admin is dropped from the member list or from `admins_hex` | **accept all** |
+| managed | any member | same members, same title, same admins (or `admins_hex` left out) | accept the key and the epoch. Nothing else changes |
+| managed | | anything else | **refuse the whole event**: no key is kept, nothing changes |
+
+The rows are read in this order; the first that fits decides.
+
+- **Admins never shrink**, except by an admin leaving. To leave a group with other members in it,
+  the last admin makes someone else admin first.
+- **A group without an admin** (an app without this section let the last one leave) is unmanaged
+  again, and anyone may claim it.
+- **Two claims for one epoch.** Two members claim from the same epoch, so both events carry the
+  next one. The **lower sender root hex** wins. This is the one case where a second event for an
+  epoch you already hold changes the admins: apply the winner's claim whenever it arrives (keep the
+  key you hold for that epoch). If the loser's arrived first, the winner's replaces it. The loser's
+  claim, arriving after the winner's, is refused like any change by a member who isn't an admin. A
+  claim for an epoch below the newest one you hold changes no admins; only its key is kept.
+- **Healing after a tie.** The loser's devices hold their own key for that epoch, the others hold
+  the winner's. When a device of the loser sees the winner's claim, it sends **one** plain rekey for
+  the next epoch (same members, same title, `admins_hex = [winner]`) after `1 minute × place`, its
+  place among its account's devices sorted by device key, unless a later epoch arrived meanwhile.
+  Any plain rekey for a later epoch ends the split too.
+
+**Refusing, and healing after a refusal.** When you refuse an event, write it to the debug log and
+show a line in the group: *"{sender} is on an older app and can't change this group. Ask them to
+update."*
+
+The sender's app accepted its own event, so it holds a key for that epoch that nobody else has. When
+the refused event's epoch is at least the one you hold, one plain rekey for the next epoch (same
+members, same title, same `admins_hex` as you hold; its epoch above the refused one) puts everyone
+back on one key.
+
+- Each **admin** device that refused the event sends that rekey after
+  `2 minutes × rank + 1 minute × place`. `rank` is its admin's place in the sorted admin list (the
+  lowest admin waits 0), and `place` is its own place among that admin's devices it knows of, sorted
+  by device key.
+- It doesn't send if a `group_event` for an epoch above the refused one has arrived by then.
+- A device sends at most one healing rekey per refused epoch.
+
+So the lowest admin that is online heals at once, the others stand down when it arrives, and an
+admin who is away doesn't block the rest. Vector: `groups_admins.judge`, `groups_admins.heal_delay_ms`.
+
+#### 4.8.8 Adding a member: the invite
+
+An admin adds an approved contact of theirs for whom they hold a device certificate. The invited
+person agrees first, and the key comes only with their joining.
+
+```json
+"group_invite": { "v": 1, "invite_id": "<32 random bytes, 64 hex>",
+                  "group_uid_hex": "…", "title": "Trip", "epoch": 7,
+                  "members_hex": ["…"], "admins_hex": ["…"] }
+```
+
+- **The invite** is a 1:1 note to the invited account's devices, with `expires_at_ms` = `hlc_ms` +
+  7 days. It holds **no key**. `epoch`, `members_hex` and `admins_hex` describe the group when it
+  was sent; the receiver only shows them.
+- **The receiver** takes it only from an approved contact. It shows the title, who invites and who
+  is in, with Accept and Decline. Nothing is applied to any group. A newer invite for the same group
+  replaces the older one; one invite waits per group.
+- **The answer:** `{"group_invite_reply": {"v": 1, "invite_id": "…", "group_uid_hex": "…",
+  "accept": true}}`. It is a 1:1 note to the inviter's devices, also wrapped to the sender's own
+  devices (as every 1:1 envelope), so their other devices drop the invite too. Either answer closes
+  the invite.
+- **The inviter** counts an answer only when both of these hold: the device sent an invite with
+  that `invite_id` that has not expired and was not answered, and the sender certificate's root is
+  the invited root. With `accept: true` it checks that it is still an admin at its newest epoch and
+  that the group has room (§4.8.5), then sends **one** `rotate_key` (§4.8.5) with the new member.
+  With `false` the invite is closed. No key is ever sent before an accepted answer. The inviter's
+  other devices see the invite in their own copy of the note and close it when the answer comes.
+- **Asking again.** An invite with no answer goes again with the same `invite_id`, after 1, 2, 4, 8
+  and 16 hours and then daily, as a contact request does (§3.3), until it expires. An expired or
+  declined invite leaves nothing behind.
+- Creating a group is unchanged: the `init` goes to approved contacts without an invite.
+
+Vectors: `groups_admins.group_invite`, `groups_admins.group_invite_reply`.
+
+#### 4.8.9 Leaving and being removed
+
+- **Leaving.** A member sends `rotate_key` with the members minus themselves (§4.8.7 accepts it
+  from any member), then removes the group on its devices. To tell its own other devices, it also
+  sends the field below to its own mailbox with `left: true`.
+- **Removing.** An admin sends `rotate_key` without the member, then the field below to that
+  member's devices. An admin who can address none of that member's devices leaves it out; the
+  member then finds that nothing gets through.
+
+```json
+"group_removed": { "v": 1, "group_uid_hex": "…", "epoch": 8, "left": false }
+```
+
+- It travels like `group_devices` (§4.8.6): alone in a kind-7 envelope with `conv_uid` =
+  `group_uid`, to the member's own mailbox, with `expires_at_ms` = `hlc_ms` + 30 days, because the
+  member may not be a contact of the admin. `epoch` is the epoch of the event that took the
+  receiver out.
+- **The receiver** takes it only from an admin of the epoch it holds (a contact or not), or from its
+  own root, and only for an epoch above the one it holds. The group then shows *You were removed*
+  (or *You left*) and can't be written to; the last members and title stay. If a `group_event`
+  later brings its root a key, the group is live again.
+
+Vector: `groups_admins.group_removed`.
+
+#### 4.8.10 What a device supports: `device_caps`
+
+```json
+"device_caps": { "v": 1, "caps": ["group_admin"] }
+```
+
+- A note with this field alone. `caps` lists what the app of **the device that signed the
+  envelope** supports. A receiver ignores names it doesn't know. `caps: []` takes everything back.
+  `group_admin` means the app follows §4.8.7–§4.8.9.
+- **Keeping it.** A receiver keeps `caps` for that root and device only when the sender is its own
+  root, an approved contact, or, for a note sealed with a group's epoch key, a root in that group's
+  current member list. A newer note from the same device (by `hlc_ms`) replaces the older.
+- **Sending.**
+  1. To your own mailbox, at start and every 6 h.
+  2. To each approved contact: once when you become contacts, when you learn a new device of
+     theirs, and when your caps change.
+  3. To a group, as a note sealed once with the epoch key and with no `edit_target_id` (§4.8.3). A
+     device sends **at most one such note per group per epoch, and at most one per group per 24
+     hours**: when it first holds the group, and then once in each later epoch.
+- **"Supports group admin."** A member supports it when **every** unrevoked device certificate you
+  hold for their root has `group_admin`, and you hold at least one. Your own devices count. A
+  device with no entry does not support it.
+- Caps decide only what the app shows: admin tools, Claim admin and the invite picker. Apps hide
+  them while any member doesn't support `group_admin`, because an older app's change would be
+  refused. **Caps never decide whether an event is accepted.** §4.8.7 doesn't read them.
+
+Vector: `groups_admins.device_caps`.
+
+**Why none of this loops.** Applying an event never sends one, except one healing rekey per refused
+epoch per device (and one after a lost claim tie). An invite's answer closes it, and a closed invite
+is never answered again. `device_caps` has a hard budget: one note per device per group per epoch
+and per 24 hours, one per contact per change, and the own note every 6 hours. A note is never sent
+because a note arrived.
 
 ## 5. Attachments
 
@@ -2300,6 +2465,8 @@ stays.
 | Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
 | Media preview thumbnail (`thumb_b64`) | JPEG, long side 96 px, 4 096 bytes before base64 (§5.4) |
 | Sticker file | static WebP, one side 512 px, 256 KiB (§5.6) |
+| `group_invite` | one waiting per group; expires after 7 days (§4.8.8) |
+| `device_caps` | 16 names, 32 characters each (§4.8.10) |
 | Items per `own_pins` note | 200, and the envelope under 64 KiB (§7.4) |
 | Items per `own_pins` snapshot answer | 2,000 (§7.4) |
 | Pins shown per conversation | 100, the newest by `(clock, dev)` (§7.4) |
@@ -2324,6 +2491,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | §4.8.7 (new) group admins and the rules for changing a group, with healing after a refusal; §4.8.8 invites; §4.8.9 leaving and removal (`group_removed`, in a kind-7 envelope like `group_devices`); §4.8.10 `device_caps`; §4.8.2 `admins_hex` in `group_event` and the receiving steps; §4.8.5 who may rotate; §4.8.6 apps with admins send `group_devices`; §11 rows. Optional fields that travel alone; no version bump. Vector `groups_admins` (veasna-core #71). |
 | 2026-12-20 | §7.4 (new): personal pins on all of an account's devices. An `own_pins` own-device note (§7.1 sealing) carries items keyed by `(conv, author, target_id)` with `pinned`, `clock` and `dev`; the larger `(clock, dev)` wins, unpins stay as tombstones, items over 10 minutes ahead are ignored. Pins made on a device leave within about 3 s, one note per conversation; applying a note marks nothing. A device asks for a snapshot (`ask`) at most once a day, and answers an asking device at most once per 30 minutes (`snapshot`, `as_of`, ≤ 2,000 items); a snapshot is never answered. Local pins of older Lite builds convert once. §4.5 row, §11 rows, vector `own_pins`. Optional field that travels alone; no version bump (veasna-core#71). |
 | 2026-12-20 | §5.6.3 (new): P2P sticker packs. The app makes any picture into a 512 px static WebP under 256 KiB; one of the creator's devices signs the pack document (`veasna-stpack-v1`, at most 64 KiB, 1–100 stickers, `version` going up) and hands it and its files to up to two of the person's mailbox relays that offer `stickers` (`stk_put`, `stk_file`); anyone reads `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>` over HTTPS. Relays sign a first-seen claim per file (`veasna-stclaim-v1`), so a copied picture shows its first publisher. Packs stay 30 days after their last use. `p2p:` stickers can now be sent (nokor-im/nokor #335). |
 | 2026-12-20 | §5.6 (new): stickers. A `message` with `text` = the emoji and a `sticker` reference `{src, pack, id, sha256, size, w, h, emoji, kind}`; no bytes travel. Sources `builtin` (the shared `veasna-im/stickers` packs), `server:<host>` (a Nokor IM Main Server's public `/stickers/` files and packs, §5.6.2) and `p2p:<root>` (reserved, §5.6.3). The receiver checks every file against `size` and `sha256` wherever it came from, shows a fixed 160 pt box with the emoji until then, never in an album. §11 row. Older apps show the emoji as text (nokor-im/nokor #335). |

@@ -610,10 +610,50 @@ impl Messenger {
         Ok(g.into())
     }
 
-    /// Leaves a group. The others stop sending to you; the history stays.
+    /// Leaves a group. The others stop sending to you; the history stays. The last admin of a
+    /// group makes someone else admin first.
     pub async fn leave_group(&self, uid_hex: String) -> Res<()> {
         let node = self.node().await?;
-        node.core().leave_group(&root_of(&uid_hex)?, now()).map_err(plain)?;
+        node.core().leave_group(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Becomes the admin of a group that has none (PROTOCOL §4.8.7).
+    pub async fn claim_group_admin(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().claim_group_admin(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Makes members admins too. Admins are never taken away (§4.8.7).
+    pub async fn make_group_admins(&self, uid_hex: String, members: Vec<String>) -> Res<GroupView> {
+        let node = self.node().await?;
+        let roots = members.iter().map(|m| root_of(m)).collect::<Res<Vec<_>>>()?;
+        let g = node.core().make_group_admins(&root_of(&uid_hex)?, &roots, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Invites an approved contact; they join when they accept (§4.8.8).
+    pub async fn invite_to_group(&self, uid_hex: String, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().invite_to_group(&root_of(&uid_hex)?, &root_of(&root_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Invites into groups waiting for an answer, newest first.
+    pub async fn group_invites(&self) -> Res<Vec<GroupInviteView>> {
+        let node = self.node().await?;
+        Ok(node.core().group_invites(now()).map_err(plain)?.into_iter().map(Into::into).collect())
+    }
+
+    /// Accepts or declines an invite into a group.
+    pub async fn answer_group_invite(&self, group_hex: String, accept: bool) -> Res<()> {
+        let node = self.node().await?;
+        node.core().answer_group_invite(&root_of(&group_hex)?, accept, now()).map_err(group_error)?;
         node.kick();
         Ok(())
     }

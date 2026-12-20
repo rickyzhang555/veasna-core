@@ -61,6 +61,7 @@ impl UiEvent {
             Event::DevicesChanged { root_hex } => Self::simple("devices", &root_hex),
             Event::RelayAdminLinked => Self::simple("relay_admin", ""),
             Event::GroupChanged { group_hex } => Self::simple("group", &group_hex),
+            Event::GroupInvite { group_hex, .. } => Self::simple("group_invite", &group_hex),
             Event::Duplicate | Event::Ignored | Event::RelaysChanged | Event::RelayAdminInvited => {
                 return None;
             }
@@ -194,6 +195,15 @@ pub struct GroupView {
     pub members: Vec<GroupMemberView>,
     /// This account left: the history stays, nothing is sent or received.
     pub left: bool,
+    /// An admin took this account out (PROTOCOL §4.8.9); `left` is set too.
+    pub removed: bool,
+    /// Admins of the newest epoch, root hex (§4.8.7). Empty: no admin.
+    pub admins: Vec<String>,
+    pub i_admin: bool,
+    /// Every member's app supports admins (§4.8.10): show admin tools, Claim admin and invites only then.
+    pub all_support_admin: bool,
+    /// The last refused change, in plain words; empty when none.
+    pub notice: String,
     pub last: Option<MessageView>,
     pub unread: u32,
     pub updated_ms: i64,
@@ -205,6 +215,34 @@ pub struct GroupMemberView {
     pub name: String,
     pub me: bool,
     pub contact: bool,
+    pub admin: bool,
+    pub supports_admin: bool,
+}
+
+/// An invite into a group, waiting for an answer (PROTOCOL §4.8.8).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupInviteView {
+    pub group_hex: String,
+    pub title: String,
+    pub from_hex: String,
+    pub from_name: String,
+    pub members: Vec<String>,
+    pub received_ms: i64,
+    pub expires_ms: i64,
+}
+
+impl From<veasna_core::GroupInviteView> for GroupInviteView {
+    fn from(i: veasna_core::GroupInviteView) -> Self {
+        Self {
+            group_hex: i.group_hex,
+            title: i.title,
+            from_hex: i.from_hex,
+            from_name: i.from_name,
+            members: i.members,
+            received_ms: i.received_ms,
+            expires_ms: i.expires_ms,
+        }
+    }
 }
 
 impl From<veasna_core::Group> for GroupView {
@@ -215,9 +253,21 @@ impl From<veasna_core::Group> for GroupView {
             members: g
                 .members
                 .into_iter()
-                .map(|m| GroupMemberView { root_hex: m.root_hex, name: m.name, me: m.me, contact: m.contact })
+                .map(|m| GroupMemberView {
+                    root_hex: m.root_hex,
+                    name: m.name,
+                    me: m.me,
+                    contact: m.contact,
+                    admin: m.admin,
+                    supports_admin: m.supports_admin,
+                })
                 .collect(),
             left: g.left,
+            removed: g.removed,
+            admins: g.admins,
+            i_admin: g.i_admin,
+            all_support_admin: g.all_support_admin,
+            notice: g.notice,
             last: g.last.map(MessageView::from),
             unread: g.unread,
             updated_ms: g.updated_ms,
