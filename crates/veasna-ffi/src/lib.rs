@@ -916,6 +916,12 @@ impl Messenger {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    /// A pack on a Main Server (`src` = `server:<host>`), as its public JSON text (PROTOCOL §5.6.2),
+    /// for the apps' pack sheet and added packs.
+    pub async fn sticker_pack(&self, src: String, pack: String) -> Res<String> {
+        veasna_core::stickers::fetch_pack(&src, &pack).await.map_err(fail)
+    }
+
     /// Call when a contact's voice message starts playing: the first time, the contact's app
     /// shows it was played and our other devices stop showing it as new (PROTOCOL §5.1).
     pub async fn mark_played(&self, root_hex: String, message_id: i64) -> Res<()> {
