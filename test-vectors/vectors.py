@@ -419,6 +419,30 @@ def media_preview_vectors():
     }
 
 
+def sticker_vectors():
+    """§5.6 a sticker reference: a good one with its file, and references a receiver refuses."""
+    import struct
+    w, h = 512, 512
+    bits = (w - 1) | ((h - 1) << 14) | (1 << 28)
+    vp8l = bytes([0x2F]) + struct.pack("<I", bits) + b"\x00" * 5
+    file = b"RIFF" + struct.pack("<I", 4 + 8 + len(vp8l)) + b"WEBPVP8L" + struct.pack("<I", len(vp8l)) + vp8l
+    good = {"src": "builtin", "pack": "fluent3d", "id": "fire", "sha256": hashlib.sha256(file).hexdigest(),
+            "size": len(file), "w": w, "h": h, "emoji": "\U0001F525", "kind": "webp"}
+    body = {"text": good["emoji"], "p2p_only": True, "sticker": good}
+    bad = [dict(good, src="ftp:x"), dict(good, pack="../x"), dict(good, sha256="AB" * 32),
+           dict(good, size=256 * 1024 + 1), dict(good, w=256, h=256), dict(good, kind="tgs"),
+           dict(good, emoji=""), dict(good, src="server:a/b"), dict(good, relays=["https://r.example.org"])]
+    server = dict(good, src="server:im.example.org")
+    return {
+        "file_hex": file.hex(),
+        "body_json": json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        "good": good,
+        "server": server,
+        "server_url": "https://im.example.org/stickers/f/" + good["sha256"],
+        "bad": bad,
+    }
+
+
 def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
     DAY = 86_400_000
     A, B = ed_pub(a_root), ed_pub(b_root)
@@ -751,6 +775,7 @@ def main():
             "blob_empty_file": blob_frame(empty).hex(),
         },
         "media_preview": media_preview_vectors(),
+        "sticker": sticker_vectors(),
         "waveform": {
             "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (§5.1)",
             "packed_hex": pack_waveform([i % 32 for i in range(100)]).hex(),

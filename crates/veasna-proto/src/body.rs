@@ -295,6 +295,9 @@ pub struct Body {
     /// "I played these voice messages" (envelope ids, §5.1). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub voice_played: Option<Vec<String>>,
+    /// A sticker: a reference to a file in a pack, on a `message` whose `text` is its emoji (§5.6).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sticker: Option<crate::sticker::Sticker>,
     /// Private background for one chat on linked devices.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub wallpaper: Option<Wallpaper>,
@@ -356,6 +359,13 @@ impl Body {
             p2p_only: Some(true),
             ..Self::default()
         }
+    }
+
+    /// A sticker message: `text` is the sticker's emoji, so apps without stickers show that (§5.6).
+    pub fn sticker(sticker: crate::sticker::Sticker, sender_name: Option<&str>) -> Self {
+        let mut b = Self::text(&sticker.emoji, sender_name);
+        b.sticker = Some(sticker);
+        b
     }
 
     /// A note carrying one control field (the one-field rule, §4.5).

@@ -41,6 +41,7 @@ offline. No server ever sees who talks to whom, or what they say.
 | Quantum-safe key wraps (§2.4) | |
 | Groups of up to 50 (§4.8) | |
 | Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4.1) |
+| Stickers from built-in and Main Server packs (§5.6) | Stickers from P2P packs (§5.6.3), animated stickers |
 | Direct QUIC transport, LAN discovery (§6) | Quick Drop: files and folders on the LAN (§6.5) |
 | History and contacts on every own device (§7) | |
 | Offline mail on a relay (§9) | |
@@ -820,6 +821,7 @@ decimal number as an envelope id. Apps never put a local id or an envelope id on
 | `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
 | `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
+| `sticker` | object | `message`, with `text` = its emoji | A sticker (§5.6) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
 | `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. A message with a file is reported only once the whole file is here (every part, §5.3), so a tick never claims a file that hasn't arrived. Likewise a read mark (`read_up_to_ms`) shows a file message read only once it was also reported delivered. |
 
@@ -1214,6 +1216,95 @@ for this; it follows from how blobs are built (§5) and asked for (§6.2):
   `need`; it can't change the order of a push already under way.
 - **Faststart matters:** an MP4 with its `moov` box at the end can't start before the end has
   arrived, which is why the profile asks for faststart (§5.4).
+
+### 5.6 Stickers
+
+A sticker is a picture from a **pack**, shown large and without a bubble. The message carries a
+small **reference** to the sticker, never its bytes: the receiver takes the file from where the
+pack lives and checks it against the hash in the reference, so no place that serves sticker files
+has to be trusted. Lite and Nokor IM use the same reference in every kind of chat.
+
+**The message.** A sticker is a `message` envelope whose body has `text` set to the sticker's main
+emoji and a `sticker` object. It has no `blob` and no caption; `reply_to_id` works as usual.
+
+```
+sticker = { "src": "builtin", "pack": "fluent3d", "id": "fire",
+            "sha256": "…64 hex…", "size": 18452, "w": 512, "h": 512,
+            "emoji": "🔥", "kind": "webp" }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `src` | string | Where the pack lives (below). At most 300 bytes. |
+| `pack` | string | The pack's id at that place: 1–64 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter or digit. |
+| `id` | string | The sticker's id in the pack, the same characters, 1–64. |
+| `sha256` | string | SHA-256 of the sticker file's exact bytes, 64 lowercase hex characters. |
+| `size` | u32 | The file's length in bytes, 1 to 262 144 (256 KiB). |
+| `w`, `h` | u32 | The picture's size in pixels: one side 512, the other 1 to 512. |
+| `emoji` | string | The sticker's main emoji, at most 32 bytes. Also the message's `text`. |
+| `kind` | string | `webp`: a static WebP. Other kinds are reserved (animated stickers come later). |
+| `relays` | [string] | Only with a `p2p:` source: at most 2 relay URLs that hold the pack (§5.6.3). |
+
+**Where a pack lives (`src`):**
+
+- `builtin`: one of the released packs every app bundles, from the shared sticker repository
+  (`veasna-im/stickers`, `index.json`, packs with `"release": true`). No download is ever needed.
+- `server:<host>`: a pack on a Nokor IM Main Server, `<host>` being a DNS name, optionally with
+  `:<port>`. Anyone may read it over HTTPS without an account:
+  `GET https://<host>/stickers/f/<sha256>` returns the file and
+  `GET https://<host>/stickers/p/<pack>` the pack (§5.6.2).
+- `p2p:<root>`: a pack its creator published without any server, `<root>` being the creator's
+  root public key in hex (§5.6.3).
+
+**Receiving.**
+
+1. Check every field above. A sticker that breaks any rule, or has a `kind` or `src` form the app
+   doesn't know, is shown as an ordinary text message with its `text`.
+2. Find the file, in this order: the app's bundle (`builtin`), the app's own sticker cache, the
+   person's LAN agent if their app has one, the pack's place (`server:` or the relays of a `p2p:`
+   pack), and for a `p2p:` pack the sender's own devices (`need`, §6.2, by `sha256`).
+3. Keep and show a file only when its length is `size` and its SHA-256 is `sha256`. Read the
+   WebP header and check the size before decoding it. Anything else is thrown away and the next
+   place is tried.
+4. Show it without a bubble in a fixed square box (160 points), the same size before and after the
+   file is here, so the chat doesn't move. Until then, and if no place has it, show `emoji` large
+   in that box. A sticker is never part of an album (§5.2).
+5. Tapping it opens its pack: its title and stickers, and **Add pack**.
+
+**Sending.** An app sends only stickers whose file it holds and has checked against the pack.
+Forwarding a sticker sends the same reference. Notifications and the chat list show
+"Sticker" and the emoji.
+
+**Compatibility.** `sticker` rides on a `message` with `text` (like `voice_note` rides with its
+`blob`), so an app that doesn't know stickers shows the emoji as a text message.
+
+Vector: `sticker`.
+
+#### 5.6.1 Built-in packs
+
+`index.json` (format 2) lists each pack (`id`, `version`, `title` by language, `release`,
+`licence`, `credit`, `icon`) and each sticker (`id`, `emoji`, `keywords` by language, `file`,
+`size`, `sha256`, `w`, `h`, `added_in`). A published sticker never changes: its file, size and
+hash are fixed for good, so a reference sent today shows the same picture in every later app.
+Apps bundle the released packs and show each pack's `credit` and licence text in their licences
+screen.
+
+#### 5.6.2 Main Server packs
+
+What a Nokor IM Main Server serves to anyone, without an account:
+
+| Request | Answer |
+|---|---|
+| `GET /stickers/f/<sha256>` | The file (`image/webp`), cached for good (`Cache-Control: public, max-age=31536000, immutable`). 404 when no pack on the server has it. |
+| `GET /stickers/p/<pack>` | The pack as JSON: `{id, title, creator, verified, version, hash, icon, stickers: [{id, sha256, size, w, h, emoji, keywords}]}`. An `ETag` of `hash`; `If-None-Match` with it answers 304. 404 for a removed pack. |
+| `GET /stickers/search?q=&lang=&limit=` | Packs whose title or sticker keywords match (`{packs: [...]}`, at most 50, Verified first). Packs their creator hid from search are left out. |
+| `GET /stickers/featured` | Verified packs (`{packs: [...]}`). |
+
+Making and changing packs needs an account on that server; that is Nokor IM's own API.
+
+#### 5.6.3 P2P packs
+
+Reserved: a `p2p:` source is shown as its emoji until this section is written.
 
 ## 6. Direct transport
 
@@ -2096,6 +2187,7 @@ stays.
 | Nearby name / wave / message | 40 / 300 / 1 000 characters; JSON 16 KiB |
 | Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
 | Media preview thumbnail (`thumb_b64`) | JPEG, long side 96 px, 4 096 bytes before base64 (§5.4) |
+| Sticker file | static WebP, one side 512 px, 256 KiB (§5.6) |
 
 ## 12. Time
 
@@ -2117,6 +2209,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | §5.6 (new): stickers. A `message` with `text` = the emoji and a `sticker` reference `{src, pack, id, sha256, size, w, h, emoji, kind}`; no bytes travel. Sources `builtin` (the shared `veasna-im/stickers` packs), `server:<host>` (a Nokor IM Main Server's public `/stickers/` files and packs, §5.6.2) and `p2p:<root>` (reserved, §5.6.3). The receiver checks every file against `size` and `sha256` wherever it came from, shows a fixed 160 pt box with the emoji until then, never in an album. §11 row. Older apps show the emoji as text (nokor-im/nokor #335). |
 | 2026-12-20 | §5.4 (new): one media profile for every app (photos JPEG 85 at most 2048 px; video faststart MP4, H.264, short side at most 720 px, 30 fps, about 2 Mbit/s, keyframes every 2 s, AAC 96 kbit/s; voice AAC-LC mono about 32 kbit/s), the same numbers as Nokor IM; files sent as files keep their bytes and open in the system's app. Optional preview fields in `blob`: `width`, `height`, `duration_ms`, `thumb_b64` (JPEG, long side 96 px, 4 KiB), each ignored on its own when out of range; §11 row. §5.5 (new): play while downloading: chunks may be opened before the blob's hash is checked, parts are asked for in order, a seek may move a part to the front of the next `need`. No new frame; older apps show the file without a preview (veasna-desktop #44). |
 | 2026-12-15 | §5.3 (new): files over 32 MiB go as 32 MiB parts, each under `HKDF(file_key, "imcloud-blob-part-v1" ‖ u32(i))`, listed in `blob.parts` (Nokor IM's protocol 79 format), so files have no size limit; parts resume. §6.2: `need` up to 4096 blobs, a 60 s stall timeout instead of a fixed total, `ack` only after every blob asked for. §9.4: a file's envelope that went to a relay mailbox stays queued for direct pushes until a push of it is acked, so the file follows. §4.5: a file message is reported delivered only with its whole file. No new frame or field; older Lite builds show a parted file as unavailable. |
 | 2026-12-15 | §3.3: an unanswered request goes again: at once when the sender can be reached anew (it asked while offline), else after 1, 2, 4, 8, 16 h, then daily, for 30 days; a repeated request asks the receiver nothing new. No new field. |

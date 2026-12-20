@@ -30,6 +30,7 @@ pub mod quickdrop;
 pub mod relay_admin;
 pub mod relay_list;
 pub mod rep;
+pub mod sticker;
 mod util;
 
 pub use error::{Error, Result};

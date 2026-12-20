@@ -304,6 +304,137 @@
       }
     ]
   },
+  "sticker": {
+    "file_hex": "5249464616000000574542505650384c0a0000002fffc17f100000000000",
+    "body_json": "{\"text\":\"\ud83d\udd25\",\"p2p_only\":true,\"sticker\":{\"src\":\"builtin\",\"pack\":\"fluent3d\",\"id\":\"fire\",\"sha256\":\"2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d\",\"size\":30,\"w\":512,\"h\":512,\"emoji\":\"\ud83d\udd25\",\"kind\":\"webp\"}}",
+    "good": {
+      "src": "builtin",
+      "pack": "fluent3d",
+      "id": "fire",
+      "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+      "size": 30,
+      "w": 512,
+      "h": 512,
+      "emoji": "\ud83d\udd25",
+      "kind": "webp"
+    },
+    "server": {
+      "src": "server:im.example.org",
+      "pack": "fluent3d",
+      "id": "fire",
+      "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+      "size": 30,
+      "w": 512,
+      "h": 512,
+      "emoji": "\ud83d\udd25",
+      "kind": "webp"
+    },
+    "server_url": "https://im.example.org/stickers/f/2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+    "bad": [
+      {
+        "src": "ftp:x",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "../x",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 262145,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 256,
+        "h": 256,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "tgs"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "",
+        "kind": "webp"
+      },
+      {
+        "src": "server:a/b",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp"
+      },
+      {
+        "src": "builtin",
+        "pack": "fluent3d",
+        "id": "fire",
+        "sha256": "2a6846f33f6ebc791434aaca7ee797f605bae3450deb40f14f953508d896fc5d",
+        "size": 30,
+        "w": 512,
+        "h": 512,
+        "emoji": "\ud83d\udd25",
+        "kind": "webp",
+        "relays": [
+          "https://r.example.org"
+        ]
+      }
+    ]
+  },
   "waveform": {
     "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (\u00a75.1)",
     "packed_hex": "2088418a3928a9c59a7b30ca49abbd38ebcdbbff2088418a3928a9c59a7b30ca49abbd38ebcdbbff2088418a3928a9c59a7b30ca49abbd38ebcdbbff208801"

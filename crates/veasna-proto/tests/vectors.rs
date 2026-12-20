@@ -1047,3 +1047,26 @@ fn media_preview() {
         assert_eq!(blob::chunk_span(total, at.chunk).map(|(o, _)| o), s["sealed_at"].as_u64());
     }
 }
+
+#[test]
+fn sticker() {
+    // PROTOCOL §5.6: a sticker reference and its file.
+    use veasna_proto::body::Body;
+    use veasna_proto::sticker::{Source, Sticker};
+    let v = v();
+    let m = &v["sticker"];
+    let file = bytes(&m["file_hex"]);
+    let good: Sticker = serde_json::from_value(m["good"].clone()).expect("good");
+    assert_eq!(good.check(), Some(Source::Builtin));
+    assert!(good.file_matches(&file));
+    let body = Body::parse(m["body_json"].as_str().expect("body"));
+    assert_eq!(body.sticker.as_ref(), Some(&good));
+    assert_eq!(body.text.as_deref(), Some(good.emoji.as_str()));
+    assert_eq!(Body::sticker(good.clone(), None).to_json(), m["body_json"].as_str().expect("body"));
+    let server: Sticker = serde_json::from_value(m["server"].clone()).expect("server");
+    assert_eq!(server.server_url().as_deref(), m["server_url"].as_str());
+    for b in m["bad"].as_array().expect("bad") {
+        let s: Sticker = serde_json::from_value(b.clone()).expect("parses");
+        assert_eq!(s.check(), None, "{b}");
+    }
+}
