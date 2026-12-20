@@ -30,6 +30,7 @@ pub mod quickdrop;
 pub mod relay_admin;
 pub mod relays;
 pub mod status;
+pub mod stickers;
 mod store;
 mod voice;
 pub use groups::{Group, GroupMember};
@@ -162,6 +163,9 @@ pub struct Message {
     /// (worked out locally by [`albums::mark_albums`], never sent).
     #[serde(default)]
     pub album_id: i64,
+    /// A sticker message: the checked reference; its `text` is the sticker's emoji (§5.6).
+    #[serde(default)]
+    pub sticker: Option<veasna_proto::sticker::Sticker>,
 }
 
 /// What a voice message adds to its file (§5.1).
@@ -1354,6 +1358,7 @@ impl Core {
             sender_hex: hex::encode(r.get::<_, Vec<u8>>(12)?),
             sender_name: body.sender_name.clone().unwrap_or_default(),
             album_id: 0,
+            sticker: stickers::sticker_info(&body),
         })
     }
 

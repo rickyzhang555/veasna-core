@@ -391,6 +391,42 @@ fn a_voice_message_and_its_played_note() {
 }
 
 #[test]
+fn a_sticker_travels_as_a_reference() {
+    // PROTOCOL §5.6: the emoji is the text, the reference arrives whole, and a broken or P2P one
+    // can't be sent.
+    use veasna_core::stickers::Sticker;
+    let (mut a, mut b) = friends();
+    let st = Sticker {
+        src: "server:im.example.org".into(),
+        pack: "cats".into(),
+        id: "wave".into(),
+        sha256: "ab".repeat(32),
+        size: 4000,
+        w: 512,
+        h: 384,
+        emoji: "👋".into(),
+        kind: "webp".into(),
+        relays: vec![],
+    };
+    let bad = Sticker { pack: "Cats!".into(), ..st.clone() };
+    assert!(a.send_sticker(&b.root(), bad, None, T0 + 10).is_err(), "not a valid reference");
+    let p2p = Sticker { src: format!("p2p:{}", "cd".repeat(32)), ..st.clone() };
+    assert!(a.send_sticker(&b.root(), p2p, None, T0 + 10).is_err(), "P2P packs come later");
+
+    let first = a.send_text(&b.root(), "hi", None, T0 + 10).expect("text");
+    let sent = a.send_sticker(&b.root(), st.clone(), Some(first.id), T0 + 11).expect("sticker");
+    assert_eq!((sent.text.as_str(), sent.sticker.as_ref()), ("👋", Some(&st)));
+    assert_eq!(sent.reply_to_id, Some(first.id));
+    assert!(sent.file.is_none());
+
+    carry(&mut a, &mut b, T0 + 12);
+    let got = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    assert_eq!(got.text, "👋");
+    assert_eq!(got.sticker, Some(st));
+    assert!(got.reply_to_id.is_some());
+}
+
+#[test]
 fn key_records_turn_wraps_hybrid() {
     // PROTOCOL §2.4: once a contact's device published its ML-KEM record, our wraps to it are
     // hybrid; before that they stay classic, so an older app can still open them.

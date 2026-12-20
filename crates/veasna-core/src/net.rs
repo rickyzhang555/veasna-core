@@ -2753,6 +2753,11 @@ impl RelaySessionV2 {
     }
 }
 
+/// An HTTPS client with the built-in root certificates (relay lists, sticker files).
+pub(crate) fn https_client() -> Result<reqwest::Client, String> {
+    list_client()
+}
+
 fn list_client() -> Result<reqwest::Client, String> {
     let tls = iroh::tls::CaTlsConfig::embedded()
         .client_config(iroh::tls::default_provider())

@@ -94,6 +94,55 @@ pub struct PreviewView {
     pub thumb_b64: Option<String>,
 }
 
+/// A sticker: a reference to one file in a pack (PROTOCOL §5.6). Show the app's own copy of a
+/// built-in sticker only when `sha256` matches it; any other file comes from `sticker_file`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StickerView {
+    /// `builtin`, `server:<host>` or `p2p:<root hex>`.
+    pub src: String,
+    pub pack: String,
+    pub id: String,
+    pub sha256: String,
+    pub size: u64,
+    pub w: u32,
+    pub h: u32,
+    pub emoji: String,
+    pub relays: Vec<String>,
+}
+
+impl From<veasna_core::stickers::Sticker> for StickerView {
+    fn from(s: veasna_core::stickers::Sticker) -> Self {
+        Self {
+            src: s.src,
+            pack: s.pack,
+            id: s.id,
+            sha256: s.sha256,
+            size: s.size,
+            w: s.w,
+            h: s.h,
+            emoji: s.emoji,
+            relays: s.relays,
+        }
+    }
+}
+
+impl From<StickerView> for veasna_core::stickers::Sticker {
+    fn from(s: StickerView) -> Self {
+        Self {
+            src: s.src,
+            pack: s.pack,
+            id: s.id,
+            sha256: s.sha256,
+            size: s.size,
+            w: s.w,
+            h: s.h,
+            emoji: s.emoji,
+            kind: "webp".into(),
+            relays: s.relays,
+        }
+    }
+}
+
 /// A voice message's length and waveform (PROTOCOL §5.1).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct VoiceView {
@@ -133,6 +182,8 @@ pub struct MessageView {
     /// The `id` of the album's first item for a photo or video in an album, else 0: the first item
     /// draws the grid, the others have no row of their own.
     pub album_id: i64,
+    /// A sticker message (its `text` is the emoji, shown until the file is here).
+    pub sticker: Option<StickerView>,
 }
 
 /// A group chat (PROTOCOL §4.8). Its `uid_hex` stands wherever a chat takes a `root_hex`.
@@ -208,6 +259,7 @@ impl From<veasna_core::Message> for MessageView {
             sender_hex: m.sender_hex,
             sender_name: m.sender_name,
             album_id: m.album_id,
+            sticker: m.sticker.map(Into::into),
         }
     }
 }

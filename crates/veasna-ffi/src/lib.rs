@@ -879,6 +879,43 @@ impl Messenger {
         Ok(m.into())
     }
 
+    /// Sends a sticker to a contact or group (PROTOCOL §5.6): its emoji is the message's text.
+    pub async fn send_sticker(
+        &self,
+        root_hex: String,
+        sticker: StickerView,
+        reply_to: Option<i64>,
+    ) -> Res<MessageView> {
+        let node = self.node().await?;
+        let m =
+            node.core().send_sticker(&root_of(&root_hex)?, sticker.into(), reply_to, now()).map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    /// The sticker's file on this device (`<data>/stickers/<sha256>.webp`), fetched once from the
+    /// pack's place and kept only when it is exactly the file the reference names. Built-in
+    /// stickers come from the app itself.
+    pub async fn sticker_file(&self, sticker: StickerView) -> Res<String> {
+        let s: veasna_core::stickers::Sticker = sticker.into();
+        if s.check().is_none() {
+            return Err(fail("Not a sticker."));
+        }
+        let dir = self.data.join("stickers");
+        let path = dir.join(format!("{}.webp", s.sha256));
+        if let Ok(data) = std::fs::read(&path)
+            && s.file_matches(&data)
+        {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        let data = veasna_core::stickers::fetch_file(&s).await.map_err(fail)?;
+        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
+        let tmp = dir.join(format!(".{}-{}", s.sha256, std::process::id()));
+        std::fs::write(&tmp, &data).map_err(|e| fail(e.to_string()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| fail(e.to_string()))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
     /// Call when a contact's voice message starts playing: the first time, the contact's app
     /// shows it was played and our other devices stop showing it as new (PROTOCOL §5.1).
     pub async fn mark_played(&self, root_hex: String, message_id: i64) -> Res<()> {

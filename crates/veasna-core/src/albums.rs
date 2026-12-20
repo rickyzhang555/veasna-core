@@ -87,6 +87,7 @@ mod tests {
             sender_hex: from.into(),
             sender_name: String::new(),
             album_id: 0,
+            sticker: None,
         }
     }
 
