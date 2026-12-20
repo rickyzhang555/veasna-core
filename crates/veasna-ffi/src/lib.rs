@@ -922,6 +922,67 @@ impl Messenger {
         veasna_core::stickers::fetch_pack(&src, &pack).await.map_err(fail)
     }
 
+    /// A pack as JSON text: from its Main Server, or for a `p2p:` pack from one of `relays` (the
+    /// relays its stickers name), its signature checked (PROTOCOL §5.6.3). A P2P pack's JSON also
+    /// has `relays`, `p2p: true` and `copied`: sticker ids a relay saw first from someone else.
+    pub async fn sticker_pack_via(&self, src: String, pack: String, relays: Vec<String>) -> Res<String> {
+        veasna_core::stickers::fetch_pack_via(&src, &pack, &relays).await.map_err(fail)
+    }
+
+    /// Makes a sticker file from a picture (PNG, JPEG, GIF or WebP): a static WebP, long side
+    /// 512, at most 256 KiB (PROTOCOL §5.6.3).
+    pub async fn make_sticker(&self, picture: Vec<u8>) -> Res<MadeStickerView> {
+        let m = tokio::task::spawn_blocking(move || veasna_core::sticker_maker::make_sticker(&picture))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)?;
+        Ok(MadeStickerView { webp: m.webp, w: m.w, h: m.h })
+    }
+
+    /// Publishes (or updates) one of your own sticker packs: signed by this device and kept by
+    /// up to two of your relays that keep stickers (PROTOCOL §5.6.3). Returns the pack's JSON,
+    /// as `sticker_pack_via` gives it.
+    pub async fn publish_sticker_pack(
+        &self,
+        pack: String,
+        title: String,
+        icon: String,
+        stickers: Vec<NewStickerView>,
+    ) -> Res<String> {
+        let node = self.node().await?;
+        let list = stickers
+            .into_iter()
+            .map(|s| veasna_core::stickers::NewSticker {
+                id: s.id,
+                webp: s.webp,
+                emoji: s.emoji,
+                keywords: s.keywords,
+            })
+            .collect();
+        let v = node.publish_sticker_pack(&pack, &title, &icon, list).await.map_err(rep_error)?;
+        Ok(v.to_string())
+    }
+
+    /// Your own sticker packs published from this device, as JSON text each.
+    pub async fn my_sticker_packs(&self) -> Res<Vec<String>> {
+        let node = self.node().await?;
+        let packs = node.core().own_sticker_packs().map_err(plain)?;
+        Ok(packs.iter().filter_map(|p| p.json()).map(|v| v.to_string()).collect())
+    }
+
+    /// Hands your packs to your relays again so they keep them (call now and then, e.g. when
+    /// the sticker panel opens). Returns how many packs a relay took.
+    pub async fn renew_sticker_packs(&self) -> Res<u32> {
+        let node = self.node().await?;
+        Ok(node.renew_sticker_packs().await as u32)
+    }
+
+    /// Takes one of your packs down from your relays and forgets it on this device.
+    pub async fn remove_sticker_pack(&self, pack: String) -> Res<()> {
+        let node = self.node().await?;
+        node.remove_sticker_pack(&pack).await.map_err(rep_error)
+    }
+
     /// Call when a contact's voice message starts playing: the first time, the contact's app
     /// shows it was played and our other devices stop showing it as new (PROTOCOL §5.1).
     pub async fn mark_played(&self, root_hex: String, message_id: i64) -> Res<()> {

@@ -30,6 +30,7 @@ pub mod quickdrop;
 pub mod relay_admin;
 pub mod relays;
 pub mod status;
+pub mod sticker_maker;
 pub mod stickers;
 mod store;
 mod voice;

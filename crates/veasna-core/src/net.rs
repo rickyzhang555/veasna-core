@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 pub mod partial;
 mod relay_admin;
+mod stickers;
 pub use relay_admin::AdminActionDone;
 
 /// The ALPN of the direct transport (PROTOCOL §6.1).

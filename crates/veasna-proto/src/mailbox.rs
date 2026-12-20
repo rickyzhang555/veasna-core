@@ -614,6 +614,29 @@ pub enum Frame {
         #[serde(default)]
         mine: bool,
     },
+    /// Publish a P2P sticker pack (`stickers`, §5.6.3).
+    StkPut {
+        doc: String,
+        cert: String,
+        sig: String,
+    },
+    StkPutOk {
+        #[serde(default)]
+        missing: Vec<String>,
+        #[serde(default)]
+        claims: Vec<String>,
+    },
+    /// One file of a pack, hex.
+    StkFile {
+        sha256: String,
+        data: String,
+    },
+    StkRemove {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+        pack: String,
+    },
+    StkOk {},
     /// A frame this version doesn't know (another feature of the relay). Never sent.
     #[serde(skip_serializing)]
     Unknown,

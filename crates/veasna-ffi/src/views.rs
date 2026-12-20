@@ -571,3 +571,21 @@ impl From<crate::settings::Settings> for SettingsView {
         }
     }
 }
+
+/// A picture made into a sticker file (`make_sticker`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MadeStickerView {
+    pub webp: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// One sticker of a pack being published (`publish_sticker_pack`): an id (a-z, 0-9, `_`, `-`),
+/// the file `make_sticker` made, its emoji and search words.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NewStickerView {
+    pub id: String,
+    pub webp: Vec<u8>,
+    pub emoji: String,
+    pub keywords: Vec<String>,
+}

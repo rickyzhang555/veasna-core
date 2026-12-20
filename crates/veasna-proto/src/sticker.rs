@@ -204,6 +204,152 @@ pub fn webp_info(data: &[u8]) -> Option<WebpInfo> {
     size.map(|(w, h)| WebpInfo { w, h, animated })
 }
 
+/// P2P packs (§5.6.3): the pack document a creator's device signs, and the first-seen claims a
+/// relay signs for the files.
+pub mod p2p {
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+
+    use super::{MAX_EMOJI, MAX_FILE, sides_ok, valid_id};
+    use crate::identity::DeviceCert;
+    use crate::util::verify_strict;
+
+    /// Signed by the creator's device: `DOC_LABEL ‖ SHA-256(document bytes)`.
+    pub const DOC_LABEL: &[u8] = b"veasna-stpack-v1\0";
+    /// Signed by a relay: `CLAIM_LABEL ‖ relay ‖ file sha256 ‖ root ‖ first_ms (8 BE)`.
+    pub const CLAIM_LABEL: &[u8] = b"veasna-stclaim-v1\0";
+    /// Largest pack document.
+    pub const MAX_DOC: usize = 64 * 1024;
+    /// Most stickers in a pack.
+    pub const MAX_STICKERS: usize = 100;
+    /// Longest title, in characters.
+    pub const MAX_TITLE: usize = 64;
+    /// Most keywords per sticker, and the longest in bytes.
+    pub const MAX_KEYWORDS: usize = 8;
+    pub const MAX_KEYWORD: usize = 32;
+    /// Packs one person may keep on a relay.
+    pub const MAX_PACKS: usize = 5;
+    const CLAIM_LEN: usize = 32 + 32 + 32 + 8 + 64;
+
+    /// A pack document: kept and passed on as the exact bytes its creator signed.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PackDoc {
+        pub v: u32,
+        pub root: String,
+        pub pack: String,
+        pub version: u64,
+        pub title: String,
+        #[serde(default)]
+        pub icon: String,
+        pub made_ms: i64,
+        pub stickers: Vec<DocSticker>,
+    }
+
+    /// One sticker of a pack document.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DocSticker {
+        pub id: String,
+        pub sha256: String,
+        pub size: u64,
+        pub w: u32,
+        pub h: u32,
+        pub emoji: String,
+        #[serde(default)]
+        pub keywords: Vec<String>,
+    }
+
+    impl PackDoc {
+        /// The document's own rules (not its signature); its root.
+        pub fn check(&self) -> Option<[u8; 32]> {
+            let mut root = [0u8; 32];
+            hex::decode_to_slice(&self.root, &mut root).ok()?;
+            let mut ids = std::collections::BTreeSet::new();
+            let ok = self.v == 1
+                && valid_id(&self.pack)
+                && !self.title.trim().is_empty()
+                && self.title.chars().count() <= MAX_TITLE
+                && self.version > 0
+                && self.made_ms > 0
+                && (1..=MAX_STICKERS).contains(&self.stickers.len())
+                && self.stickers.iter().all(|s| {
+                    valid_id(&s.id)
+                        && ids.insert(s.id.as_str())
+                        && s.sha256.len() == 64
+                        && s.sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                        && (1..=MAX_FILE).contains(&s.size)
+                        && sides_ok(s.w, s.h)
+                        && !s.emoji.is_empty()
+                        && s.emoji.len() <= MAX_EMOJI
+                        && s.keywords.len() <= MAX_KEYWORDS
+                        && s.keywords.iter().all(|k| !k.is_empty() && k.len() <= MAX_KEYWORD)
+                });
+            (ok && (self.icon.is_empty() || ids.contains(self.icon.as_str()))).then_some(root)
+        }
+    }
+
+    /// What signing a document covers.
+    pub fn doc_message(doc: &[u8]) -> Vec<u8> {
+        let mut m = DOC_LABEL.to_vec();
+        m.extend_from_slice(&Sha256::digest(doc));
+        m
+    }
+
+    /// Signs a pack document with this device's signing seed.
+    pub fn sign_doc(device_sign_seed: &[u8; 32], doc: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::{Signer, SigningKey};
+        SigningKey::from_bytes(device_sign_seed).sign(&doc_message(doc)).to_bytes()
+    }
+
+    /// Checks a published pack: its rules, that `cert_hex` is a device certificate of its `root`
+    /// valid at `now_ms`, and that `sig_hex` is that device's signature over the exact bytes.
+    pub fn verify_published(doc: &str, cert_hex: &str, sig_hex: &str, now_ms: i64) -> Option<PackDoc> {
+        if doc.len() > MAX_DOC {
+            return None;
+        }
+        let d: PackDoc = serde_json::from_str(doc).ok()?;
+        let root = d.check()?;
+        let cert = DeviceCert::verify_hex(cert_hex, now_ms, &[]).ok()?;
+        if cert.user_root_pub != root {
+            return None;
+        }
+        let mut sig = [0u8; 64];
+        hex::decode_to_slice(sig_hex, &mut sig).ok()?;
+        verify_strict(&cert.device_sign_pub, &doc_message(doc.as_bytes()), &sig).ok()?;
+        Some(d)
+    }
+
+    /// A relay's first-seen record for a sticker file.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Claim {
+        pub relay: [u8; 32],
+        pub file: [u8; 32],
+        pub root: [u8; 32],
+        pub first_ms: i64,
+    }
+
+    impl Claim {
+        /// Reads and checks a claim (hex).
+        pub fn verify(claim_hex: &str) -> Option<Self> {
+            let raw = hex::decode(claim_hex).ok()?;
+            if raw.len() != CLAIM_LEN {
+                return None;
+            }
+            let k = |a: usize| -> Option<[u8; 32]> { raw.get(a..a + 32)?.try_into().ok() };
+            let c = Claim {
+                relay: k(0)?,
+                file: k(32)?,
+                root: k(64)?,
+                first_ms: i64::from_be_bytes(raw.get(96..104)?.try_into().ok()?),
+            };
+            let mut m = CLAIM_LABEL.to_vec();
+            m.extend_from_slice(&raw[..104]);
+            let sig: [u8; 64] = raw.get(104..)?.try_into().ok()?;
+            verify_strict(&c.relay, &m, &sig).ok()?;
+            Some(c)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +438,59 @@ mod tests {
         );
         assert_eq!(webp_info(&wide), Some(WebpInfo { w: 512, h: 300, animated: false }));
         assert_eq!(webp_info(b"RIFF\x04\0\0\0WEBP"), None);
+    }
+
+    /// The relay's signatures (veasna-relay `veasna-mailbox::stickers`) check here: one vector
+    /// from each side.
+    #[test]
+    fn p2p_claim_and_doc_signature_match_the_relay() {
+        let claim = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c0606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070700000\
+18bcfe56800d7f3fd69381d4e52ec22513b15d9dacd1dfe3998a1170e1350a20f2f70e2a7113c18d1f562e13a0c6ff82cb674f59ce43664373daf487f7b2b05164706e59006";
+        let c = p2p::Claim::verify(claim).expect("relay claim");
+        assert_eq!((c.file, c.root, c.first_ms), ([6; 32], [7; 32], 1_700_000_000_000));
+        let mut bad = claim.to_string();
+        bad.replace_range(200..202, "ff");
+        assert!(p2p::Claim::verify(&bad).is_none());
+
+        let doc = r#"{"v":1,"root":"0000000000000000000000000000000000000000000000000000000000000000","pack":"p","version":1,"title":"T","made_ms":1,"stickers":[]}"#;
+        assert_eq!(
+            hex::encode(p2p::sign_doc(&[2; 32], doc.as_bytes())),
+            "f360cd9da4b1566af91bd3bdf574bac2af7330e1b5dad60bb5e53d643b0adafe54940b7b8045a6b430c5a145f98be110a69f5591bb5ea991f53ebf4f1fd7bb07"
+        );
+    }
+
+    #[test]
+    fn p2p_pack_signed_by_a_device_of_its_creator() {
+        use crate::identity::{DeviceCert, DeviceKeys, RootKey};
+        let root = RootKey::from_seed(&[1; 32]);
+        let dev = DeviceKeys::from_secrets(&[2; 32], &[3; 32]);
+        let cert = DeviceCert::issue(&root, dev.sign_public(), dev.enc_public(), 1, 1, 0);
+        let file = webp(512, 512);
+        let doc = serde_json::to_string(&p2p::PackDoc {
+            v: 1,
+            root: hex::encode(root.public()),
+            pack: "cats".into(),
+            version: 1,
+            title: "Cats".into(),
+            icon: "hi".into(),
+            made_ms: 5,
+            stickers: vec![p2p::DocSticker {
+                id: "hi".into(),
+                sha256: hex::encode(Sha256::digest(&file)),
+                size: file.len() as u64,
+                w: 512,
+                h: 512,
+                emoji: "👋".into(),
+                keywords: vec!["hello".into()],
+            }],
+        })
+        .expect("json");
+        let sig = hex::encode(p2p::sign_doc(&dev.sign_seed(), doc.as_bytes()));
+        let cert_hex = hex::encode(cert.to_bytes());
+        assert!(p2p::verify_published(&doc, &cert_hex, &sig, 10).is_some());
+        assert!(p2p::verify_published(&doc.replace("Cats", "Dogs"), &cert_hex, &sig, 10).is_none());
+        let other =
+            DeviceCert::issue(&RootKey::from_seed(&[9; 32]), dev.sign_public(), dev.enc_public(), 1, 1, 0);
+        assert!(p2p::verify_published(&doc, &hex::encode(other.to_bytes()), &sig, 10).is_none());
     }
 }

@@ -41,7 +41,7 @@ offline. No server ever sees who talks to whom, or what they say.
 | Quantum-safe key wraps (§2.4) | |
 | Groups of up to 50 (§4.8) | |
 | Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4.1) |
-| Stickers from built-in and Main Server packs (§5.6) | Stickers from P2P packs (§5.6.3), animated stickers |
+| Stickers from built-in, Main Server and P2P packs (§5.6) | Animated stickers |
 | Direct QUIC transport, LAN discovery (§6) | Quick Drop: files and folders on the LAN (§6.5) |
 | History and contacts on every own device (§7) | |
 | Offline mail on a relay (§9) | |
@@ -1304,7 +1304,56 @@ Making and changing packs needs an account on that server; that is Nokor IM's ow
 
 #### 5.6.3 P2P packs
 
-Reserved: a `p2p:` source is shown as its emoji until this section is written.
+Anyone can make a pack without a server: the app makes each picture into a sticker file, one of
+the person's devices signs the pack, and relays that offer `stickers` (veasna-relay PROTOCOL.md
+`stickers`) keep it for everyone to read. Its stickers carry `src = "p2p:<root>"` and, in
+`relays`, the relays that keep it (at most 2).
+
+**Making a sticker.** Any PNG, JPEG, GIF (first frame) or WebP picture becomes a static WebP whose
+long side is 512 pixels (the other side keeps the picture's shape), transparency kept, at most
+256 KiB: the app lowers the quality until it fits.
+
+**The pack document** is a JSON object, at most 64 KiB, kept and passed on as the exact bytes that
+were signed:
+
+```
+{ "v": 1, "root": "…64 hex…", "pack": "cats", "version": 3, "title": "My cats",
+  "icon": "hello", "made_ms": 1766200000000,
+  "stickers": [ { "id": "hello", "sha256": "…", "size": 30112, "w": 512, "h": 480,
+                  "emoji": "👋", "keywords": ["hi", "wave"] } ] }
+```
+
+- `pack` and each sticker `id` follow §5.6's id rules; ids are unique in the pack.
+- `title` has 1–64 characters, `version` starts at 1 and goes up with every change, `made_ms` is
+  when it was made. `icon` is empty or one of the sticker ids.
+- 1–100 stickers, each with the §5.6 rules for `sha256`, `size`, `w`, `h` and `emoji`, and at most
+  8 `keywords` of 1–32 bytes.
+
+**Signature.** A device of the creator signs `"veasna-stpack-v1\0" ‖ SHA-256(document bytes)` with
+its signing key (Ed25519). The pack travels with that device's certificate (§2.2, 200 bytes, hex)
+and the signature (64 bytes, hex). An app shows a P2P pack only when the certificate is a valid
+certificate of the document's `root`, the signature checks, and the document follows the rules.
+
+**Publishing.** The app hands the pack to up to two of the person's own mailbox relays that offer
+`stickers` (in a session that registered the person's mailbox): `stk_put` with the document, then
+`stk_file` with each file the relay is missing. Changing a pack is publishing a higher `version`.
+Packs stay on a relay 30 days after their last use (publishing again, or anyone reading the pack
+or one of its files), so a pack in use stays, and the creator's app hands its packs in again now
+and then. A relay keeps at most 5 packs a person.
+
+**First-seen claims.** The first time a relay sees a sticker file in any pack, it records who
+published it and when, and signs that: `relay (32) ‖ file sha256 (32) ‖ root (32) ‖ first_ms
+(8 BE) ‖ sig (64)`, `sig = Ed25519(relay endpoint key, "veasna-stclaim-v1\0" ‖ the first 104
+bytes)`. The relay returns the claims with the pack. An app shows a pack whose file's claim names
+someone else ("first published by someone else"), so a copied picture is visible, and offers to
+report it.
+
+**Reading.** `GET https://<relay>/stickers/p/<root>/<pack>` returns `{doc, cert, sig, claims}` and
+`GET https://<relay>/stickers/f/<sha256>` the file. The receiver checks every file against the
+reference as for any sticker (§5.6), and a pack against its signature as above.
+
+Vector: none (the signatures are plain Ed25519 over the bytes above; the engine's tests carry a
+claim and a document signature made by the relay's crate).
 
 ## 6. Direct transport
 
@@ -2209,6 +2258,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | §5.6.3 (new): P2P sticker packs. The app makes any picture into a 512 px static WebP under 256 KiB; one of the creator's devices signs the pack document (`veasna-stpack-v1`, at most 64 KiB, 1–100 stickers, `version` going up) and hands it and its files to up to two of the person's mailbox relays that offer `stickers` (`stk_put`, `stk_file`); anyone reads `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>` over HTTPS. Relays sign a first-seen claim per file (`veasna-stclaim-v1`), so a copied picture shows its first publisher. Packs stay 30 days after their last use. `p2p:` stickers can now be sent (nokor-im/nokor #335). |
 | 2026-12-20 | §5.6 (new): stickers. A `message` with `text` = the emoji and a `sticker` reference `{src, pack, id, sha256, size, w, h, emoji, kind}`; no bytes travel. Sources `builtin` (the shared `veasna-im/stickers` packs), `server:<host>` (a Nokor IM Main Server's public `/stickers/` files and packs, §5.6.2) and `p2p:<root>` (reserved, §5.6.3). The receiver checks every file against `size` and `sha256` wherever it came from, shows a fixed 160 pt box with the emoji until then, never in an album. §11 row. Older apps show the emoji as text (nokor-im/nokor #335). |
 | 2026-12-20 | §5.4 (new): one media profile for every app (photos JPEG 85 at most 2048 px; video faststart MP4, H.264, short side at most 720 px, 30 fps, about 2 Mbit/s, keyframes every 2 s, AAC 96 kbit/s; voice AAC-LC mono about 32 kbit/s), the same numbers as Nokor IM; files sent as files keep their bytes and open in the system's app. Optional preview fields in `blob`: `width`, `height`, `duration_ms`, `thumb_b64` (JPEG, long side 96 px, 4 KiB), each ignored on its own when out of range; §11 row. §5.5 (new): play while downloading: chunks may be opened before the blob's hash is checked, parts are asked for in order, a seek may move a part to the front of the next `need`. No new frame; older apps show the file without a preview (veasna-desktop #44). |
 | 2026-12-15 | §5.3 (new): files over 32 MiB go as 32 MiB parts, each under `HKDF(file_key, "imcloud-blob-part-v1" ‖ u32(i))`, listed in `blob.parts` (Nokor IM's protocol 79 format), so files have no size limit; parts resume. §6.2: `need` up to 4096 blobs, a 60 s stall timeout instead of a fixed total, `ack` only after every blob asked for. §9.4: a file's envelope that went to a relay mailbox stays queued for direct pushes until a push of it is acked, so the file follows. §4.5: a file message is reported delivered only with its whole file. No new frame or field; older Lite builds show a parted file as unavailable. |
