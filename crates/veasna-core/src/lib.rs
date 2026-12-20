@@ -14,6 +14,7 @@ pub mod files;
 mod history;
 mod lanaddr;
 pub mod loopback;
+pub mod media;
 mod names;
 pub mod nearby;
 pub mod net;
@@ -197,6 +198,9 @@ pub struct FileInfo {
     pub parts_here: u32,
     #[serde(default)]
     pub parts_total: u32,
+    /// What the chat can show before the file is here (PROTOCOL §5.4), for photos and videos.
+    #[serde(default)]
+    pub preview: Option<media::PreviewInfo>,
 }
 
 /// What an incoming envelope changed, for the UI.
@@ -1389,6 +1393,7 @@ impl Core {
             multi_part: parts.len() > 1,
             parts_here: here as u32,
             parts_total: parts.len() as u32,
+            preview: media::PreviewInfo::of(b),
         })
     }
 
@@ -1491,7 +1496,7 @@ impl Core {
         mime_type: &str,
         now_ms: i64,
     ) -> Result<Message> {
-        self.send_blob(to, plain, file_name, mime_type, None, None, None, now_ms)
+        self.send_blob(to, plain, media::FileMeta::named(file_name, mime_type), None, now_ms)
     }
 
     /// Sends a file with an optional caption and reply target (PROTOCOL §5, §5.2).
@@ -1506,20 +1511,18 @@ impl Core {
         reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
-        self.send_blob(to, plain, file_name, mime_type, None, caption, reply_to, now_ms)
+        let meta = media::FileMeta { caption, reply_to, ..media::FileMeta::named(file_name, mime_type) };
+        self.send_blob(to, plain, meta, None, now_ms)
     }
 
-    /// [`Core::send_file`], with optional voice facts (§5.1), caption and reply target.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Core::send_file`], with the file's name, type, caption, reply target and preview in
+    /// `meta`, and optional voice facts (§5.1).
     pub(crate) fn send_blob(
         &mut self,
         to: &PublicKey,
         plain: &[u8],
-        file_name: &str,
-        mime_type: &str,
+        meta: media::FileMeta<'_>,
         voice: Option<veasna_proto::body::VoiceNote>,
-        caption: Option<&str>,
-        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
         self.require_approved(to)?;
@@ -1529,7 +1532,7 @@ impl Core {
             |sha, data| self.put_blob(sha, data, now_ms),
             |_, _| {},
         )?;
-        self.send_sealed(to, sealed, file_name, mime_type, voice, caption, reply_to, now_ms)
+        self.send_sealed(to, sealed, meta, voice, now_ms)
     }
 
     /// Keeps a blob of a file this device is sending ([`files::seal_file`] hands them over one by
@@ -1567,25 +1570,36 @@ impl Core {
         reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
+        let meta = media::FileMeta { caption, reply_to, ..media::FileMeta::named(file_name, mime_type) };
+        self.send_sealed_media(to, sealed, meta, now_ms)
+    }
+
+    /// Sends a file sealed with [`files::seal_file`] (its blobs already stored with
+    /// [`Core::store_own_blob`]), with everything about it in `meta`: name, type, caption, reply
+    /// target and a photo's or video's preview (§5, §5.4).
+    pub fn send_sealed_media(
+        &mut self,
+        to: &PublicKey,
+        sealed: files::SealedFile,
+        meta: media::FileMeta<'_>,
+        now_ms: i64,
+    ) -> Result<Message> {
         self.require_approved(to)?;
         if !sealed.shas.iter().all(|s| self.has_blob(s)) {
             return Err(Error::Invalid("a part of the file was not stored"));
         }
-        self.send_sealed(to, sealed, file_name, mime_type, None, caption, reply_to, now_ms)
+        self.send_sealed(to, sealed, meta, None, now_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send_sealed(
         &mut self,
         to: &PublicKey,
         sealed: files::SealedFile,
-        file_name: &str,
-        mime_type: &str,
+        meta: media::FileMeta<'_>,
         voice: Option<veasna_proto::body::VoiceNote>,
-        caption: Option<&str>,
-        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
+        let media::FileMeta { file_name, mime_type, caption, reply_to, preview } = meta;
         let files::SealedFile { key, mut shas, size } = sealed;
         if shas.is_empty() {
             return Err(Error::Invalid("the file has no blob"));
@@ -1622,7 +1636,11 @@ impl Core {
             file_name: clean_file_name(file_name),
             file_key_hex: hex::encode(&key[..]),
             parts,
+            ..Default::default()
         });
+        if let Some(b) = body.blob.as_mut() {
+            preview.apply(b);
+        }
         body.voice_note = voice;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
