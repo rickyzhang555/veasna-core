@@ -28,6 +28,17 @@ pub struct BlobRef {
     /// The other parts of a file over 32 MiB, in order, after `sha256_hex` (part 0). PROTOCOL §5.3.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub parts: Option<Vec<String>>,
+    /// Preview of a photo, video or audio clip sent as media (PROTOCOL §5.4); check them with
+    /// [`crate::media::Preview::of`]. A field of the wrong type reads as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub duration_ms: Option<u64>,
+    /// A tiny JPEG, standard base64.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub thumb_b64: Option<String>,
 }
 
 /// A voice message's extra facts, next to its audio `blob`. PROTOCOL §5.1.

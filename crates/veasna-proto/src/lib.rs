@@ -19,6 +19,7 @@ pub mod identity;
 pub mod link;
 pub mod links;
 pub mod mailbox;
+pub mod media;
 pub mod mldsa;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nearby;

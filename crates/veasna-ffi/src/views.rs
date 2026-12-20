@@ -80,6 +80,18 @@ pub struct FileView {
     /// Parts on this phone and in all (1 and 1 for a one-blob file), for progress.
     pub parts_here: u32,
     pub parts_total: u32,
+    /// A photo's or video's preview (PROTOCOL §5.4), shown before the file is here.
+    pub preview: Option<PreviewView>,
+}
+
+/// A photo's or video's size, length and tiny JPEG (PROTOCOL §5.4). Every field may be missing.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PreviewView {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    /// Standard base64 of a JPEG, its long side at most 96 px.
+    pub thumb_b64: Option<String>,
 }
 
 /// A voice message's length and waveform (PROTOCOL §5.1).
@@ -184,6 +196,12 @@ impl From<veasna_core::Message> for MessageView {
                 multi_part: f.multi_part,
                 parts_here: f.parts_here,
                 parts_total: f.parts_total,
+                preview: f.preview.map(|p| PreviewView {
+                    width: p.width,
+                    height: p.height,
+                    duration_ms: p.duration_ms,
+                    thumb_b64: p.thumb_b64,
+                }),
             }),
             voice: m.voice.map(|v| VoiceView { duration_ms: v.duration_ms, waveform: v.waveform }),
             listened: m.listened,

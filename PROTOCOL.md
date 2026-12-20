@@ -1082,7 +1082,8 @@ chunk_i = ChaCha20-Poly1305(file_key, nonce = 0⁴ ‖ u64(i), plain[i·65536 ..
   parts (§5.3).
 - **Addressing:** a blob is addressed by `sha256 = H(blob)`.
 - **Body:** a message points at a blob with
-  `blob: {sha256_hex, size, mime_type, file_name, file_key_hex}`.
+  `blob: {sha256_hex, size, mime_type, file_name, file_key_hex}`, and for a photo, video or audio
+  clip optionally its preview: `width`, `height`, `duration_ms`, `thumb_b64` (§5.4).
 - **Larger files:** a file over 32 MiB goes as several blobs, listed in `parts` (§5.3). A profile
   picture always fits one blob and never has `parts`.
 - **Determinism:** blobs are built the same way every time. Any device that holds the file and its
@@ -1155,6 +1156,64 @@ part i      = blob (§5) of plain[i·32 MiB .. (i+1)·32 MiB] under part_key(i),
   showed such a file as unavailable; small files are unchanged, so nothing changes for them.
 
 Vector: `blob_part_key`.
+
+### 5.4 Media: one profile, and a preview
+
+Pictures, videos and sound sent **as media** are encoded again before sending, the same way by
+every app (Veasna Messenger and Nokor IM), so they are small and every app can play them with the
+hardware decoders that every platform has. A file sent **as a file** keeps its original bytes and
+name, and the receiving app opens it with the system's default app for its type.
+
+| Media | Sent as |
+|---|---|
+| Photo | JPEG, quality 85, the long side at most 2048 px (a smaller picture is never made bigger). PNG only when something in it is transparent. Turned upright first, then sent with no metadata (no EXIF, no location); an embedded colour profile MAY stay. An animated picture goes as it is. |
+| Video | MP4 with the `moov` box first ("faststart"), H.264 (High or Main profile), the short side at most 720 px, at most 30 frames a second, about 2 Mbit/s, a keyframe at least every 2 s. Sound AAC-LC, 96 kbit/s, when the video has any. |
+| Voice message, audio clip | AAC-LC in MP4 (`audio/mp4`, `.m4a`), mono, about 32 kbit/s, where the platform can record it (§5.1). Opus is for live sound only. |
+
+An app that can't encode a video to the profile sends it as a file, and says so. Receivers play
+whatever arrives if they can; the profile is what senders aim for, not a check.
+
+**Preview.** So that a chat can show a photo or video at its real size, with a blurred picture,
+before the file has arrived, `blob` MAY carry these fields next to the others:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `width`, `height` | u32 | The size the picture or video is shown at, in pixels, after turning it upright. 1 to 16 384 each. |
+| `duration_ms` | u64 | A video's or audio clip's length. 1 to 86 400 000 (a day). |
+| `thumb_b64` | string | A tiny JPEG of the picture or of the video's first frame, standard base64 with padding. Its long side at most 96 px, at most 4 096 bytes before base64. |
+
+- **Optional:** a sender leaves out what it doesn't know. A photo sends `width`, `height` and
+  `thumb_b64`; a video all four; an audio clip `duration_ms` (a voice message keeps its own
+  `voice_note`, §5.1).
+- **Receivers** ignore a value out of range, and a `thumb_b64` that is too big or isn't a JPEG
+  (`FF D8 FF` first), each on its own: the rest of the message and of `blob` still count. Apps
+  show a preview only for `image/*` and `video/*` files.
+- **Compatibility:** these are fields inside `blob`, which apps read with unknown fields ignored,
+  so older apps (Lite builds before this, and Nokor IM's) show the same file without a preview.
+  Forwarding a file and own-device history (§7.2) keep the `blob` object, so the preview goes
+  with it.
+
+Vector: `media_preview`.
+
+### 5.5 Playing while it downloads
+
+A video or audio clip can play, and seek, while its file is still arriving. Nothing new travels
+for this; it follows from how blobs are built (§5) and asked for (§6.2):
+
+- **Chunks open one by one.** Each 64 KiB chunk of a blob is sealed on its own, with its index and
+  the blob's length in the AAD. A receiver MAY open each chunk as soon as its bytes are here, and
+  hand the plaintext to its player, before the whole blob has arrived and its hash was checked: a
+  chunk that opens came from someone holding the file key. It keeps the blob only once the hash
+  matches; if the hash doesn't match, it throws the blob away (and the player stops).
+- **Where a byte is:** plaintext byte *p* of the file is in part ⌊*p* / 32 MiB⌋ (one part for a
+  file up to 32 MiB), and inside that part's blob in chunk ⌊*q* / 65 536⌋ with *q* = *p* mod
+  32 MiB, whose sealed bytes start at 12 + *k*·65 552 for chunk *k*.
+- **Order.** A receiver asks for a file's parts in order, part 0 first (`need`, §6.2), and a sender
+  sends them in the order asked, so a video can start as soon as its first chunks are here. When
+  someone seeks into a part that isn't here yet, the receiver MAY put that part first in its next
+  `need`; it can't change the order of a push already under way.
+- **Faststart matters:** an MP4 with its `moov` box at the end can't start before the end has
+  arrived, which is why the profile asks for faststart (§5.4).
 
 ## 6. Direct transport
 
@@ -2036,6 +2095,7 @@ stays.
 | Quick Drop offer | 100 000 items, 64 path levels |
 | Nearby name / wave / message | 40 / 300 / 1 000 characters; JSON 16 KiB |
 | Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
+| Media preview thumbnail (`thumb_b64`) | JPEG, long side 96 px, 4 096 bytes before base64 (§5.4) |
 
 ## 12. Time
 
@@ -2057,6 +2117,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-20 | §5.4 (new): one media profile for every app (photos JPEG 85 at most 2048 px; video faststart MP4, H.264, short side at most 720 px, 30 fps, about 2 Mbit/s, keyframes every 2 s, AAC 96 kbit/s; voice AAC-LC mono about 32 kbit/s), the same numbers as Nokor IM; files sent as files keep their bytes and open in the system's app. Optional preview fields in `blob`: `width`, `height`, `duration_ms`, `thumb_b64` (JPEG, long side 96 px, 4 KiB), each ignored on its own when out of range; §11 row. §5.5 (new): play while downloading: chunks may be opened before the blob's hash is checked, parts are asked for in order, a seek may move a part to the front of the next `need`. No new frame; older apps show the file without a preview (veasna-desktop #44). |
 | 2026-12-15 | §5.3 (new): files over 32 MiB go as 32 MiB parts, each under `HKDF(file_key, "imcloud-blob-part-v1" ‖ u32(i))`, listed in `blob.parts` (Nokor IM's protocol 79 format), so files have no size limit; parts resume. §6.2: `need` up to 4096 blobs, a 60 s stall timeout instead of a fixed total, `ack` only after every blob asked for. §9.4: a file's envelope that went to a relay mailbox stays queued for direct pushes until a push of it is acked, so the file follows. §4.5: a file message is reported delivered only with its whole file. No new frame or field; older Lite builds show a parted file as unavailable. |
 | 2026-12-15 | §3.3: an unanswered request goes again: at once when the sender can be reached anew (it asked while offline), else after 1, 2, 4, 8, 16 h, then daily, for 30 days; a repeated request asks the receiver nothing new. No new field. |
 | 2026-12-15 | §4.5: replies, edits, deletes and reactions name their message by its `random_id` (the three `*_target_id` fields as a decimal string), as Nokor IM sends them; receivers still accept an envelope id in `*_target_id` from earlier Lite builds. Found in a live Lite ↔ Nokor IM test (issue #58). No new field. |

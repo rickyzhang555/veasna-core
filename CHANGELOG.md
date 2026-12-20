@@ -4,6 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
+- Photos and videos can carry a preview: their size, length and a tiny picture (PROTOCOL §5.4, new), so a chat shows them at the right size with a blurred picture before the file arrives. Every app encodes media the same way (one profile, the same numbers as Nokor IM). §5.5 (new) says how a video plays while it downloads. `veasna_core::media` (`FileMeta`, `Core::send_media`, `Core::send_sealed_media`), `FileInfo.preview`, FFI `FileView.preview`; `veasna_proto::media` and `blob::decrypt_chunk` / `chunk_span`; vector `media_preview` (veasna-desktop #44).
 - A test now checks, against a real relay, that a private chat background chosen on one device reaches a linked device that was away, and that a change there comes back (veasna-desktop #43).
 - Linked devices can exchange private chat backgrounds and resets through their own mailbox.
 

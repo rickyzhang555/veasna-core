@@ -391,6 +391,34 @@ def pack_waveform(samples):
     return v.to_bytes(63, "little")
 
 
+def media_preview_vectors():
+    """§5.4 preview fields in `blob`, and §5.5 where a byte of a file is."""
+    import base64
+    thumb = bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"\x42" * 28
+    good = {"sha256_hex": "ab" * 32, "size": 3_000_000, "mime_type": "video/mp4",
+            "file_name": "video.mp4", "file_key_hex": "01" * 32,
+            "width": 1280, "height": 720, "duration_ms": 12345,
+            "thumb_b64": base64.b64encode(thumb).decode()}
+    bad = dict(good, width=0, height=16385, duration_ms="long",
+               thumb_b64=base64.b64encode(b"\x89PNG\r\n\x1a\n").decode())
+    part, chunk = 32 * 1024 * 1024, 65536
+    size = 3 * part + 10
+    spots = []
+    for off in [0, 65537, 2 * part + 3 * chunk + 5, size - 1]:
+        p, q = (0, off) if size <= part else (off // part, off % part)
+        k = q // chunk
+        spots.append({"offset": off, "part": p, "chunk": k, "within": q % chunk,
+                      "sealed_at": 12 + k * (chunk + 16)})
+    return {
+        "blob_good": good,
+        "expect_good": {"width": 1280, "height": 720, "duration_ms": 12345, "thumb_hex": thumb.hex()},
+        "blob_bad": bad,
+        "expect_bad": {},
+        "file_size": size,
+        "spots": spots,
+    }
+
+
 def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
     DAY = 86_400_000
     A, B = ed_pub(a_root), ed_pub(b_root)
@@ -722,6 +750,7 @@ def main():
             "need": json_frame({"t": "need", "blobs": [H(empty).hex()]}).hex(),
             "blob_empty_file": blob_frame(empty).hex(),
         },
+        "media_preview": media_preview_vectors(),
         "waveform": {
             "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (§5.1)",
             "packed_hex": pack_waveform([i % 32 for i in range(100)]).hex(),

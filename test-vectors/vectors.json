@@ -242,6 +242,68 @@
     "need": "01000000597b2274223a226e656564222c22626c6f6273223a5b2261333862633465336266363532323164373530633937333437366432313137616330376161323838656364383338313564393935313338666265666235386466225d7d",
     "blob_empty_file": "020000005c613338626334653362663635323231643735306339373334373664323131376163303761613238386563643833383135643939353133386662656662353864664943424c00000000000000008d67d52f0dd7605c2b12be840480e6b8"
   },
+  "media_preview": {
+    "blob_good": {
+      "sha256_hex": "abababababababababababababababababababababababababababababababab",
+      "size": 3000000,
+      "mime_type": "video/mp4",
+      "file_name": "video.mp4",
+      "file_key_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "width": 1280,
+      "height": 720,
+      "duration_ms": 12345,
+      "thumb_b64": "/9j/4EJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI="
+    },
+    "expect_good": {
+      "width": 1280,
+      "height": 720,
+      "duration_ms": 12345,
+      "thumb_hex": "ffd8ffe042424242424242424242424242424242424242424242424242424242"
+    },
+    "blob_bad": {
+      "sha256_hex": "abababababababababababababababababababababababababababababababab",
+      "size": 3000000,
+      "mime_type": "video/mp4",
+      "file_name": "video.mp4",
+      "file_key_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "width": 0,
+      "height": 16385,
+      "duration_ms": "long",
+      "thumb_b64": "iVBORw0KGgo="
+    },
+    "expect_bad": {},
+    "file_size": 100663306,
+    "spots": [
+      {
+        "offset": 0,
+        "part": 0,
+        "chunk": 0,
+        "within": 0,
+        "sealed_at": 12
+      },
+      {
+        "offset": 65537,
+        "part": 0,
+        "chunk": 1,
+        "within": 1,
+        "sealed_at": 65564
+      },
+      {
+        "offset": 67305477,
+        "part": 2,
+        "chunk": 3,
+        "within": 5,
+        "sealed_at": 196668
+      },
+      {
+        "offset": 100663305,
+        "part": 3,
+        "chunk": 0,
+        "within": 9,
+        "sealed_at": 12
+      }
+    ]
+  },
   "waveform": {
     "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (\u00a75.1)",
     "packed_hex": "2088418a3928a9c59a7b30ca49abbd38ebcdbbff2088418a3928a9c59a7b30ca49abbd38ebcdbbff2088418a3928a9c59a7b30ca49abbd38ebcdbbff208801"

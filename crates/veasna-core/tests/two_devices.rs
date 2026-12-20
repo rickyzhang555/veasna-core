@@ -671,3 +671,46 @@ fn a_big_file_streams_in_and_out_one_part_at_a_time() {
         (sent.file.expect("f").sha256_hex, plain.len() as u64, true)
     );
 }
+
+#[test]
+fn a_video_carries_its_preview_and_a_forward_keeps_it() {
+    // PROTOCOL §5.4: size, length and a tiny picture go in `blob`, so the chat can show the
+    // video's frame at its size before the file is here.
+    use veasna_core::media::{FileMeta, Preview};
+    let (mut a, mut b) = friends();
+    let thumb = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[3u8; 600][..]].concat();
+    let preview = Preview {
+        width: Some(1280),
+        height: Some(720),
+        duration_ms: Some(12_345),
+        thumb: Some(thumb.clone()),
+    };
+    let meta = FileMeta { caption: Some("look"), preview, ..FileMeta::named("video.mp4", "video/mp4") };
+    let sent = a.send_media(&b.root(), b"mp4 bytes", meta, T0 + 10).expect("send");
+    let p = sent.file.as_ref().and_then(|f| f.preview.clone()).expect("own preview");
+    assert_eq!((p.width, p.height, p.duration_ms), (Some(1280), Some(720), Some(12_345)));
+    assert_eq!(sent.text, "look");
+
+    let envs = a.due(T0 + 11).expect("due")[0].envelopes.clone();
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let f = m.file.as_ref().expect("file");
+    assert!(!f.available, "the preview shows before the file is here");
+    let p = f.preview.clone().expect("preview");
+    assert_eq!((p.width, p.height, p.duration_ms), (Some(1280), Some(720), Some(12_345)));
+    let as_sent = veasna_proto::body::BlobRef { thumb_b64: p.thumb_b64, ..Default::default() };
+    assert_eq!(Preview::of(&as_sent).thumb, Some(thumb));
+
+    // A plain file shows no preview, even when a sender put one on it.
+    let meta = FileMeta {
+        preview: Preview { width: Some(10), height: Some(10), ..Default::default() },
+        ..FileMeta::named("notes.pdf", "application/pdf")
+    };
+    let pdf = a.send_media(&b.root(), b"%PDF", meta, T0 + 12).expect("pdf");
+    assert!(pdf.file.expect("f").preview.is_none());
+
+    // Forwarding keeps the whole `blob`, preview and all.
+    carry_blobs(&a, &mut b, &envs, T0 + 14);
+    let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
+    assert_eq!(fwd.file.and_then(|f| f.preview).and_then(|p| p.width), Some(1280));
+}

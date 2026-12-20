@@ -226,6 +226,7 @@ impl Core {
                     mime_type,
                     file_name: format!("avatar.{ext}"),
                     file_key_hex: hex::encode(&key[..]),
+                    ..Default::default()
                 })
             }
         };

@@ -80,6 +80,7 @@ mod tests {
                 multi_part: false,
                 parts_here: 1,
                 parts_total: 1,
+                preview: None,
             }),
             voice: None,
             listened: false,

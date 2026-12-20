@@ -1019,3 +1019,31 @@ fn quick_drop_vectors() {
     assert_eq!(hex::encode(&m3), h["msg3"].as_str().expect("m3"));
     assert_eq!(hex::encode(ci.handshake_hash), h["handshake_hash"].as_str().expect("hh"));
 }
+
+#[test]
+fn media_preview() {
+    // PROTOCOL §5.4 preview fields, each checked on its own, and §5.5 where a byte of a file is.
+    use veasna_proto::body::BlobRef;
+    use veasna_proto::media::{Preview, spot};
+    let v = v();
+    let m = &v["media_preview"];
+    let good: BlobRef = serde_json::from_value(m["blob_good"].clone()).expect("good");
+    let e = &m["expect_good"];
+    let p = Preview::of(&good);
+    assert_eq!(p.width, e["width"].as_u64().map(|x| x as u32));
+    assert_eq!(p.height, e["height"].as_u64().map(|x| x as u32));
+    assert_eq!(p.duration_ms, e["duration_ms"].as_u64());
+    assert_eq!(p.thumb, Some(bytes(&e["thumb_hex"])));
+    let bad: BlobRef = serde_json::from_value(m["blob_bad"].clone()).expect("a bad preview keeps the file");
+    assert_eq!(bad.size, good.size);
+    assert!(Preview::of(&bad).is_empty());
+    let size = m["file_size"].as_u64().expect("size");
+    for s in m["spots"].as_array().expect("spots") {
+        let at = spot(size, s["offset"].as_u64().expect("offset")).expect("in the file");
+        assert_eq!(u64::from(at.part), s["part"].as_u64().expect("part"));
+        assert_eq!(at.chunk, s["chunk"].as_u64().expect("chunk"));
+        assert_eq!(at.within as u64, s["within"].as_u64().expect("within"));
+        let total = blob::PART_PLAIN as u64;
+        assert_eq!(blob::chunk_span(total, at.chunk).map(|(o, _)| o), s["sealed_at"].as_u64());
+    }
+}
