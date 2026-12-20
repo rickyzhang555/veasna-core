@@ -1758,6 +1758,20 @@ the account: device announcements (§4.7), and what this device left there itsel
 registration after 30 days without use. A frame the relay doesn't know is answered with
 `error {code: "unknown"}` and the session goes on.
 
+#### 9.2.1 Delegations: a LAN agent watching the mailbox (optional)
+
+A relay whose `welcome` lists `delegate` lets a device sign a **delegation** so that one other
+endpoint may watch this mailbox: veasna-relay PROTOCOL.md § Delegations has the frames
+(`delegate`, `watch`, `ready`), the token and its signature. Nokor IM devices use it to let their
+Mini LAN Agent hold the relay session for them while they are on its LAN. Veasna Messenger has no
+agent, signs no delegation and needs nothing of this: no frame it sends changes, and no answer to
+its frames changes. Two things a Veasna device can see:
+
+- A `fetched` stamp on mail a Nokor contact's agent picked up appears only once the contact's own
+  device got it (the agent acknowledges it then), as before.
+- `register` takes an optional `revoke_delegates: true`; a client that never sends it is
+  unaffected.
+
 ### 9.3 Telling contacts
 
 ```
