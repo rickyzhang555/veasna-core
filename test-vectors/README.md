@@ -22,7 +22,7 @@ python3 test-vectors/vectors.py | diff - test-vectors/vectors.json && echo OK
 | `blob` | §5 (a 3-chunk file and an empty file) |
 | `beacon` | §6.3 |
 | `relay_list` | §10 |
-| `honour_badge`, `honour_badge_official` | §2.6 |
+| `honour_badge`, `honour_badge_official`, `honour_badge_early_bird` | §2.6 |
 | `reputation` | §2.7 (every record, the score formula; cross-checked against ImCloud's `reputation_v1.json`) |
 | `cards` | §3.1 (a v1 and a v2 card for the same device) |
 | `frames` | §6.2 (frame header, compact JSON frames, a blob frame with its hex hash) |

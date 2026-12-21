@@ -59,7 +59,7 @@ impl Core {
         }
         let me = self.root();
         let level = self.reputation(&me, now_ms)?.map(|r| r.level).unwrap_or(0);
-        if level == 0 && self.badges(&me)? == 0 {
+        if level == 0 && self.badges(&me)? & veasna_proto::honour::bits::RANKED == 0 {
             return Ok(EndorseState::NeedTrusted);
         }
         Ok(EndorseState::Yes)

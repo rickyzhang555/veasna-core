@@ -251,7 +251,7 @@ an account gives a chat the same number.
 
 ### 2.6 Honour badges
 
-The project owner gives a person a **badge** ("Tester", "Supporter", "Contributor") with a signed
+The project owner gives a person a **badge** ("Tester", "Supporter", "Contributor", "Early Bird") with a signed
 certificate. Badges never expire. The **newest** certificate for a person decides their badges, so
 the owner takes a badge back by signing a newer certificate without it; one with no badges takes
 them all back.
@@ -280,22 +280,27 @@ A receiver MUST check all of the following:
 | 2 | Contributor | badge |
 | 3 | Verified (blue check) | check |
 | 4 | Official (gold check) | check |
+| 5 | Early Bird | badge, display only |
 
 Bits 3 and 4 set together mean Official. Which certificate decides is under *Keeping them
 visible* below.
 
-**Showing them.** After the person's name, show the check first, then Tester, Supporter and
-Contributor:
+**Showing them.** After the person's name, show the check first, then Tester, Supporter,
+Contributor and Early Bird:
 - **One check only:** show the highest one the person has, Verified below Official. Apps that
   know other sources of checks (such as a "Notable" check) rank them Verified < Notable <
   Official. Lite has no other sources.
 - **Badges:** one icon for each badge. Contributor is a green (`#1f7a4d`) disc with a white
-  `</>` and a thin white ring, the same size and outline as the Tester disc.
+  `</>` and a thin white ring, the same size and outline as the Tester disc. Early Bird is an
+  amber (`#a35200`) disc with a white bird, a small morning sun behind it, and the same ring.
+- **Early Bird is display only:** some of the first people to use the app. It doesn't count as a
+  badge for endorsing (§2.7.5, "a badge" means bits 0–4), points or `@@name` keeping. Relays do give
+  its holders the badge mailbox limits (veasna-relay PR 52).
 - **No rights:** a check from a certificate is for display only. It gives no naming or other
   rights.
 
 **Giving them.** The owner's action is *P2P Give Badges*, with switches for Verified, Official,
-Tester, Supporter and Contributor. Verified and Official exclude each other.
+Tester, Supporter, Contributor and Early Bird. Verified and Official exclude each other.
 
 **Keeping them visible.** A holder sends its whole certificate set again to its own devices and
 its contacts whenever the set changes, and once a month.
@@ -2640,6 +2645,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | §2.6: badge bit 5 Early Bird (nokor-im/nokor, owner request), display only: it doesn't count as a badge for endorsing, points, `@@name` keeping; relays give it the badge mailbox limits. No new field. |
 | 2026-12-21 | §4.8.7 admins and the owner (nokor-im/nokor #323, owner decisions 2026-12-21; replaces the same day's any-admin demote and takeover): one owner per managed group (`owner_hex`, else the earliest admin by `order_hex`); only the owner removes admins or takes them out; admins and the owner remove other members, make admins, rename; admins step down; the owner hands ownership to another admin; the owner leaving passes it to the successor, the last admin leaving to the earliest member. §4.8.7.1: an owner gone 30 days is replaced by the successor with signed votes from 2/3 of the other members, asked and voted by the apps themselves (`group_succession_ask`, `group_succession_vote`, `votes`); the replaced owner can claim the group back within 6 months, during which the new owner can't hand ownership on (`prev_owner_hex`, `succeeded_ms`). `displaced_hex` and take over / take back are gone. §4.8.7.2 unchanged in spirit (now over members, order, admins, owner and title). Optional fields only; no version bump. |
 | 2026-12-21 | §4.8.7 admins v2 (nokor-im/nokor #323): any admin may demote another admin or step down as long as one admin is left; an admin may take another admin out of the group; a member may take over a managed group (the app waits 30 days of silence from every admin), and the displaced admins stay in charge until they take it back; every pair of events for one epoch is settled the same way everywhere (a change beats a plain rekey, then the lower sender root), judged against the state before the epoch, and the loser's device heals with one plain rekey (§4.8.7.2, generalising the claim tie); healing after a refusal only for an epoch above the one held, at most 3 healing rekeys per group in 24 h. §4.8.2 step 6 for the same epoch. §4.8.2 optional `displaced_hex`, read only by a device joining. §4.8.10 cap `group_admin_v2` and the gate for the new tools (admins count as supporting; members silent for 30 days are left out). One optional field, ignored by older apps; no version bump. Vector `groups_admins` (new `judge` cases and format). |
 | 2026-12-20 | §4.8.7 (new) group admins and the rules for changing a group, with healing after a refusal; §4.8.8 invites; §4.8.9 leaving and removal (`group_removed`, in a kind-7 envelope like `group_devices`); §4.8.10 `device_caps`; §4.8.2 `admins_hex` in `group_event` and the receiving steps; §4.8.5 who may rotate; §4.8.6 apps with admins send `group_devices`; §11 rows. Optional fields that travel alone; no version bump. Vector `groups_admins` (veasna-core #71). |

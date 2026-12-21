@@ -304,6 +304,12 @@ fn honour_vectors() {
     assert_eq!(c.serial, 0x0102030405060708);
     let o = honour::HonourCert::verify(&bytes(&v["honour_badge_official"]["hex"]), &[issuer]).expect("valid");
     assert_eq!(honour::check(o.known_badges()), honour::Check::Official);
+    // Bit 5 Early Bird: known, display only (not RANKED).
+    let e =
+        honour::HonourCert::verify(&bytes(&v["honour_badge_early_bird"]["hex"]), &[issuer]).expect("valid");
+    assert_eq!(e.known_badges(), honour::bits::TESTER | honour::bits::EARLY_BIRD);
+    assert_eq!(e.known_badges() & honour::bits::RANKED, honour::bits::TESTER);
+    assert_eq!(honour::check(e.known_badges()), honour::Check::None);
     assert_eq!(
         honour::HonourCert::verify(&c.raw, &honour::TRUSTED_ISSUERS).err(),
         Some(Error::UntrustedSigner),

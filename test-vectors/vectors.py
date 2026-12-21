@@ -988,6 +988,9 @@ def main():
     hb_body16 = (b"veasna-honour-v1" + b"\x22" * 32 + struct.pack(">I", 16) + ube8(0x0102030405060708)
                  + ube8(1765000000000) + ed_pub(hb_issuer))
     honour16 = hb_body16 + ed_sign(hb_issuer, hb_body16)
+    hb_body33 = (b"veasna-honour-v1" + b"\x22" * 32 + struct.pack(">I", 33) + ube8(0x0102030405060708)
+                 + ube8(1765000000000) + ed_pub(hb_issuer))
+    honour33 = hb_body33 + ed_sign(hb_issuer, hb_body33)
     out = {
         "_note": "Inputs are fixed test keys. Never use them for anything else.",
         "keys": {
@@ -1026,6 +1029,7 @@ def main():
         "honour_badge": {"input": "test issuer seed 11 x 32, subject key 22 x 32, badges 5 (Tester + Contributor), serial 0x0102030405060708, issued_at_ms 1765000000000",
                          "issuer_pub": ed_pub(hb_issuer).hex(), "hex": honour.hex()},
         "honour_badge_official": {"input": "as honour_badge, but badges 16 (Official check)", "hex": honour16.hex()},
+        "honour_badge_early_bird": {"input": "as honour_badge, but badges 33 (Tester + Early Bird)", "hex": honour33.hex()},
         "reputation": reputation(),
         "cards": {
             "input": "alice's device; relay https://relay.example.org/ and 203.0.113.7:4242; card time T0",
