@@ -13,6 +13,7 @@ mod error;
 pub mod files;
 mod history;
 mod lanaddr;
+pub mod link_preview;
 pub mod loopback;
 pub mod media;
 mod names;

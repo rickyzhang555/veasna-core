@@ -671,3 +671,19 @@ pub struct NewStickerView {
     pub emoji: String,
     pub keywords: Vec<String>,
 }
+
+/// A link's preview card, once the person pressed Preview ([`crate::Messenger::link_preview`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkPreviewView {
+    /// The link as it was in the message.
+    pub url: String,
+    /// The site's name ("YouTube"), else the host without `www.`.
+    pub site: String,
+    pub title: String,
+    /// The page's description; for YouTube, the channel.
+    pub description: String,
+    /// A JPEG of at most 640 px a side, made by the engine, or empty.
+    pub picture: Vec<u8>,
+    /// A video: draw a play button on the picture.
+    pub video: bool,
+}

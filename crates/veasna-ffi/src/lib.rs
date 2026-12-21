@@ -1001,6 +1001,26 @@ impl Messenger {
         veasna_core::stickers::fetch_pack_via(&src, &pack, &relays).await.map_err(fail)
     }
 
+    /// The first web link in a message text, for its preview card; `None` without one.
+    pub fn first_web_link(&self, text: String) -> Option<String> {
+        veasna_core::link_preview::first_web_link(&text)
+    }
+
+    /// A link's preview card. Call it only after the person pressed **Preview**: nothing is
+    /// fetched by itself, so a contact can't learn that a link was opened. Public web addresses
+    /// only; YouTube links come from YouTube's oEmbed answer. Nothing is sent to anyone else.
+    pub async fn link_preview(&self, url: String) -> Res<LinkPreviewView> {
+        let card = veasna_core::link_preview::fetch(&url).await.map_err(fail)?;
+        Ok(LinkPreviewView {
+            url: card.url,
+            site: card.site,
+            title: card.title,
+            description: card.description,
+            picture: card.picture_jpeg,
+            video: card.video,
+        })
+    }
+
     /// Makes a sticker file from a picture (PNG, JPEG, GIF or WebP): a static WebP, long side
     /// 512, at most 256 KiB (PROTOCOL §5.6.3).
     pub async fn make_sticker(&self, picture: Vec<u8>) -> Res<MadeStickerView> {
