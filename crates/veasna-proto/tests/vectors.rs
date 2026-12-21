@@ -1075,7 +1075,7 @@ fn sticker() {
 fn groups_admins() {
     use veasna_proto::body::Body;
     use veasna_proto::group::GroupEvent;
-    use veasna_proto::group_admin::{Change, Held, Judge, heal_delay_ms, judge};
+    use veasna_proto::group_admin::{Change, Held, Judge, Kind, State, heal_delay_ms, judge};
     let v = v();
     let g = &v["groups_admins"];
     let key = |s: &serde_json::Value| -> [u8; 32] {
@@ -1083,14 +1083,20 @@ fn groups_admins() {
     };
     let keys =
         |s: &serde_json::Value| -> Vec<[u8; 32]> { s.as_array().expect("list").iter().map(key).collect() };
+    let state = |s: &serde_json::Value| State {
+        members: keys(&s["members"]),
+        admins: keys(&s["admins"]),
+        title: s["title"].as_str().expect("title").to_owned(),
+        displaced: keys(&s["displaced"]),
+    };
     for c in g["judge"].as_array().expect("cases") {
         let name = c["case"].as_str().expect("name");
-        let held = (!c["held"].is_null()).then(|| Held {
-            epoch: c["held"]["epoch"].as_u64().expect("epoch"),
-            members: keys(&c["held"]["members"]),
-            admins: keys(&c["held"]["admins"]),
-            title: c["held"]["title"].as_str().expect("title").to_owned(),
-            claim_by: (!c["held"]["claim_by"].is_null()).then(|| key(&c["held"]["claim_by"])),
+        let h = &c["held"];
+        let held = (!h.is_null()).then(|| Held {
+            epoch: h["epoch"].as_u64().expect("epoch"),
+            state: state(&h["state"]),
+            by: (!h["by"].is_null()).then(|| key(&h["by"])),
+            before: (!h["before"].is_null()).then(|| state(&h["before"])),
         });
         let e = &c["event"];
         let members = keys(&e["members"]);
@@ -1103,15 +1109,24 @@ fn groups_admins() {
                 members: &members,
                 title: e["title"].as_str().expect("title"),
                 admins: admins.as_deref(),
+                displaced: &[],
             },
         );
-        let want = if c["expect"] == "refuse" {
-            Judge::Refuse
-        } else {
-            Judge::Accept {
-                admins: keys(&c["expect"]["accept"]["admins"]),
-                claim: c["expect"]["accept"]["claim"].as_bool().expect("claim"),
-            }
+        let x = &c["expect"];
+        let want = match x.as_str() {
+            Some("refuse") => Judge::Refuse,
+            Some("key_only") => Judge::KeyOnly,
+            Some("lost") => Judge::Lost,
+            _ => Judge::Accept {
+                state: state(&x["accept"]["state"]),
+                kind: match x["accept"]["kind"].as_str().expect("kind") {
+                    "rekey" => Kind::Rekey,
+                    "claim" => Kind::Claim,
+                    "takeover" => Kind::Takeover,
+                    _ => Kind::Change,
+                },
+                replaces: x["accept"]["replaces"].as_bool().expect("replaces"),
+            },
         };
         assert_eq!(got, want, "{name}");
     }

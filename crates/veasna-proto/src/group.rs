@@ -72,6 +72,10 @@ pub struct GroupEvent {
     /// The group's admins from this epoch on, sorted (§4.8.7). Absent: the admins stay as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admins_hex: Option<Vec<String>>,
+    /// Admins a takeover put aside, sorted (§4.8.7.1). Sent only while there are any; read only by
+    /// a device that doesn't hold the group yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displaced_hex: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readable_by: Option<Vec<String>>,
 }
@@ -88,6 +92,8 @@ pub struct EpochKey {
     pub members: Vec<PublicKey>,
     /// `admins_hex`, sorted, without duplicates; `None` when the event leaves it out (§4.8.7).
     pub admins: Option<Vec<PublicKey>>,
+    /// `displaced_hex`, sorted, without duplicates; empty when left out (§4.8.7.1).
+    pub displaced: Vec<PublicKey>,
 }
 
 impl GroupEvent {
@@ -112,6 +118,7 @@ impl GroupEvent {
             group_key_hex: hex::encode(key),
             member_root_pubs_hex: m,
             admins_hex: None,
+            displaced_hex: None,
             readable_by: None,
         }
     }
@@ -122,6 +129,16 @@ impl GroupEvent {
         a.sort();
         a.dedup();
         self.admins_hex = Some(a);
+        self
+    }
+
+    /// The same event with `displaced_hex` set to the sorted `displaced`, or left out when there are
+    /// none (§4.8.7.1).
+    pub fn with_displaced(mut self, displaced: &[PublicKey]) -> Self {
+        let mut d: Vec<String> = displaced.iter().map(hex::encode).collect();
+        d.sort();
+        d.dedup();
+        self.displaced_hex = (!d.is_empty()).then_some(d);
         self
     }
 
@@ -157,6 +174,14 @@ impl GroupEvent {
                 Some(a)
             }
         };
+        let mut displaced: Vec<PublicKey> = Vec::new();
+        for h in self.displaced_hex.iter().flatten().take(MAX_MEMBERS * 4) {
+            let r: PublicKey = hex_n(h, "displaced_hex")?;
+            if !displaced.contains(&r) {
+                displaced.push(r);
+            }
+        }
+        displaced.sort();
         Ok(EpochKey {
             group_uid,
             cloud: self.cloud_chat_id.is_some(),
@@ -165,6 +190,7 @@ impl GroupEvent {
             key,
             members,
             admins,
+            displaced,
         })
     }
 }

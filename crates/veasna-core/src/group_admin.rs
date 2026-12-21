@@ -16,14 +16,15 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use veasna_proto::body::Body;
 use veasna_proto::envelope::{Kind, Opened};
-use veasna_proto::group::{EpochKey, GroupEvent, MAX_MEMBERS};
+use veasna_proto::group::{EpochKey, MAX_MEMBERS};
 use veasna_proto::group_admin::{
-    CAP_GROUP_ADMIN, DeviceCaps, GroupInvite, GroupInviteReply, GroupRemoved, INVITE_TTL_MS, REMOVED_TTL_MS,
-    heal_delay_ms,
+    CAP_GROUP_ADMIN, CAP_GROUP_ADMIN_V2, DeviceCaps, GroupInvite, GroupInviteReply, GroupRemoved,
+    HEALS_PER_DAY, INVITE_TTL_MS, REMOVED_TTL_MS, SILENT_MS, heal_delay_ms,
 };
 use veasna_proto::identity::{DeviceCert, PublicKey};
 
 const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
 /// Own capability notes go again after this (§4.8.10).
 const CAPS_OWN_EVERY_MS: i64 = 6 * HOUR_MS;
 /// At most one capability note per group in this time (§4.8.10).
@@ -79,18 +80,15 @@ impl Core {
         if !g.current_admins().is_empty() {
             return Err(Error::Invalid("this group already has an admin"));
         }
-        let epoch = self.highest_epoch(uid)? + 1;
-        self.rekey(uid, &g, epoch, Some(&[me]), now_ms)?;
-        self.store
-            .db
-            .execute("UPDATE groups SET claim_by = ?2 WHERE uid = ?1", params![&uid[..], &me[..]])?;
+        let (members, title) = (g.members.clone(), g.title.clone());
+        self.send_change(uid, &g, members, &title, Some(vec![me]), now_ms)?;
         self.group(uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
-    /// Makes members admins too (§4.8.7). Only an admin can; admins are never taken away.
+    /// Makes members admins too (§4.8.7). Only an admin can.
     pub fn make_group_admins(&mut self, uid: &[u8; 32], add: &[PublicKey], now_ms: i64) -> Result<Group> {
         let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
-        if !g.current_admins().contains(&self.root()) {
+        if !g.state().in_charge(&self.root()) {
             return Err(Error::Invalid("only an admin can change this group"));
         }
         if add.iter().any(|a| !g.members.contains(a)) {
@@ -99,60 +97,91 @@ impl Core {
         self.rotate_group(uid, None, None, Some(add), now_ms)
     }
 
-    /// A rekey to `epoch` with the members and title held, and `admins` (or the held ones).
-    fn rekey(
-        &mut self,
-        uid: &[u8; 32],
-        g: &Row,
-        epoch: u64,
-        admins: Option<&[PublicKey]>,
-        now_ms: i64,
-    ) -> Result<()> {
-        let key = random32();
-        let cur = g.current_admins();
-        let admins: Option<Vec<PublicKey>> =
-            admins.map(<[PublicKey]>::to_vec).or((!cur.is_empty()).then_some(cur));
-        self.store.db.execute(
-            "INSERT OR REPLACE INTO group_keys (uid, epoch, key) VALUES (?1, ?2, ?3)",
-            params![&uid[..], epoch as i64, &key[..]],
-        )?;
-        self.store.db.execute(
-            "UPDATE groups SET epoch = ?2, admins = ?3, claim_by = NULL, notice = '', updated_ms = ?4 WHERE uid = ?1",
-            params![&uid[..], epoch as i64, members_json(admins.as_deref().unwrap_or(&[])), now_ms],
-        )?;
-        self.hand_out_event(uid, &g.title, epoch, &key, &g.members, admins.as_deref(), now_ms)
+    /// Takes the admin right from `who` (§4.8.7): an admin demotes another admin, or steps down
+    /// when `who` is this account. They stay in the group. One admin must be left.
+    pub fn remove_group_admin(&mut self, uid: &[u8; 32], who: &PublicKey, now_ms: i64) -> Result<Group> {
+        let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
+        let st = g.state();
+        if !st.in_charge(&self.root()) {
+            return Err(Error::Invalid("only an admin can change this group"));
+        }
+        if !st.admins.contains(who) {
+            return Err(Error::Invalid("they are not an admin"));
+        }
+        let admins: Vec<PublicKey> = st.admins.iter().filter(|a| *a != who).copied().collect();
+        if admins.is_empty() {
+            return Err(Error::Invalid("the last admin can't be removed; make someone else admin first"));
+        }
+        self.send_change(uid, &g, st.members.clone(), &st.title, Some(admins), now_ms)?;
+        self.group(uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
-    /// Sends `rotate_key` to every member (§4.8.5), with `group_devices` after it (§4.8.6).
-    #[allow(clippy::too_many_arguments)]
-    fn hand_out_event(
-        &mut self,
-        uid: &[u8; 32],
-        title: &str,
-        epoch: u64,
-        key: &[u8; 32],
-        members: &[PublicKey],
-        admins: Option<&[PublicKey]>,
-        now_ms: i64,
-    ) -> Result<()> {
-        let mut ev = GroupEvent::new("rotate_key", uid, title, epoch, key, members);
-        if let Some(a) = admins {
-            ev = ev.with_admins(a);
+    /// Takes over a managed group whose admins have all been silent for 30 days (§4.8.7.1): this
+    /// account becomes its admin, and the admins it replaces may take it back when they return.
+    pub fn take_over_group(&mut self, uid: &[u8; 32], now_ms: i64) -> Result<Group> {
+        let me = self.root();
+        let g =
+            self.group_row(uid)?.filter(|g| !g.left && g.members.contains(&me)).ok_or(Error::NotAContact)?;
+        let st = g.state();
+        if !st.managed() {
+            return Err(Error::Invalid("this group has no admin: claim it instead"));
         }
-        let body = Body {
-            text: Some(String::new()),
-            group_event: Some(ev),
-            sender_name: Some(self.name().to_owned()),
-            ..Body::default()
-        };
-        let devices =
-            Body { group_devices: Some(self.member_devices(uid, members, now_ms)?), ..Body::default() };
-        for root in members {
-            for json in [body.to_json(), devices.to_json()] {
-                self.hand_out_one(uid, root, &json, 0, now_ms)?;
+        if st.in_charge(&me) {
+            return Err(Error::Invalid("you are already in charge of this group"));
+        }
+        if !self.admins_silent(&st, now_ms)? {
+            return Err(Error::Invalid("an admin was heard from in the last 30 days"));
+        }
+        self.send_change(uid, &g, st.members.clone(), &st.title, Some(vec![me]), now_ms)?;
+        self.group(uid)?.ok_or(Error::Invalid("group not stored"))
+    }
+
+    /// Takes a group back after a takeover (§4.8.7.1): this displaced admin puts the displaced
+    /// admins back as the group's admins, which ends the takeover.
+    pub fn take_back_group(&mut self, uid: &[u8; 32], now_ms: i64) -> Result<Group> {
+        let me = self.root();
+        let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
+        let st = g.state();
+        if !st.displaced.contains(&me) {
+            return Err(Error::Invalid("nobody took this group over from you"));
+        }
+        let admins = st.displaced.clone();
+        self.send_change(uid, &g, st.members.clone(), &st.title, Some(admins), now_ms)?;
+        self.group(uid)?.ok_or(Error::Invalid("group not stored"))
+    }
+
+    /// No current admin has been heard from in [`SILENT_MS`] (§4.8.7.1).
+    pub(crate) fn admins_silent(&self, st: &veasna_proto::group_admin::State, now_ms: i64) -> Result<bool> {
+        for a in &st.admins {
+            if now_ms - self.heard_ms(a)? < SILENT_MS {
+                return Ok(false);
             }
         }
+        Ok(!st.admins.is_empty())
+    }
+
+    /// Remembers that `root` signed an envelope at `hlc_ms` (its clock, at most ours).
+    pub(crate) fn heard(&self, root: &PublicKey, hlc_ms: i64, now_ms: i64) -> Result<()> {
+        let at = hlc_ms.min(now_ms);
+        self.store.db.execute(
+            "INSERT INTO heard (root, hlc_ms) VALUES (?1, ?2)
+             ON CONFLICT(root) DO UPDATE SET hlc_ms = max(hlc_ms, ?2)",
+            params![&root[..], at],
+        )?;
         Ok(())
+    }
+
+    /// When `root` was last heard from; 0 when never. Our own root is always heard now.
+    pub(crate) fn heard_ms(&self, root: &PublicKey) -> Result<i64> {
+        if *root == self.root() {
+            return Ok(i64::MAX / 2);
+        }
+        Ok(self
+            .store
+            .db
+            .query_row("SELECT hlc_ms FROM heard WHERE root = ?1", params![&root[..]], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
     }
 
     /// A `group_event` was refused (§4.8.7): say so, and if we are an admin, plan one healing
@@ -179,7 +208,7 @@ impl Core {
         let Some(g) = held.filter(|g| !g.left) else { return Ok(()) };
         let mut admins = g.current_admins();
         admins.sort();
-        if k.epoch >= g.epoch
+        if k.epoch > g.epoch
             && let Some(rank) = admins.iter().position(|a| *a == me)
         {
             let place = self.own_place(now_ms)?;
@@ -188,7 +217,7 @@ impl Core {
         Ok(())
     }
 
-    /// Plans one plain rekey after `epoch` (at most one per epoch, §4.8.7).
+    /// Plans one plain rekey after `epoch` (at most one per epoch, and 3 per group a day, §4.8.7).
     pub(crate) fn schedule_heal(&self, uid: &[u8; 32], epoch: u64, due_ms: i64) -> Result<()> {
         self.store.db.execute(
             "INSERT OR IGNORE INTO group_heals (uid, epoch, due_ms) VALUES (?1, ?2, ?3)",
@@ -233,13 +262,30 @@ impl Core {
             if self.highest_epoch(&uid)? > epoch {
                 continue;
             }
-            self.rekey(&uid, &g, epoch.max(g.epoch) + 1, None, now_ms)?;
+            // At most 3 a day per group, whatever the reason (§4.8.7).
+            let today: i64 = self.store.db.query_row(
+                "SELECT count(*) FROM group_heals WHERE uid = ?1 AND sent_ms > ?2",
+                params![&uid[..], now_ms - DAY_MS],
+                |r| r.get(0),
+            )?;
+            if today >= HEALS_PER_DAY as i64 {
+                tracing::info!("group {}: healing rekey skipped, 3 sent today", hex::encode(&uid[..4]));
+                continue;
+            }
+            // A plain rekey: what we hold, nothing changed.
+            let st = g.state();
+            let admins = st.managed().then(|| st.admins.clone());
+            self.send_change_after(&uid, &g, st.members.clone(), &st.title, admins, epoch, now_ms)?;
+            self.store.db.execute(
+                "UPDATE group_heals SET sent_ms = ?3 WHERE uid = ?1 AND epoch = ?2",
+                params![&uid[..], epoch as i64, now_ms],
+            )?;
             sent += 1;
         }
         Ok(sent)
     }
 
-    fn display_name_of(&self, root: &PublicKey) -> Result<String> {
+    pub(crate) fn display_name_of(&self, root: &PublicKey) -> Result<String> {
         let contact: Option<String> = self
             .store
             .db
@@ -592,6 +638,15 @@ impl Core {
     /// A member supports group admins when every device certificate we hold for their root (at
     /// least one, revoked ones aside) has `group_admin` (§4.8.10). This device always does.
     pub(crate) fn supports_group_admin(&self, root: &PublicKey) -> Result<bool> {
+        self.supports_cap(root, CAP_GROUP_ADMIN)
+    }
+
+    /// [`Core::supports_group_admin`] for `group_admin_v2`.
+    pub(crate) fn supports_group_admin_v2(&self, root: &PublicKey) -> Result<bool> {
+        self.supports_cap(root, CAP_GROUP_ADMIN_V2)
+    }
+
+    fn supports_cap(&self, root: &PublicKey, cap: &str) -> Result<bool> {
         let revs = {
             let mut st = self.store.db.prepare("SELECT raw FROM revocations WHERE root = ?1")?;
             let rows = st.query_map(params![&root[..]], |r| r.get::<_, Vec<u8>>(0))?;
@@ -622,7 +677,7 @@ impl Core {
                 .optional()?;
             let has = caps
                 .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                .is_some_and(|v| v.iter().any(|n| n == CAP_GROUP_ADMIN));
+                .is_some_and(|v| v.iter().any(|n| n == cap));
             if !has {
                 return Ok(false);
             }
@@ -810,13 +865,13 @@ mod tests {
         assert!(b.update_group(&uid, Some("Mine"), None, t).is_err());
         assert!(b.invite_to_group(&uid, &a.root(), t).is_err());
         // Capabilities: nobody's are known before the notes go.
-        assert!(!a.group(&uid).expect("g").expect("g").all_support_admin);
+        assert!(!a.group_at(&uid, t + 1).expect("g").expect("g").all_support_admin);
         for x in [&mut a, &mut b, &mut c, &mut d] {
             x.run_group_tasks(t + 1).expect("tasks");
         }
         settle(&mut [&mut a, &mut b, &mut c, &mut d], t + 2);
-        assert!(a.group(&uid).expect("g").expect("g").all_support_admin);
-        assert!(b.group(&uid).expect("g").expect("g").all_support_admin);
+        assert!(a.group_at(&uid, t + 2).expect("g").expect("g").all_support_admin);
+        assert!(b.group_at(&uid, t + 2).expect("g").expect("g").all_support_admin);
 
         // Alice invites Dara; nothing is applied until Dara accepts.
         a.invite_to_group(&uid, &d.root(), t + 10).expect("invite");
@@ -910,5 +965,167 @@ mod tests {
         }
         // Only the own-mailbox note every 6 hours per device: 3 devices × 4 in 24 h.
         assert_eq!(sent, 12);
+    }
+
+    /// Alice, Bob and Chan, friends with each other, in a group Alice made, with every device's
+    /// capabilities known.
+    fn three(t: i64) -> (Core, Core, Core, [u8; 32]) {
+        let (mut a, mut b, mut c) = (core("Alice"), core("Bob"), core("Chan"));
+        befriend(&mut a, &mut b, T0);
+        befriend(&mut a, &mut c, T0 + 10);
+        befriend(&mut b, &mut c, T0 + 20);
+        let g = a.create_group("Trip", &[b.root(), c.root()], T0 + 30).expect("group");
+        let uid = uid_of(&g.uid_hex);
+        settle(&mut [&mut a, &mut b, &mut c], t);
+        for x in [&mut a, &mut b, &mut c] {
+            x.run_group_tasks(t + 1).expect("tasks");
+        }
+        settle(&mut [&mut a, &mut b, &mut c], t + 2);
+        (a, b, c, uid)
+    }
+
+    fn view(x: &Core, uid: &[u8; 32], t: i64) -> crate::groups::Group {
+        x.group_at(uid, t).expect("g").expect("g")
+    }
+
+    #[test]
+    fn demote_step_down_and_the_last_admin() {
+        let t = T0 + 100;
+        let (mut a, mut b, mut c, uid) = three(t);
+        assert!(view(&a, &uid, t + 3).all_support_admin_v2);
+        // The last admin can't be removed or step down.
+        assert!(a.remove_group_admin(&uid, &a.root(), t + 3).is_err());
+        a.make_group_admins(&uid, &[b.root()], t + 4).expect("bob admin");
+        settle(&mut [&mut a, &mut b, &mut c], t + 5);
+        // Bob demotes Alice: she stays a member.
+        b.remove_group_admin(&uid, &a.root(), t + 6).expect("demote");
+        settle(&mut [&mut a, &mut b, &mut c], t + 7);
+        for x in [&a, &b, &c] {
+            let g = view(x, &uid, t + 8);
+            assert_eq!((g.admins.clone(), g.members.len()), (vec![hex::encode(b.root())], 3));
+        }
+        // Chan (a member) can't demote; Bob can't remove the last admin, himself.
+        assert!(c.remove_group_admin(&uid, &b.root(), t + 9).is_err());
+        assert!(b.remove_group_admin(&uid, &b.root(), t + 9).is_err());
+        // Bob makes Chan admin and steps down.
+        b.make_group_admins(&uid, &[c.root()], t + 10).expect("chan admin");
+        settle(&mut [&mut a, &mut b, &mut c], t + 11);
+        b.remove_group_admin(&uid, &b.root(), t + 12).expect("step down");
+        settle(&mut [&mut a, &mut b, &mut c], t + 13);
+        for x in [&a, &b, &c] {
+            assert_eq!(view(x, &uid, t + 14).admins, vec![hex::encode(c.root())]);
+        }
+    }
+
+    /// Alice and Bob, both admins, demote each other at the same moment. Whatever order the events
+    /// arrive in, every device ends with the same admin (the lower root), on one key, and the
+    /// healing stops.
+    #[test]
+    fn crossing_demotes_settle_in_both_orders() {
+        for a_first in [true, false] {
+            let t = T0 + 100;
+            let (mut a, mut b, mut c, uid) = three(t);
+            a.make_group_admins(&uid, &[b.root()], t + 3).expect("bob admin");
+            settle(&mut [&mut a, &mut b, &mut c], t + 4);
+            a.remove_group_admin(&uid, &b.root(), t + 5).expect("a demotes b");
+            b.remove_group_admin(&uid, &a.root(), t + 5).expect("b demotes a");
+            // Chan gets them in one order, then everything is carried.
+            if a_first {
+                carry(&mut a, &mut c, t + 6);
+                carry(&mut b, &mut c, t + 6);
+            } else {
+                carry(&mut b, &mut c, t + 6);
+                carry(&mut a, &mut c, t + 6);
+            }
+            settle(&mut [&mut a, &mut b, &mut c], t + 7);
+            let lower = a.root().min(b.root());
+            for x in [&a, &b, &c] {
+                assert_eq!(view(x, &uid, t + 8).admins, vec![hex::encode(lower)], "a_first={a_first}");
+            }
+            let loser = if lower == a.root() { &b } else { &a };
+            assert!(
+                view(loser, &uid, t + 8).notice.contains("crossed"),
+                "{}",
+                view(loser, &uid, t + 8).notice
+            );
+            // The loser heals with one plain rekey; after that, nothing more goes for a day.
+            let mut sent = 0;
+            for step in 1..=24 {
+                let now = t + 8 + step * 60 * MIN;
+                for x in [&mut a, &mut b, &mut c] {
+                    sent += x.run_heals(now).expect("heals");
+                }
+                settle(&mut [&mut a, &mut b, &mut c], now + 1);
+            }
+            assert_eq!(sent, 1, "one healing rekey, a_first={a_first}");
+            let epochs: Vec<u64> = [&a, &b, &c].iter().map(|x| view(x, &uid, t).epoch).collect();
+            assert!(epochs.iter().all(|e| *e == epochs[0]), "{epochs:?}");
+            let keys: Vec<Vec<u8>> = [&a, &b, &c]
+                .iter()
+                .map(|x| {
+                    x.store
+                        .db
+                        .query_row(
+                            "SELECT key FROM group_keys WHERE uid = ?1 AND epoch = ?2",
+                            params![&uid[..], epochs[0] as i64],
+                            |r| r.get(0),
+                        )
+                        .expect("key")
+                })
+                .collect();
+            assert!(keys.iter().all(|k| *k == keys[0]), "one key for the newest epoch");
+        }
+    }
+
+    #[test]
+    fn takeover_after_silence_and_take_back() {
+        let t = T0 + 100;
+        let (mut a, mut b, mut c, uid) = three(t);
+        // Alice was heard just now: no takeover.
+        assert!(!view(&c, &uid, t + 3).can_take_over);
+        assert!(c.take_over_group(&uid, t + 3).is_err());
+        // 31 days of silence from Alice.
+        let later = t + 31 * 24 * 60 * MIN;
+        assert!(view(&c, &uid, later).can_take_over);
+        c.take_over_group(&uid, later).expect("take over");
+        // Alice is away: only Bob gets it.
+        carry(&mut c, &mut b, later + 1);
+        let bg = view(&b, &uid, later + 2);
+        assert_eq!(
+            (bg.admins.clone(), bg.displaced.clone()),
+            (vec![hex::encode(c.root())], vec![hex::encode(a.root())])
+        );
+        // Chan can't take Alice out while she is displaced.
+        assert!(c.update_group(&uid, None, Some(&[b.root(), c.root()]), later + 3).is_err());
+        // Alice comes back, sees it, and takes it back.
+        settle(&mut [&mut a, &mut b, &mut c], later + 4);
+        let ag = view(&a, &uid, later + 5);
+        assert!(ag.i_displaced && !ag.i_admin);
+        a.take_back_group(&uid, later + 6).expect("take back");
+        settle(&mut [&mut a, &mut b, &mut c], later + 7);
+        for x in [&a, &b, &c] {
+            let g = view(x, &uid, later + 8);
+            assert_eq!((g.admins.clone(), g.displaced.len()), (vec![hex::encode(a.root())], 0));
+        }
+    }
+
+    #[test]
+    fn healing_is_capped_per_day() {
+        let t = T0 + 100;
+        let (mut a, mut b, mut c, uid) = three(t);
+        // Bob's app keeps forgetting the admins (an older app), so Alice keeps refusing and healing.
+        let mut heals = 0;
+        for i in 0..6 {
+            let now = t + 3 + i * 10 * MIN;
+            b.store
+                .db
+                .execute("UPDATE groups SET admins = '[]' WHERE uid = ?1", params![&uid[..]])
+                .expect("old");
+            b.update_group(&uid, Some(&format!("Bob {i}")), None, now).expect("rename");
+            settle(&mut [&mut a, &mut b, &mut c], now + 1);
+            heals += a.run_heals(now + 2).expect("heals");
+            settle(&mut [&mut a, &mut b, &mut c], now + 3);
+        }
+        assert_eq!(heals, 3, "at most 3 healing rekeys a day");
     }
 }

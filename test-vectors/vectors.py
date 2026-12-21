@@ -466,43 +466,85 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
 
 # ---------------------------------------------------------------- group admins (§4.8.7–§4.8.10)
 
-def judge(held, ev):
-    """§4.8.7, written from the text: ("refuse", None) or ("accept", (admins, claim))."""
+def tidy(st):
+    m = sorted(set(st["members"]))
+    a = [x for x in sorted(set(st["admins"])) if x in m]
+    d = [x for x in sorted(set(st.get("displaced", []))) if x in m and x not in a]
+    return {"members": m, "admins": a, "title": st["title"], "displaced": d}
+
+
+def rules(h, ev):
+    """§4.8.7, the rows, written from the text: (state, kind) or None (refused)."""
+    h = tidy(h)
+    s = ev["sender"]
     members = sorted(set(ev["members"]))
     given = None if ev.get("admins") is None else [a for a in sorted(set(ev["admins"])) if a in members]
+    if s not in h["members"]:
+        return None
+    same_m = members == h["members"]
+    same_t = ev["title"] == "" or ev["title"] == h["title"]
+    title = h["title"] if ev["title"] == "" else ev["title"]
+    only_s = given == [s]
+
+    def changed(st):
+        st = tidy(st)
+        return st, ("rekey" if st == h else "change")
+
+    if not h["admins"]:
+        if same_m and same_t and only_s:
+            return dict(h, admins=[s], displaced=[]), "claim"
+        return changed({"members": members, "admins": [], "title": title, "displaced": []})
+    minus = lambda l: [x for x in l if x != s]
+    if same_t and members == minus(h["members"]) and (given is None or given in (h["admins"], minus(h["admins"]))):
+        return changed({"members": members, "admins": minus(h["admins"]), "title": title,
+                        "displaced": minus(h["displaced"])})
+    if s in h["admins"] or s in h["displaced"]:
+        nxt = given if given is not None else [a for a in h["admins"] if a in members]
+        disp_s = s in h["displaced"]
+        if nxt and (disp_s or all(d in members for d in h["displaced"])):
+            return changed({"members": members, "admins": nxt, "title": title,
+                            "displaced": [] if disp_s else h["displaced"]})
+        return None
+    if same_m and same_t and only_s:
+        return tidy(dict(h, admins=[s], displaced=h["displaced"] + h["admins"])), "takeover"
+    if same_m and same_t and (given is None or given == h["admins"]):
+        return h, "rekey"
+    return None
+
+
+def judge(held, ev):
+    """§4.8.7 and §4.8.7.2: "refuse", "key_only", "lost" or {"accept": {state, kind, replaces}}."""
     if held is None:
-        return {"accept": {"admins": given or [], "claim": False}}
-    hm = sorted(held["members"])
-    cur = sorted(a for a in held["admins"] if a in hm)
-    s = ev["sender"]
-    same_m = members == hm
-    same_t = ev["title"] == "" or ev["title"] == held["title"]
-    member = s in hm
-    claim = same_m and same_t and member and given == [s]
-    leave = member and members == [m for m in hm if m != s] and same_t
-    if claim and ev["epoch"] < held["epoch"]:
-        return {"accept": {"admins": cur, "claim": False}}
-    if claim and ev["epoch"] == held["epoch"] and held.get("claim_by") and cur == [held["claim_by"]]:
-        return {"accept": {"admins": [s], "claim": True}} if s <= held["claim_by"] else "refuse"
-    if not cur:
-        return {"accept": {"admins": [s], "claim": True}} if claim else {"accept": {"admins": [], "claim": False}}
-    if leave and (given is None or given == cur or given == [a for a in cur if a != s]):
-        return {"accept": {"admins": [a for a in cur if a != s], "claim": False}}
-    if s in cur:
-        nxt = given if given is not None else [a for a in cur if a in members]
-        if all(a in members and a in nxt for a in cur):
-            return {"accept": {"admins": nxt, "claim": False}}
-        return "refuse"
-    if same_m and same_t and (given is None or given == cur):
-        return {"accept": {"admins": cur, "claim": False}}
-    return "refuse"
+        st = tidy({"members": ev["members"], "admins": ev.get("admins") or [], "title": ev["title"], "displaced": []})
+        return {"accept": {"state": st, "kind": "change", "replaces": False}}
+    if ev["epoch"] < held["epoch"]:
+        return "key_only"
+    if ev["epoch"] > held["epoch"]:
+        r = rules(held["state"], ev)
+        return {"accept": {"state": r[0], "kind": r[1], "replaces": False}} if r else "refuse"
+    before, by = held.get("before"), held.get("by")
+    if before is None or by is None:
+        return "key_only"
+    if ev["sender"] == by:
+        return "key_only"
+    r = rules(before, ev)
+    if r is None:
+        return "lost"
+    held_kind = "rekey" if tidy(held["state"]) == tidy(before) else "change"
+    a_ch, b_ch = r[1] != "rekey", held_kind != "rekey"
+    win = a_ch if a_ch != b_ch else ev["sender"] < by
+    if win:
+        return {"accept": {"state": r[0], "kind": r[1], "replaces": True}}
+    return "key_only" if r[1] == "rekey" else "lost"
 
 
 def group_admin_vectors():
     A, B, C, X = "a1" * 32, "b2" * 32, "c3" * 32, "e9" * 32
     abc = [A, B, C]
-    def held(admins, epoch=3, claim_by=None, members=abc):
-        return {"epoch": epoch, "members": members, "admins": admins, "title": "Trip", "claim_by": claim_by}
+    def st(admins, members=abc, displaced=(), title="Trip"):
+        return {"members": members, "admins": admins, "title": title, "displaced": list(displaced)}
+    def held(admins, epoch=3, by=None, before=None, members=abc, displaced=(), title="Trip"):
+        return {"epoch": epoch, "state": st(admins, members, displaced, title), "by": by, "before": before}
     def ev(sender, members=abc, title="", admins=None, epoch=4):
         return {"sender": sender, "epoch": epoch, "members": members, "title": title, "admins": admins}
     cases = [
@@ -515,19 +557,40 @@ def group_admin_vectors():
         ("alice takes chan out and makes bob admin", held([A]), ev(A, members=[A, B], admins=[A, B])),
         ("a claim in an unmanaged group", held([]), ev(B, admins=[B])),
         ("an older app changes an unmanaged group", held([]), ev(C, members=[A, B], title="X")),
-        ("bob's claim held, alice's (lower) arrives", held([B], epoch=4, claim_by=B), ev(A, admins=[A])),
-        ("alice's claim held, bob's arrives", held([A], epoch=4, claim_by=A), ev(B, admins=[B])),
         ("a claim below the newest epoch held", held([A], epoch=5), ev(B, admins=[B], epoch=4)),
         ("the only admin leaves from an app without admins_hex", held([A]), ev(A, members=[B, C])),
         ("admins_hex names a root that isn't a member", held([A]), ev(A, admins=[A, X])),
-        ("an admin's event drops another admin", held([A, B]), ev(A, admins=[A])),
+        ("alice demotes bob", held([A, B]), ev(A, admins=[A])),
+        ("bob steps down", held([A, B]), ev(B, admins=[A])),
+        ("alice takes bob (an admin) out", held([A, B]), ev(A, members=[A, C])),
+        ("no admin left", held([A, B]), ev(A, admins=[])),
+        ("chan (member) demotes alice", held([A, B]), ev(C, admins=[B])),
+        ("chan takes over", held([A]), ev(C, admins=[C])),
+        ("chan (admin by takeover) takes alice (displaced) out", held([C], displaced=[A]), ev(C, members=[B, C])),
+        ("alice (displaced) takes it back", held([C], displaced=[A]), ev(A, admins=[A])),
+        ("alice (displaced) leaves", held([C], displaced=[A]), ev(A, members=[B, C])),
+        ("bob's claim held, alice's (lower) arrives", held([B], epoch=4, by=B, before=st([])), ev(A, admins=[A])),
+        ("alice's claim held, bob's arrives", held([A], epoch=4, by=A, before=st([])), ev(B, admins=[B])),
+        ("bob demoted alice, alice's demote of bob (lower) arrives",
+         held([B], epoch=4, by=B, before=st([A, B])), ev(A, admins=[A])),
+        ("alice demoted bob, bob's demote of alice arrives",
+         held([A], epoch=4, by=A, before=st([A, B])), ev(B, admins=[B])),
+        ("alice's plain rekey held, chan's rename arrives (a change wins)",
+         held([C], epoch=4, by=A, before=st([C])), ev(C, title="Beach")),
+        ("chan's rename held, alice's plain rekey arrives",
+         held([C], epoch=4, by=C, before=st([C]), title="Beach"), ev(A)),
+        ("two plain rekeys: bob's held, alice's (lower) arrives",
+         held([C], epoch=4, by=B, before=st([C])), ev(A)),
+        ("same epoch, refused against the state before", held([C], epoch=4, by=C, before=st([C]), title="Beach"),
+         ev(B, title="X")),
+        ("same epoch, the state before not known", held([C], epoch=4, by=C), ev(A, title="X")),
     ]
     out = [{"case": n, "held": h, "event": e, "expect": judge(h, e)} for n, h, e in cases]
     inv_id = "5e" * 32
     guid = "61" * 32
     compact = lambda o: json.dumps(o, separators=(",", ":"), ensure_ascii=False)
     return {
-        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), e9 x 32 (not a member); held title Trip; 'held' is the newest epoch a receiver holds, 'expect' is refuse or the admins from then on and whether it was a claim",
+        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), e9 x 32 (not a member); title Trip; 'held' is the newest epoch a receiver holds with its state, 'by' (the sender of the event held for that epoch) and 'before' (the state before it); 'expect' is refuse, key_only, lost, or the state from then on, the row that took it and whether it replaces the event held for that epoch",
         "judge": out,
         "group_event_with_admins": compact({"text": "", "group_event": {"action": "rotate_key", "group_uid_hex": guid,
             "title": "", "epoch": 4, "group_key_hex": "62" * 32, "member_root_pubs_hex": abc, "admins_hex": [A, B]},
@@ -537,7 +600,7 @@ def group_admin_vectors():
         "group_invite_reply": compact({"p2p_only": True, "group_invite_reply": {"v": 1, "invite_id": inv_id,
             "group_uid_hex": guid, "accept": True}}),
         "group_removed": compact({"group_removed": {"v": 1, "group_uid_hex": guid, "epoch": 5, "left": False}}),
-        "device_caps": compact({"p2p_only": True, "device_caps": {"v": 1, "caps": ["group_admin"]}}),
+        "device_caps": compact({"p2p_only": True, "device_caps": {"v": 1, "caps": ["group_admin", "group_admin_v2"]}}),
         "heal_delay_ms": [{"rank": r, "place": p, "ms": r * 120_000 + p * 60_000} for r, p in [(0, 0), (0, 1), (1, 0), (2, 3)]],
     }
 

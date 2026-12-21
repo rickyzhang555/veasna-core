@@ -627,7 +627,35 @@ impl Messenger {
         Ok(g.into())
     }
 
-    /// Makes members admins too. Admins are never taken away (§4.8.7).
+    /// Takes the admin right from a member, or steps down when it is this account (§4.8.7). One
+    /// admin must be left.
+    pub async fn remove_group_admin(&self, uid_hex: String, root_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node
+            .core()
+            .remove_group_admin(&root_of(&uid_hex)?, &root_of(&root_hex)?, now())
+            .map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Takes over a group whose admins have been silent for 30 days (§4.8.7.1).
+    pub async fn take_over_group(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().take_over_group(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Takes a group back after a takeover put this account aside (§4.8.7.1).
+    pub async fn take_back_group(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().take_back_group(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Makes members admins too (§4.8.7).
     pub async fn make_group_admins(&self, uid_hex: String, members: Vec<String>) -> Res<GroupView> {
         let node = self.node().await?;
         let roots = members.iter().map(|m| root_of(m)).collect::<Res<Vec<_>>>()?;

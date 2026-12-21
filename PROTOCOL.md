@@ -955,6 +955,7 @@ ImCloud always writes):
 | `group_key_hex` | 64 hex | The 32-byte epoch key, random |
 | `member_root_pubs_hex` | [64 hex] | Every member's root key in this epoch, the sender included, **sorted** as hex text |
 | `admins_hex` | [64 hex], optional | The group's admins from this epoch on, **sorted** as hex text (§4.8.7). A sender that doesn't know the field leaves it out, and that changes nothing: the admins stay as they were. Written after `member_root_pubs_hex`. |
+| `displaced_hex` | [64 hex], optional | Admins a takeover put aside (§4.8.7.1), **sorted**. Sent only while there are any, after `admins_hex`. Only a device that doesn't hold the group yet reads it. |
 | `readable_by` | [64 hex], optional | ImCloud only: set on a copy sealed to a Mini LAN Agent. Members never see it. |
 
 Field order above is the order ImCloud writes, which the vector uses. Receivers verify the exact
@@ -969,9 +970,10 @@ bytes (§4.4), so order doesn't matter to them.
    contact or not. ImCloud checks only the contact.
 4. Apply §4.8.7. It says whether to refuse the whole event.
 5. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
-6. If `epoch` is at least the newest one held, make it current: take its member list, its admins
+6. If `epoch` is above the newest one held, make it current: take its member list, its admins
    (§4.8.7) and its title unless the title is empty. A lower epoch never replaces a higher one: only
-   its key is kept.
+   its key is kept. For the epoch already held, §4.8.7.2 says which event's state stays; an app
+   without §4.8.7 takes the later one.
 
 `action` stays as it is. Apps send `rotate_key` for every change after `init`, and a receiver
 treats all four actions the same way.
@@ -1060,6 +1062,7 @@ work the same way; `read_up_to_ms` isn't used in groups.
   it (ImCloud opens that epoch with the first key it got, and sends with the last); the next
   rotation ends that. So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until
   your own rotation has gone out.
+  Apps that follow §4.8.7 settle the same epoch the same way everywhere instead (§4.8.7.2).
 - **Size:** ImCloud puts no limit. Veasna Lite allows 50 members. Every message is pushed to each
   member's devices, so large groups cost the sender bandwidth.
 
@@ -1094,55 +1097,120 @@ change the members and the title, as before this section.
 So a member who leaves is never still an admin, and an app that leaves `admins_hex` out changes
 nothing: the admins stay as they were.
 
-Compare an event with the newest epoch you hold. "Unchanged" means the same as that epoch; an empty
-`title` means unchanged.
+**What a device keeps.** Besides the newest epoch's members, admins and title, a device that
+follows this section keeps, for the group:
+
+- `by`: the sender root of the event whose state it holds for the newest epoch (§4.8.7.2);
+- `before`: the members, admins, title and displaced admins as they were just before that event
+  (unknown for a group first held at that epoch);
+- `displaced`: the admins that a takeover put aside (§4.8.7.1), while they are members. Empty
+  when there was no takeover.
+
+##### The rules
+
+Compare an event with the newest epoch you hold (for an event for that same epoch, see §4.8.7.2).
+"Unchanged" means the same as that epoch; an empty `title` means unchanged. An admin or a
+displaced admin is **in charge**.
 
 | The group is | The sender is | The event | You |
 |---|---|---|---|
-| (not held yet) | | any | **accept all**; its admins are its `admins_hex` that are members |
+| (not held yet) | | any | **accept all**; its admins are its `admins_hex` that are members, and `displaced` its `displaced_hex` that are members and not admins |
 | unmanaged | a member | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *claim*: the group is now managed, with that admin |
 | unmanaged | a member | anything else | accept it as before this section; leave `admins_hex` out |
-| managed | any member | members are yours minus the sender, same title, `admins_hex` left out or the admins held (with or without the sender) | **accept all**. The sender stops being an admin |
-| managed | an admin | no admin is dropped from the member list or from `admins_hex` | **accept all** |
+| managed | any member | members are yours minus the sender, same title, `admins_hex` left out or the admins held (with or without the sender) | **accept all**. The sender stops being an admin and stops being displaced |
+| managed | in charge | at least one admin is left, and (unless the sender is displaced) no displaced root is dropped from the member list | **accept all**. A displaced sender ends the takeover: `displaced` becomes empty |
+| managed | a member, not in charge | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *takeover* (§4.8.7.1): the admins held join `displaced` |
 | managed | any member | same members, same title, same admins (or `admins_hex` left out) | accept the key and the epoch. Nothing else changes |
 | managed | | anything else | **refuse the whole event**: no key is kept, nothing changes |
 
-The rows are read in this order; the first that fits decides.
+The rows are read in this order; the first that fits decides. "At least one admin is left" means
+the event's `admins_hex` (or the admins held, when it is left out) has at least one root that is
+in its member list.
 
-- **Admins never shrink**, except by an admin leaving. To leave a group with other members in it,
-  the last admin makes someone else admin first.
-- **A group without an admin** (an app without this section let the last one leave) is unmanaged
-  again, and anyone may claim it.
-- **Two claims for one epoch.** Two members claim from the same epoch, so both events carry the
-  next one. The **lower sender root hex** wins. This is the one case where a second event for an
-  epoch you already hold changes the admins: apply the winner's claim whenever it arrives (keep the
-  key you hold for that epoch). If the loser's arrived first, the winner's replaces it. The loser's
-  claim, arriving after the winner's, is refused like any change by a member who isn't an admin. A
-  claim for an epoch below the newest one you hold changes no admins; only its key is kept.
-- **Healing after a tie.** The loser's devices hold their own key for that epoch, the others hold
-  the winner's. When a device of the loser sees the winner's claim, it sends **one** plain rekey for
-  the next epoch (same members, same title, `admins_hex = [winner]`) after `1 minute × place`, its
-  place among its account's devices sorted by device key, unless a later epoch arrived meanwhile.
-  Any plain rekey for a later epoch ends the split too.
+- **An admin can make others admin, remove an admin (*demote*), step down, and take an admin out
+  of the group**, all with one `rotate_key`, as long as one admin is left. There is no seniority:
+  any admin may demote any other admin, the group's creator included. A demoted admin stays a
+  member.
+- **The last admin can't be demoted and can't step down.** To leave a group with other members in
+  it, the last admin makes someone else admin first. An app that leaves `admins_hex` out (older
+  than this section) can still let the last admin leave; the group is then unmanaged again, and
+  anyone may claim it.
+- An event below the newest epoch you hold changes nothing; only its key is kept.
 
-**Refusing, and healing after a refusal.** When you refuse an event, write it to the debug log and
+##### 4.8.7.1 Takeover: replacing an admin who is gone
+
+An admin who loses a device gets the group back from their other devices or their 24 words. But
+an admin who is gone for good would leave a group stuck. So:
+
+- When other admins are around, they **demote** the absent one, or take them out.
+- When no admin is around, any member may **take over**: a rekey with the same members, the same
+  title and `admins_hex = [sender]`. Every updated device accepts it (the takeover row). An app
+  offers it only when the device has had no envelope (of any kind, in any conversation) signed by
+  any current admin's root for **30 days**, and asks the person first. Receivers can't check that
+  wait, so they don't: instead the takeover can always be undone.
+- **Undoing.** Each admin held when a takeover arrives becomes *displaced*. A displaced root is
+  in charge (the fifth row) as long as it stays a member, so when it comes back its app can send
+  one rekey that puts the admins back as they were (*take back*), and then demote or remove whoever
+  took over. While anyone is displaced, the admins can't take a displaced root out of the group;
+  only the displaced root itself can (by leaving, or by any change it makes, which ends the
+  takeover).
+- A second takeover adds the admins of that moment to `displaced`, so the first one can be undone
+  too.
+
+##### 4.8.7.2 Two events for one epoch
+
+Two members rotate from the same epoch at the same time, so both events carry the next one: two
+claims, two admins demoting each other, a rename and a takeover. Devices get them in different
+orders, and each sender holds its own key for that epoch. So every device picks the same **winner**
+for the epoch, from what the events are, not from when they came:
+
+1. An event that **changes** something (members, admins, displaced or title) beats one that only
+   rekeys.
+2. Between two that are alike, the **lower sender root hex** wins.
+
+An event for the epoch you hold, from another sender than `by`, is judged against `before` with the
+rules above (not against the state it would replace). Then:
+
+- **Refused** against `before`: drop it quietly (no line, no healing: its sender heals, below).
+- **It wins** over the event held: apply it. Its state replaces the one held for this epoch, and `by`
+  becomes its sender. **Keep the key you hold** for the epoch.
+- **It loses**: keep nothing. A rekey that changes nothing keeps its key only if you hold none.
+
+When `before` is unknown, keep only the key, as an event below the newest epoch.
+
+**Healing after a lost epoch.** The loser's devices hold their own key for that epoch, the others
+hold the winner's. When a device sees an event win over the one it holds from **its own account**,
+it sends **one** plain rekey for the next epoch (the members, admins, displaced and title it now
+holds) after `1 minute × place`, its place among its account's devices sorted by device key,
+unless a later epoch arrived meanwhile. If its own lost event changed something, the app shows a
+line in the group: *"Your change crossed with {winner}'s and wasn't kept. Try again."* It does not
+send its change again by itself.
+
+Two losers' healing rekeys meet again only as two plain rekeys for one epoch, and the lower root
+wins that one, so each round leaves one loser fewer, and it ends.
+
+##### Refusing, and healing after a refusal
+
+When you refuse an event for an epoch **above** the one you hold, write it to the debug log and
 show a line in the group: *"{sender} is on an older app and can't change this group. Ask them to
 update."*
 
-The sender's app accepted its own event, so it holds a key for that epoch that nobody else has. When
-the refused event's epoch is at least the one you hold, one plain rekey for the next epoch (same
-members, same title, same `admins_hex` as you hold; its epoch above the refused one) puts everyone
-back on one key.
+The sender's app accepted its own event, so it holds a key for that epoch that nobody else has. One
+plain rekey for the next epoch (same members, same title, same `admins_hex` as you hold; its epoch
+above the refused one) puts everyone back on one key.
 
 - Each **admin** device that refused the event sends that rekey after
   `2 minutes × rank + 1 minute × place`. `rank` is its admin's place in the sorted admin list (the
   lowest admin waits 0), and `place` is its own place among that admin's devices it knows of, sorted
   by device key.
 - It doesn't send if a `group_event` for an epoch above the refused one has arrived by then.
-- A device sends at most one healing rekey per refused epoch.
+- A device sends at most one healing rekey per refused epoch, and **at most 3 per group in 24
+  hours**, whatever the reason. The cap stops an older app and an updated one from undoing each
+  other's rekeys for good (an app of the 2026-12-20 version of this section refuses a demote).
 
 So the lowest admin that is online heals at once, the others stand down when it arrives, and an
-admin who is away doesn't block the rest. Vector: `groups_admins.judge`, `groups_admins.heal_delay_ms`.
+admin who is away doesn't block the rest. Vectors: `groups_admins.judge` (the same-epoch cases too),
+`groups_admins.heal_delay_ms`.
 
 #### 4.8.8 Adding a member: the invite
 
@@ -1205,12 +1273,14 @@ Vector: `groups_admins.group_removed`.
 #### 4.8.10 What a device supports: `device_caps`
 
 ```json
-"device_caps": { "v": 1, "caps": ["group_admin"] }
+"device_caps": { "v": 1, "caps": ["group_admin", "group_admin_v2"] }
 ```
 
 - A note with this field alone. `caps` lists what the app of **the device that signed the
   envelope** supports. A receiver ignores names it doesn't know. `caps: []` takes everything back.
-  `group_admin` means the app follows §4.8.7–§4.8.9.
+  `group_admin` means the app follows §4.8.7–§4.8.9. `group_admin_v2` means it also follows the
+  demote, takeover and same-epoch rules of §4.8.7 as written on 2026-12-21 (an app of the
+  2026-12-20 version refuses a demote).
 - **Keeping it.** A receiver keeps `caps` for that root and device only when the sender is its own
   root, an approved contact, or, for a note sealed with a group's epoch key, a root in that group's
   current member list. A newer note from the same device (by `hlc_ms`) replaces the older.
@@ -1227,11 +1297,19 @@ Vector: `groups_admins.group_removed`.
 - Caps decide only what the app shows: admin tools, Claim admin and the invite picker. Apps hide
   them while any member doesn't support `group_admin`, because an older app's change would be
   refused. **Caps never decide whether an event is accepted.** §4.8.7 doesn't read them.
+- **Remove admin, Step down, Take over and Take back** (§4.8.7, §4.8.7.1) show only while every
+  member supports `group_admin_v2` (as above, with that name). Two exceptions, for both names: a
+  member who is an admin of the newest epoch counts as supporting `group_admin` (only an app with
+  §4.8.7 ever names admins), and a member from whom the device has had no envelope at all in the
+  last 30 days is left out of the check, so an admin who is gone doesn't hide the tools that replace
+  them.
 
 Vector: `groups_admins.device_caps`.
 
 **Why none of this loops.** Applying an event never sends one, except one healing rekey per refused
-epoch per device (and one after a lost claim tie). An invite's answer closes it, and a closed invite
+epoch per device and one per lost epoch (§4.8.7.2), at most 3 healing rekeys per group in 24 hours
+in all. A healing rekey changes nothing, so it can only lose to a change or to a lower root's
+healing rekey, and each such round has one sender fewer. An invite's answer closes it, and a closed invite
 is never answered again. `device_caps` has a hard budget: one note per device per group per epoch
 and per 24 hours, one per contact per change, and the own note every 6 hours. A note is never sent
 because a note arrived.
@@ -2491,6 +2569,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | §4.8.7 admins v2 (nokor-im/nokor #323): any admin may demote another admin or step down as long as one admin is left; an admin may take another admin out of the group; a member may take over a managed group (the app waits 30 days of silence from every admin), and the displaced admins stay in charge until they take it back; every pair of events for one epoch is settled the same way everywhere (a change beats a plain rekey, then the lower sender root), judged against the state before the epoch, and the loser's device heals with one plain rekey (§4.8.7.2, generalising the claim tie); healing after a refusal only for an epoch above the one held, at most 3 healing rekeys per group in 24 h. §4.8.2 step 6 for the same epoch. §4.8.2 optional `displaced_hex`, read only by a device joining. §4.8.10 cap `group_admin_v2` and the gate for the new tools (admins count as supporting; members silent for 30 days are left out). One optional field, ignored by older apps; no version bump. Vector `groups_admins` (new `judge` cases and format). |
 | 2026-12-20 | §4.8.7 (new) group admins and the rules for changing a group, with healing after a refusal; §4.8.8 invites; §4.8.9 leaving and removal (`group_removed`, in a kind-7 envelope like `group_devices`); §4.8.10 `device_caps`; §4.8.2 `admins_hex` in `group_event` and the receiving steps; §4.8.5 who may rotate; §4.8.6 apps with admins send `group_devices`; §11 rows. Optional fields that travel alone; no version bump. Vector `groups_admins` (veasna-core #71). |
 | 2026-12-20 | §7.4 (new): personal pins on all of an account's devices. An `own_pins` own-device note (§7.1 sealing) carries items keyed by `(conv, author, target_id)` with `pinned`, `clock` and `dev`; the larger `(clock, dev)` wins, unpins stay as tombstones, items over 10 minutes ahead are ignored. Pins made on a device leave within about 3 s, one note per conversation; applying a note marks nothing. A device asks for a snapshot (`ask`) at most once a day, and answers an asking device at most once per 30 minutes (`snapshot`, `as_of`, ≤ 2,000 items); a snapshot is never answered. Local pins of older Lite builds convert once. §4.5 row, §11 rows, vector `own_pins`. Optional field that travels alone; no version bump (veasna-core#71). |
 | 2026-12-20 | §5.6.3 (new): P2P sticker packs. The app makes any picture into a 512 px static WebP under 256 KiB; one of the creator's devices signs the pack document (`veasna-stpack-v1`, at most 64 KiB, 1–100 stickers, `version` going up) and hands it and its files to up to two of the person's mailbox relays that offer `stickers` (`stk_put`, `stk_file`); anyone reads `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>` over HTTPS. Relays sign a first-seen claim per file (`veasna-stclaim-v1`), so a copied picture shows its first publisher. Packs stay 30 days after their last use. `p2p:` stickers can now be sent (nokor-im/nokor #335). |

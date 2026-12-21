@@ -202,6 +202,15 @@ pub struct GroupView {
     pub i_admin: bool,
     /// Every member's app supports admins (§4.8.10): show admin tools, Claim admin and invites only then.
     pub all_support_admin: bool,
+    /// Every member's app supports demote and takeover (§4.8.10): show Remove admin, Step down,
+    /// Take over and Take back only then.
+    pub all_support_admin_v2: bool,
+    /// Admins a takeover put aside (§4.8.7.1), root hex.
+    pub displaced: Vec<String>,
+    /// This account was taken over from: it may take the group back.
+    pub i_displaced: bool,
+    /// Every admin has been silent for 30 days: this member may take the group over.
+    pub can_take_over: bool,
     /// The last refused change, in plain words; empty when none.
     pub notice: String,
     pub last: Option<MessageView>,
@@ -217,6 +226,11 @@ pub struct GroupMemberView {
     pub contact: bool,
     pub admin: bool,
     pub supports_admin: bool,
+    pub supports_admin_v2: bool,
+    /// A takeover put them aside (§4.8.7.1).
+    pub displaced: bool,
+    /// When they last signed anything this device got (their clock), 0 when never.
+    pub heard_ms: i64,
 }
 
 /// An invite into a group, waiting for an answer (PROTOCOL §4.8.8).
@@ -260,6 +274,9 @@ impl From<veasna_core::Group> for GroupView {
                     contact: m.contact,
                     admin: m.admin,
                     supports_admin: m.supports_admin,
+                    supports_admin_v2: m.supports_admin_v2,
+                    displaced: m.displaced,
+                    heard_ms: m.heard_ms,
                 })
                 .collect(),
             left: g.left,
@@ -267,6 +284,10 @@ impl From<veasna_core::Group> for GroupView {
             admins: g.admins,
             i_admin: g.i_admin,
             all_support_admin: g.all_support_admin,
+            all_support_admin_v2: g.all_support_admin_v2,
+            displaced: g.displaced,
+            i_displaced: g.i_displaced,
+            can_take_over: g.can_take_over,
             notice: g.notice,
             last: g.last.map(MessageView::from),
             unread: g.unread,

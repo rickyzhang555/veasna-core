@@ -289,6 +289,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE TABLE caps_sent_group (uid BLOB PRIMARY KEY, epoch INTEGER NOT NULL, at_ms INTEGER NOT NULL);
     CREATE TABLE caps_sent_contact (root BLOB PRIMARY KEY, devices INTEGER NOT NULL, caps TEXT NOT NULL);
     "#,
+    // 20: admins v2 (§4.8.7, §4.8.7.1, §4.8.7.2): who set the state held for the newest epoch and the
+    // state before it, the admins a takeover put aside, when each healing rekey went (3 per group a
+    // day), and when each root was last heard from (signed time), for the takeover wait.
+    r#"
+    ALTER TABLE groups ADD COLUMN by_root BLOB;
+    ALTER TABLE groups ADD COLUMN before TEXT NOT NULL DEFAULT '';
+    ALTER TABLE groups ADD COLUMN displaced TEXT NOT NULL DEFAULT '[]';
+    UPDATE groups SET by_root = claim_by;
+    ALTER TABLE group_heals ADD COLUMN sent_ms INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE heard (root BLOB PRIMARY KEY, hlc_ms INTEGER NOT NULL);
+    "#,
 ];
 
 /// An open store.

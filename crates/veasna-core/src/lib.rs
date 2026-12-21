@@ -1000,6 +1000,7 @@ impl Core {
         if !self.revocations(&sender)?.iter().all(|r| !r.revokes(&opened.sender_cert)) {
             return Err(veasna_proto::Error::Revoked.into());
         }
+        self.heard(&sender, opened.hlc_ms, now_ms)?;
         let me = self.root();
         let body = Body::parse(&opened.body_json);
         // ML-DSA attestations prove themselves (§2.4.1): take them before the pins are checked,
