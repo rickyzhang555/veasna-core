@@ -72,10 +72,20 @@ pub struct GroupEvent {
     /// The group's admins from this epoch on, sorted (§4.8.7). Absent: the admins stay as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admins_hex: Option<Vec<String>>,
-    /// Admins a takeover put aside, sorted (§4.8.7.1). Sent only while there are any; read only by
-    /// a device that doesn't hold the group yet.
+    /// The owner (§4.8.7). Absent: the owner held, or the earliest admin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub displaced_hex: Option<Vec<String>>,
+    pub owner_hex: Option<String>,
+    /// The members from the earliest to join to the latest (§4.8.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_hex: Option<Vec<String>>,
+    /// While a replaced owner may claim the group back (§4.8.7.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_owner_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succeeded_ms: Option<i64>,
+    /// Only on the event that replaces an owner: the members' votes (§4.8.7.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<Vec<crate::group_admin::Vote>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readable_by: Option<Vec<String>>,
 }
@@ -92,8 +102,14 @@ pub struct EpochKey {
     pub members: Vec<PublicKey>,
     /// `admins_hex`, sorted, without duplicates; `None` when the event leaves it out (§4.8.7).
     pub admins: Option<Vec<PublicKey>>,
-    /// `displaced_hex`, sorted, without duplicates; empty when left out (§4.8.7.1).
-    pub displaced: Vec<PublicKey>,
+    /// `owner_hex` (§4.8.7).
+    pub owner: Option<PublicKey>,
+    /// `order_hex`, without duplicates (§4.8.7).
+    pub order: Option<Vec<PublicKey>>,
+    /// `prev_owner_hex` with `succeeded_ms` (§4.8.7.1).
+    pub succession: Option<crate::group_admin::Succession>,
+    /// `votes`, checked; `None` when absent or when they don't check out (§4.8.7.1).
+    pub votes: Option<crate::group_admin::Votes>,
 }
 
 impl GroupEvent {
@@ -118,7 +134,11 @@ impl GroupEvent {
             group_key_hex: hex::encode(key),
             member_root_pubs_hex: m,
             admins_hex: None,
-            displaced_hex: None,
+            owner_hex: None,
+            order_hex: None,
+            prev_owner_hex: None,
+            succeeded_ms: None,
+            votes: None,
             readable_by: None,
         }
     }
@@ -132,13 +152,12 @@ impl GroupEvent {
         self
     }
 
-    /// The same event with `displaced_hex` set to the sorted `displaced`, or left out when there are
-    /// none (§4.8.7.1).
-    pub fn with_displaced(mut self, displaced: &[PublicKey]) -> Self {
-        let mut d: Vec<String> = displaced.iter().map(hex::encode).collect();
-        d.sort();
-        d.dedup();
-        self.displaced_hex = (!d.is_empty()).then_some(d);
+    /// The same event with the owner, the order and any succession of `st` (§4.8.7, §4.8.7.1).
+    pub fn with_owner(mut self, st: &crate::group_admin::State) -> Self {
+        self.owner_hex = st.owner.map(hex::encode);
+        self.order_hex = Some(st.order.iter().map(hex::encode).collect());
+        self.prev_owner_hex = st.succession.map(|s| hex::encode(s.prev_owner));
+        self.succeeded_ms = st.succession.map(|s| s.at_ms);
         self
     }
 
@@ -174,14 +193,28 @@ impl GroupEvent {
                 Some(a)
             }
         };
-        let mut displaced: Vec<PublicKey> = Vec::new();
-        for h in self.displaced_hex.iter().flatten().take(MAX_MEMBERS * 4) {
-            let r: PublicKey = hex_n(h, "displaced_hex")?;
-            if !displaced.contains(&r) {
-                displaced.push(r);
+        let owner = self.owner_hex.as_deref().map(|h| hex_n(h, "owner_hex")).transpose()?;
+        let order = match &self.order_hex {
+            None => None,
+            Some(list) => {
+                let mut o: Vec<PublicKey> = Vec::with_capacity(list.len());
+                for h in list.iter().take(MAX_MEMBERS * 4) {
+                    let r: PublicKey = hex_n(h, "order_hex")?;
+                    if !o.contains(&r) {
+                        o.push(r);
+                    }
+                }
+                Some(o)
             }
-        }
-        displaced.sort();
+        };
+        let succession = match (&self.prev_owner_hex, self.succeeded_ms) {
+            (Some(p), Some(at)) => {
+                Some(crate::group_admin::Succession { prev_owner: hex_n(p, "prev_owner_hex")?, at_ms: at })
+            }
+            _ => None,
+        };
+        // Votes that don't check out are as no votes: the rules then refuse the owner's change.
+        let votes = self.votes.as_deref().and_then(|v| crate::group_admin::check_votes(&group_uid, v).ok());
         Ok(EpochKey {
             group_uid,
             cloud: self.cloud_chat_id.is_some(),
@@ -190,7 +223,10 @@ impl GroupEvent {
             key,
             members,
             admins,
-            displaced,
+            owner,
+            order,
+            succession,
+            votes,
         })
     }
 }

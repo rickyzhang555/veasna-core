@@ -300,6 +300,22 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE group_heals ADD COLUMN sent_ms INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE heard (root BLOB PRIMARY KEY, hlc_ms INTEGER NOT NULL);
     "#,
+    // 21: the owner (§4.8.7, §4.8.7.1) replaces takeovers: the owner, the order of joining, an owner
+    // the members replaced and when, this device's asks as successor (one per group a day), and the
+    // signed votes for an ask. `displaced` is no longer read.
+    r#"
+    ALTER TABLE groups ADD COLUMN owner BLOB;
+    ALTER TABLE groups ADD COLUMN ord TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE groups ADD COLUMN prev_owner BLOB;
+    ALTER TABLE groups ADD COLUMN succeeded_ms INTEGER NOT NULL DEFAULT 0;
+    UPDATE groups SET displaced = '[]';
+    CREATE TABLE group_asks (uid BLOB PRIMARY KEY, owner BLOB NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE group_votes (
+        uid BLOB NOT NULL, at_ms INTEGER NOT NULL, root BLOB NOT NULL, owner BLOB NOT NULL,
+        successor BLOB NOT NULL, json TEXT NOT NULL, stored_ms INTEGER NOT NULL,
+        PRIMARY KEY (uid, at_ms, root)
+    );
+    "#,
 ];
 
 /// An open store.

@@ -1075,7 +1075,9 @@ fn sticker() {
 fn groups_admins() {
     use veasna_proto::body::Body;
     use veasna_proto::group::GroupEvent;
-    use veasna_proto::group_admin::{Change, Held, Judge, Kind, State, heal_delay_ms, judge};
+    use veasna_proto::group_admin::{
+        Change, Held, Judge, Kind, State, Succession, Votes, heal_delay_ms, judge,
+    };
     let v = v();
     let g = &v["groups_admins"];
     let key = |s: &serde_json::Value| -> [u8; 32] {
@@ -1083,11 +1085,20 @@ fn groups_admins() {
     };
     let keys =
         |s: &serde_json::Value| -> Vec<[u8; 32]> { s.as_array().expect("list").iter().map(key).collect() };
+    let opt_key = |s: &serde_json::Value| (!s.is_null()).then(|| key(s));
+    let succession = |s: &serde_json::Value| {
+        (!s.is_null()).then(|| Succession {
+            prev_owner: key(&s["prev_owner"]),
+            at_ms: s["at_ms"].as_i64().expect("at"),
+        })
+    };
     let state = |s: &serde_json::Value| State {
         members: keys(&s["members"]),
+        order: keys(&s["order"]),
         admins: keys(&s["admins"]),
+        owner: opt_key(&s["owner"]),
         title: s["title"].as_str().expect("title").to_owned(),
-        displaced: keys(&s["displaced"]),
+        succession: succession(&s["succession"]),
     };
     for c in g["judge"].as_array().expect("cases") {
         let name = c["case"].as_str().expect("name");
@@ -1095,21 +1106,32 @@ fn groups_admins() {
         let held = (!h.is_null()).then(|| Held {
             epoch: h["epoch"].as_u64().expect("epoch"),
             state: state(&h["state"]),
-            by: (!h["by"].is_null()).then(|| key(&h["by"])),
+            by: opt_key(&h["by"]),
             before: (!h["before"].is_null()).then(|| state(&h["before"])),
         });
         let e = &c["event"];
         let members = keys(&e["members"]);
         let admins = (!e["admins"].is_null()).then(|| keys(&e["admins"]));
+        let order = e.get("order").map(&keys);
+        let votes = e.get("votes").map(|x| Votes {
+            owner: key(&x["owner"]),
+            successor: key(&x["successor"]),
+            at_ms: x["at_ms"].as_i64().expect("at"),
+            voters: keys(&x["voters"]),
+        });
         let got = judge(
             held.as_ref(),
             &Change {
                 sender: key(&e["sender"]),
                 epoch: e["epoch"].as_u64().expect("epoch"),
+                hlc_ms: e["hlc_ms"].as_i64().expect("hlc"),
                 members: &members,
+                order: order.as_deref(),
                 title: e["title"].as_str().expect("title"),
                 admins: admins.as_deref(),
-                displaced: &[],
+                owner: e.get("owner").map(&key),
+                succession: None,
+                votes: votes.as_ref(),
             },
         );
         let x = &c["expect"];
@@ -1122,7 +1144,8 @@ fn groups_admins() {
                 kind: match x["accept"]["kind"].as_str().expect("kind") {
                     "rekey" => Kind::Rekey,
                     "claim" => Kind::Claim,
-                    "takeover" => Kind::Takeover,
+                    "succession" => Kind::Succession,
+                    "claim_back" => Kind::ClaimBack,
                     _ => Kind::Change,
                 },
                 replaces: x["accept"]["replaces"].as_bool().expect("replaces"),
@@ -1130,16 +1153,25 @@ fn groups_admins() {
         };
         assert_eq!(got, want, "{name}");
     }
-    // `admins_hex` inside `group_event`, after the members.
+    // `admins_hex`, `owner_hex` and `order_hex` inside `group_event`, after the members.
     let b = Body::parse(g["group_event_with_admins"].as_str().expect("body"));
     let ev = b.group_event.expect("group_event");
     let k = ev.check().expect("checks");
     assert_eq!(k.admins.as_ref().map(Vec::len), Some(2));
+    let st = State {
+        members: k.members.clone(),
+        order: k.order.clone().expect("order"),
+        admins: k.admins.clone().expect("admins"),
+        owner: k.owner,
+        title: String::new(),
+        succession: None,
+    };
     let made = GroupEvent::new("rotate_key", &k.group_uid, "", 4, &k.key, &k.members)
-        .with_admins(k.admins.as_deref().expect("admins"));
+        .with_admins(k.admins.as_deref().expect("admins"))
+        .with_owner(&st);
     assert_eq!(made, ev);
     // The notes, byte for byte as Lite writes them.
-    for f in ["group_invite", "group_invite_reply", "group_removed", "device_caps"] {
+    for f in ["group_invite", "group_invite_reply", "group_removed", "device_caps", "group_succession_ask"] {
         let json = g[f].as_str().expect("note");
         assert_eq!(Body::parse(json).to_json(), json, "{f}");
     }

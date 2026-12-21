@@ -466,48 +466,120 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
 
 # ---------------------------------------------------------------- group admins (§4.8.7–§4.8.10)
 
+WINDOW = 183 * 86_400_000   # §4.8.7.1: claim back / hand on, 6 months
+VOTE_AGE = 14 * 86_400_000
+
+
 def tidy(st):
     m = sorted(set(st["members"]))
+    order = []
+    for x in st.get("order", []) + m:
+        if x in m and x not in order:
+            order.append(x)
     a = [x for x in sorted(set(st["admins"])) if x in m]
-    d = [x for x in sorted(set(st.get("displaced", []))) if x in m and x not in a]
-    return {"members": m, "admins": a, "title": st["title"], "displaced": d}
+    owner = st.get("owner")
+    if owner not in a:
+        owner = next((x for x in order if x in a), None)
+    sc = st.get("succession")
+    if sc and (sc["prev_owner"] not in m or sc["prev_owner"] == owner):
+        sc = None
+    return {"members": m, "order": order, "admins": a, "owner": owner, "title": st["title"], "succession": sc}
+
+
+def earliest(st, among, but=None):
+    return next((x for x in st["order"] if x in among and x != but), None)
+
+
+def successor(st):
+    o = st["owner"]
+    return earliest(st, st["admins"], o) or earliest(st, st["members"], o)
 
 
 def rules(h, ev):
     """§4.8.7, the rows, written from the text: (state, kind) or None (refused)."""
     h = tidy(h)
+    hlc = ev["hlc_ms"]
+    if h["succession"] and hlc - h["succession"]["at_ms"] >= WINDOW:
+        h = dict(h, succession=None)
     s = ev["sender"]
-    members = sorted(set(ev["members"]))
-    given = None if ev.get("admins") is None else [a for a in sorted(set(ev["admins"])) if a in members]
     if s not in h["members"]:
         return None
+    members = sorted(set(ev["members"]))
+    kept = [x for x in h["order"] if x in members]
+    if ev.get("order") is not None:
+        g = [x for x in ev["order"] if x in members]
+        if [x for x in g if x in h["members"]] != kept:
+            return None
+        order = kept + [x for x in g if x not in h["members"]]
+    else:
+        order = kept + [x for x in members if x not in h["members"]]
+    given = None if ev.get("admins") is None else [a for a in sorted(set(ev["admins"])) if a in members]
     same_m = members == h["members"]
     same_t = ev["title"] == "" or ev["title"] == h["title"]
     title = h["title"] if ev["title"] == "" else ev["title"]
-    only_s = given == [s]
+    base = {"members": members, "order": order, "admins": [], "owner": None, "title": title, "succession": None}
 
     def changed(st):
         st = tidy(st)
         return st, ("rekey" if st == h else "change")
 
     if not h["admins"]:
-        if same_m and same_t and only_s:
-            return dict(h, admins=[s], displaced=[]), "claim"
-        return changed({"members": members, "admins": [], "title": title, "displaced": []})
-    minus = lambda l: [x for x in l if x != s]
-    if same_t and members == minus(h["members"]) and (given is None or given in (h["admins"], minus(h["admins"]))):
-        return changed({"members": members, "admins": minus(h["admins"]), "title": title,
-                        "displaced": minus(h["displaced"])})
-    if s in h["admins"] or s in h["displaced"]:
-        nxt = given if given is not None else [a for a in h["admins"] if a in members]
-        disp_s = s in h["displaced"]
-        if nxt and (disp_s or all(d in members for d in h["displaced"])):
-            return changed({"members": members, "admins": nxt, "title": title,
-                            "displaced": [] if disp_s else h["displaced"]})
+        if same_m and same_t and given == [s]:
+            return tidy(dict(h, admins=[s], owner=s)), "claim"
+        return changed(base)
+    owner = h["owner"]
+    if ev.get("owner") is not None and ev["owner"] not in members:
         return None
-    if same_m and same_t and only_s:
-        return tidy(dict(h, admins=[s], displaced=h["displaced"] + h["admins"])), "takeover"
-    if same_m and same_t and (given is None or given == h["admins"]):
+    minus = lambda l: [x for x in l if x != s]
+    # Leaving.
+    if same_t and members == minus(h["members"]):
+        if not members:
+            st = tidy(base)
+        elif s == owner:
+            succ = successor(h)
+            st = tidy(dict(base, admins=sorted(set(minus(h["admins"]) + [succ])), owner=succ, succession=h["succession"]))
+        else:
+            st = tidy(dict(base, admins=minus(h["admins"]), owner=owner, succession=h["succession"]))
+        if (given is not None and given != st["admins"]) or (ev.get("owner") is not None and ev["owner"] != st["owner"]):
+            return None
+        return changed(st)
+    admins = given if given is not None else [a for a in h["admins"] if a in members]
+    nowner = ev.get("owner") if ev.get("owner") in admins else (owner if owner in admins else None)
+    nxt = tidy(dict(base, admins=admins, owner=nowner, succession=h["succession"]))
+    if ev.get("owner") is not None and ev["owner"] not in nxt["admins"]:
+        return None
+    # The members replace an owner who is gone (§4.8.7.1).
+    v = ev.get("votes")
+    if v is not None and s != owner and ev.get("owner") is not None:
+        succ = successor(h)
+        need = -(-2 * (len(h["members"]) - 1) // 3)
+        ok = (s == succ and v["owner"] == owner and v["successor"] == succ and ev["owner"] == succ and same_m
+              and same_t and nxt["admins"] == sorted(set(h["admins"] + [succ])) and nxt["order"] == h["order"]
+              and all(r in h["members"] and r != owner for r in v["voters"]) and len(set(v["voters"])) >= need
+              and v["at_ms"] <= hlc and hlc - v["at_ms"] <= VOTE_AGE)
+        if not ok:
+            return None
+        return dict(nxt, succession={"prev_owner": owner, "at_ms": hlc}), "succession"
+    sc = h["succession"]
+    if sc and s == sc["prev_owner"] and ev.get("owner") == s:
+        ok = (same_m and same_t and nxt["admins"] == sorted(set(h["admins"] + [s])) and nxt["order"] == h["order"]
+              and nxt["owner"] == s)
+        return (tidy(dict(nxt, succession=None)), "claim_back") if ok else None
+    if s == owner:
+        hands = nxt["owner"] != owner
+        if hands and (ev.get("owner") is None or sc):
+            return None
+        if not hands and owner not in nxt["admins"]:
+            return None
+        if sc and sc["prev_owner"] not in nxt["admins"]:
+            return None
+        return changed(nxt)
+    if s in h["admins"]:
+        keeps = all(a == s or (a in nxt["admins"] and a in nxt["members"]) for a in h["admins"])
+        if nxt["owner"] == owner and keeps and s in nxt["members"]:
+            return changed(nxt)
+        return None
+    if nxt == h:
         return h, "rekey"
     return None
 
@@ -515,7 +587,8 @@ def rules(h, ev):
 def judge(held, ev):
     """§4.8.7 and §4.8.7.2: "refuse", "key_only", "lost" or {"accept": {state, kind, replaces}}."""
     if held is None:
-        st = tidy({"members": ev["members"], "admins": ev.get("admins") or [], "title": ev["title"], "displaced": []})
+        st = tidy({"members": ev["members"], "order": ev.get("order") or [], "admins": ev.get("admins") or [],
+                   "owner": ev.get("owner"), "title": ev["title"], "succession": None})
         return {"accept": {"state": st, "kind": "change", "replaces": False}}
     if ev["epoch"] < held["epoch"]:
         return "key_only"
@@ -539,68 +612,92 @@ def judge(held, ev):
 
 
 def group_admin_vectors():
-    A, B, C, X = "a1" * 32, "b2" * 32, "c3" * 32, "e9" * 32
-    abc = [A, B, C]
-    def st(admins, members=abc, displaced=(), title="Trip"):
-        return {"members": members, "admins": admins, "title": title, "displaced": list(displaced)}
-    def held(admins, epoch=3, by=None, before=None, members=abc, displaced=(), title="Trip"):
-        return {"epoch": epoch, "state": st(admins, members, displaced, title), "by": by, "before": before}
-    def ev(sender, members=abc, title="", admins=None, epoch=4):
-        return {"sender": sender, "epoch": epoch, "members": members, "title": title, "admins": admins}
+    A, B, C, D, X = "a1" * 32, "b2" * 32, "c3" * 32, "d4" * 32, "e9" * 32
+    T = 1_800_000_000_000
+    abcd = [A, B, C, D]
+    def st(admins, owner=None, order=abcd, title="Trip", succession=None):
+        return tidy({"members": order, "order": order, "admins": admins, "owner": owner, "title": title,
+                     "succession": succession})
+    def held(admins, owner=None, epoch=3, by=None, before=None, order=abcd, title="Trip", succession=None):
+        return {"epoch": epoch, "state": st(admins, owner, order, title, succession), "by": by, "before": before}
+    def ev(sender, members=abcd, title="", admins=None, owner=None, votes=None, epoch=4, hlc=T, order=None):
+        e = {"sender": sender, "epoch": epoch, "hlc_ms": hlc, "members": members, "title": title, "admins": admins}
+        for k, v in (("owner", owner), ("votes", votes), ("order", order)):
+            if v is not None:
+                e[k] = v
+        return e
+    vote = lambda voters, owner=A, succ=B, at=T - 1000: {"owner": owner, "successor": succ, "at_ms": at, "voters": voters}
+    took = {"prev_owner": A, "at_ms": T}
     cases = [
-        ("init with alice as admin", None, ev(A, title="Trip", admins=[A], epoch=1)),
-        ("alice (admin) renames", held([A]), ev(A, title="Beach")),
-        ("bob (member) renames", held([A]), ev(B, title="Beach")),
-        ("bob rekeys with the same state", held([A]), ev(B)),
-        ("bob leaves", held([A]), ev(B, members=[A, C])),
-        ("bob takes chan out", held([A]), ev(B, members=[A, B])),
-        ("alice takes chan out and makes bob admin", held([A]), ev(A, members=[A, B], admins=[A, B])),
+        ("init with alice as admin and owner", None, ev(A, title="Trip", admins=[A], owner=A, epoch=1)),
+        ("no owner named: the earliest admin", held([C, B], order=[D, C, B, A]), ev(A)),
+        ("bob (admin) renames", held([A, B], A), ev(B, title="Beach")),
+        ("chan (member) renames", held([A, B], A), ev(C, title="Beach")),
+        ("chan rekeys with the same state", held([A, B], A), ev(C)),
+        ("chan leaves", held([A, B], A), ev(C, members=[A, B, D])),
+        ("bob (admin) takes chan out", held([A, B], A), ev(B, members=[A, B, D])),
+        ("bob (admin) makes dara admin", held([A, B], A), ev(B, admins=[A, B, D])),
+        ("bob (admin) steps down", held([A, B], A), ev(B, admins=[A])),
+        ("bob (admin) removes alice (owner) as admin", held([A, B], A), ev(B, admins=[B])),
+        ("bob (admin) takes alice out", held([A, B], A), ev(B, members=[B, C, D])),
+        ("bob (admin) names himself owner", held([A, B], A), ev(B, owner=B)),
+        ("alice (owner) removes bob as admin", held([A, B], A), ev(A, admins=[A])),
+        ("alice (owner) takes bob out", held([A, B], A), ev(A, members=[A, C, D])),
+        ("alice (owner) steps down without handing over", held([A, B], A), ev(A, admins=[B])),
+        ("alice (owner) hands ownership to bob", held([A, B], A), ev(A, owner=B)),
+        ("alice (owner) hands ownership to chan, not an admin", held([A, B], A), ev(A, owner=C)),
+        ("alice (owner) leaves: bob is owner", held([A, B], A), ev(A, members=[B, C, D])),
+        ("alice (last admin) leaves from an older app: bob is admin and owner", held([A], A), ev(A, members=[B, C, D])),
+        ("alice (last admin) leaves naming dara", held([A], A), ev(A, members=[B, C, D], admins=[D], owner=D)),
+        ("the last member leaves", held([A], A, order=[A]), ev(A, members=[])),
         ("a claim in an unmanaged group", held([]), ev(B, admins=[B])),
         ("an older app changes an unmanaged group", held([]), ev(C, members=[A, B], title="X")),
-        ("a claim below the newest epoch held", held([A], epoch=5), ev(B, admins=[B], epoch=4)),
-        ("the only admin leaves from an app without admins_hex", held([A]), ev(A, members=[B, C])),
-        ("admins_hex names a root that isn't a member", held([A]), ev(A, admins=[A, X])),
-        ("alice demotes bob", held([A, B]), ev(A, admins=[A])),
-        ("bob steps down", held([A, B]), ev(B, admins=[A])),
-        ("alice takes bob (an admin) out", held([A, B]), ev(A, members=[A, C])),
-        ("no admin left", held([A, B]), ev(A, admins=[])),
-        ("chan (member) demotes alice", held([A, B]), ev(C, admins=[B])),
-        ("chan takes over", held([A]), ev(C, admins=[C])),
-        ("chan (admin by takeover) takes alice (displaced) out", held([C], displaced=[A]), ev(C, members=[B, C])),
-        ("alice (displaced) takes it back", held([C], displaced=[A]), ev(A, admins=[A])),
-        ("alice (displaced) leaves", held([C], displaced=[A]), ev(A, members=[B, C])),
-        ("bob's claim held, alice's (lower) arrives", held([B], epoch=4, by=B, before=st([])), ev(A, admins=[A])),
-        ("alice's claim held, bob's arrives", held([A], epoch=4, by=A, before=st([])), ev(B, admins=[B])),
-        ("bob demoted alice, alice's demote of bob (lower) arrives",
-         held([B], epoch=4, by=B, before=st([A, B])), ev(A, admins=[A])),
-        ("alice demoted bob, bob's demote of alice arrives",
-         held([A], epoch=4, by=A, before=st([A, B])), ev(B, admins=[B])),
-        ("alice's plain rekey held, chan's rename arrives (a change wins)",
-         held([C], epoch=4, by=A, before=st([C])), ev(C, title="Beach")),
-        ("chan's rename held, alice's plain rekey arrives",
-         held([C], epoch=4, by=C, before=st([C]), title="Beach"), ev(A)),
-        ("two plain rekeys: bob's held, alice's (lower) arrives",
-         held([C], epoch=4, by=B, before=st([C])), ev(A)),
-        ("same epoch, refused against the state before", held([C], epoch=4, by=C, before=st([C]), title="Beach"),
-         ev(B, title="X")),
-        ("same epoch, the state before not known", held([C], epoch=4, by=C), ev(A, title="X")),
+        ("a claim below the newest epoch held", held([A], A, epoch=5), ev(B, admins=[B], epoch=4)),
+        ("admins_hex names a root that isn't a member", held([A], A), ev(A, admins=[A, X])),
+        ("a new member joins last", held([A], A, order=[C, A, B, D]), ev(A, members=abcd + [X])),
+        ("an order that moves members", held([A], A), ev(A, order=[B, A, C, D])),
+        ("bob replaced alice with 2 of 3 votes", held([A, B], A), ev(B, owner=B, votes=vote([B, C]))),
+        ("bob with 1 vote", held([A, B], A), ev(B, owner=B, votes=vote([B]))),
+        ("bob with alice's own vote", held([A, B], A), ev(B, owner=B, votes=vote([A, B]))),
+        ("chan, not the successor, with votes", held([A, B], A), ev(C, owner=C, votes=vote([B, C, D], succ=C))),
+        ("votes older than 14 days", held([A, B], A), ev(B, owner=B, votes=vote([B, C], at=T - VOTE_AGE - 1))),
+        ("bob (owner by vote) hands ownership to dara", held([A, B], B, succession=took), ev(B, admins=[A, B, D], owner=D, epoch=4, hlc=T + 1)),
+        ("bob (owner by vote) removes alice as admin", held([A, B], B, succession=took), ev(B, admins=[B], hlc=T + 1)),
+        ("alice claims the group back", held([A, B], B, succession=took), ev(A, owner=A, hlc=T + 10 * 86_400_000)),
+        ("alice claims back after 6 months", held([A, B], B, succession=took), ev(A, owner=A, hlc=T + WINDOW)),
+        ("bob hands on after 6 months", held([A, B], B, succession=took), ev(B, admins=[A, B, D], owner=D, hlc=T + WINDOW)),
+        ("alice removed bob as admin; bob's rename (higher) arrives",
+         held([A], A, epoch=4, by=A, before=st([A, B], A)), ev(B, title="Beach")),
+        ("bob's rename held; alice's removal of bob (lower) arrives",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(A, admins=[A])),
+        ("chan's plain rekey held, bob's rename arrives (a change wins)",
+         held([A, B], A, epoch=4, by=C, before=st([A, B], A)), ev(B, title="Beach")),
+        ("bob's rename held, chan's plain rekey arrives",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(C)),
+        ("two plain rekeys: chan's held, bob's (lower) arrives",
+         held([A, B], A, epoch=4, by=C, before=st([A, B], A)), ev(B)),
+        ("same epoch, refused against the state before",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(C, title="X")),
+        ("same epoch, the state before not known", held([A, B], A, epoch=4, by=B), ev(C, title="X")),
     ]
     out = [{"case": n, "held": h, "event": e, "expect": judge(h, e)} for n, h, e in cases]
     inv_id = "5e" * 32
     guid = "61" * 32
     compact = lambda o: json.dumps(o, separators=(",", ":"), ensure_ascii=False)
     return {
-        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), e9 x 32 (not a member); title Trip; 'held' is the newest epoch a receiver holds with its state, 'by' (the sender of the event held for that epoch) and 'before' (the state before it); 'expect' is refuse, key_only, lost, or the state from then on, the row that took it and whether it replaces the event held for that epoch",
+        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), d4 x 32 (dara), e9 x 32 (not a member), joined in that order unless 'order' says otherwise; title Trip; 'held' is the newest epoch a receiver holds with its state (members, order, admins, owner, title, succession), 'by' (the sender of the event held for that epoch) and 'before' (the state before it); 'votes' stands for votes already checked one by one (owner, successor, at_ms, voters); 'expect' is refuse, key_only, lost, or the state from then on, the row that took it and whether it replaces the event held for that epoch",
         "judge": out,
         "group_event_with_admins": compact({"text": "", "group_event": {"action": "rotate_key", "group_uid_hex": guid,
-            "title": "", "epoch": 4, "group_key_hex": "62" * 32, "member_root_pubs_hex": abc, "admins_hex": [A, B]},
-            "sender_name": "Alice"}),
+            "title": "", "epoch": 4, "group_key_hex": "62" * 32, "member_root_pubs_hex": abcd[:3], "admins_hex": [A, B],
+            "owner_hex": A, "order_hex": [C, A, B]}, "sender_name": "Alice"}),
         "group_invite": compact({"p2p_only": True, "group_invite": {"v": 1, "invite_id": inv_id, "group_uid_hex": guid,
-            "title": "Trip", "epoch": 3, "members_hex": abc, "admins_hex": [A]}}),
+            "title": "Trip", "epoch": 3, "members_hex": abcd[:3], "admins_hex": [A]}}),
         "group_invite_reply": compact({"p2p_only": True, "group_invite_reply": {"v": 1, "invite_id": inv_id,
             "group_uid_hex": guid, "accept": True}}),
         "group_removed": compact({"group_removed": {"v": 1, "group_uid_hex": guid, "epoch": 5, "left": False}}),
         "device_caps": compact({"p2p_only": True, "device_caps": {"v": 1, "caps": ["group_admin", "group_admin_v2"]}}),
+        "group_succession_ask": compact({"p2p_only": True, "group_succession_ask": {"v": 1, "group_uid_hex": guid,
+            "owner_hex": A, "successor_hex": B, "at_ms": T}}),
         "heal_delay_ms": [{"rank": r, "place": p, "ms": r * 120_000 + p * 60_000} for r, p in [(0, 0), (0, 1), (1, 0), (2, 3)]],
     }
 

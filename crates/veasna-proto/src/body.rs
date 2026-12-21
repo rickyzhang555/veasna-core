@@ -316,6 +316,13 @@ pub struct Body {
     /// What the sending device's app supports (§4.8.10). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub device_caps: Option<crate::group_admin::DeviceCaps>,
+    /// The successor asks the members to replace an owner who is gone (§4.8.7.1). Alone in a
+    /// group note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_succession_ask: Option<crate::group_admin::GroupSuccessionAsk>,
+    /// A member's signed vote for the successor (§4.8.7.1). Alone in a group note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_succession_vote: Option<crate::group_admin::GroupSuccessionVote>,
     /// Relay admin invites for the account's other devices (§9.7.1). Own notes only.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub relay_admin_share: Option<Vec<crate::relay_admin::AdminShare>>,

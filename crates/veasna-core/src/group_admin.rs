@@ -5,11 +5,13 @@
 //! capabilities of each device) and sends the notes.
 //!
 //! Loop safety (CODING-GUIDELINES): nothing here is sent because a note arrived, except one
-//! healing rekey per refused epoch per device and the answer to an invite, which closes it.
+//! healing rekey per refused epoch per device, the answer to an invite, which closes it, and one
+//! succession vote per ask (§4.8.7.1); asks go at most once per group a day, and only from the
+//! successor while the owner is gone.
 //! Capability notes go at most once per group per epoch and per 24 hours, once per contact per
 //! change, and to the own mailbox every 6 hours.
 
-use crate::groups::{Group, Row, members_json, parse_members};
+use crate::groups::{Group, Proposal, Row, members_json, parse_members};
 use crate::{Core, Error, Event, Result, key32};
 use rand_core::{OsRng, RngCore};
 use rusqlite::{OptionalExtension, params};
@@ -18,8 +20,9 @@ use veasna_proto::body::Body;
 use veasna_proto::envelope::{Kind, Opened};
 use veasna_proto::group::{EpochKey, MAX_MEMBERS};
 use veasna_proto::group_admin::{
-    CAP_GROUP_ADMIN, CAP_GROUP_ADMIN_V2, DeviceCaps, GroupInvite, GroupInviteReply, GroupRemoved,
-    HEALS_PER_DAY, INVITE_TTL_MS, REMOVED_TTL_MS, SILENT_MS, heal_delay_ms,
+    ASK_EVERY_MS, CAP_GROUP_ADMIN, CAP_GROUP_ADMIN_V2, DeviceCaps, GroupInvite, GroupInviteReply,
+    GroupRemoved, GroupSuccessionAsk, GroupSuccessionVote, HEALS_PER_DAY, INVITE_TTL_MS, Kind as AdminKind,
+    REMOVED_TTL_MS, SILENT_MS, State, VOTE_MAX_AGE_MS, Vote, heal_delay_ms,
 };
 use veasna_proto::identity::{DeviceCert, PublicKey};
 
@@ -88,7 +91,7 @@ impl Core {
     /// Makes members admins too (§4.8.7). Only an admin can.
     pub fn make_group_admins(&mut self, uid: &[u8; 32], add: &[PublicKey], now_ms: i64) -> Result<Group> {
         let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
-        if !g.state().in_charge(&self.root()) {
+        if !g.state().admins.contains(&self.root()) {
             return Err(Error::Invalid("only an admin can change this group"));
         }
         if add.iter().any(|a| !g.members.contains(a)) {
@@ -97,67 +100,318 @@ impl Core {
         self.rotate_group(uid, None, None, Some(add), now_ms)
     }
 
-    /// Takes the admin right from `who` (§4.8.7): an admin demotes another admin, or steps down
-    /// when `who` is this account. They stay in the group. One admin must be left.
+    /// Takes the admin right from `who` (§4.8.7): the owner removes an admin, or an admin who isn't
+    /// the owner steps down when `who` is this account. They stay in the group.
     pub fn remove_group_admin(&mut self, uid: &[u8; 32], who: &PublicKey, now_ms: i64) -> Result<Group> {
+        let me = self.root();
         let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
-        let st = g.state();
-        if !st.in_charge(&self.root()) {
-            return Err(Error::Invalid("only an admin can change this group"));
-        }
+        let st = g.state().at(now_ms);
         if !st.admins.contains(who) {
             return Err(Error::Invalid("they are not an admin"));
         }
-        let admins: Vec<PublicKey> = st.admins.iter().filter(|a| *a != who).copied().collect();
-        if admins.is_empty() {
-            return Err(Error::Invalid("the last admin can't be removed; make someone else admin first"));
+        if st.owner == Some(*who) {
+            return Err(Error::Invalid("the owner can't step down: make another admin the owner first"));
         }
+        if *who != me && st.owner != Some(me) {
+            return Err(Error::Invalid("only the owner can remove an admin"));
+        }
+        let admins: Vec<PublicKey> = st.admins.iter().filter(|a| *a != who).copied().collect();
         self.send_change(uid, &g, st.members.clone(), &st.title, Some(admins), now_ms)?;
         self.group(uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
-    /// Takes over a managed group whose admins have all been silent for 30 days (§4.8.7.1): this
-    /// account becomes its admin, and the admins it replaces may take it back when they return.
-    pub fn take_over_group(&mut self, uid: &[u8; 32], now_ms: i64) -> Result<Group> {
-        let me = self.root();
-        let g =
-            self.group_row(uid)?.filter(|g| !g.left && g.members.contains(&me)).ok_or(Error::NotAContact)?;
-        let st = g.state();
-        if !st.managed() {
-            return Err(Error::Invalid("this group has no admin: claim it instead"));
-        }
-        if st.in_charge(&me) {
-            return Err(Error::Invalid("you are already in charge of this group"));
-        }
-        if !self.admins_silent(&st, now_ms)? {
-            return Err(Error::Invalid("an admin was heard from in the last 30 days"));
-        }
-        self.send_change(uid, &g, st.members.clone(), &st.title, Some(vec![me]), now_ms)?;
-        self.group(uid)?.ok_or(Error::Invalid("group not stored"))
-    }
-
-    /// Takes a group back after a takeover (§4.8.7.1): this displaced admin puts the displaced
-    /// admins back as the group's admins, which ends the takeover.
-    pub fn take_back_group(&mut self, uid: &[u8; 32], now_ms: i64) -> Result<Group> {
+    /// Hands ownership to `who` (§4.8.7): only the owner can, and `who` becomes an admin too if
+    /// they aren't one. This account stays an admin. Not for 6 months after the members made this
+    /// account owner (§4.8.7.1).
+    pub fn make_group_owner(&mut self, uid: &[u8; 32], who: &PublicKey, now_ms: i64) -> Result<Group> {
         let me = self.root();
         let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
-        let st = g.state();
-        if !st.displaced.contains(&me) {
-            return Err(Error::Invalid("nobody took this group over from you"));
+        let st = g.state().at(now_ms);
+        if st.owner != Some(me) {
+            return Err(Error::Invalid("only the owner can hand ownership on"));
         }
-        let admins = st.displaced.clone();
-        self.send_change(uid, &g, st.members.clone(), &st.title, Some(admins), now_ms)?;
+        if !st.members.contains(who) || *who == me {
+            return Err(Error::Invalid("only another member can be the owner"));
+        }
+        if st.succession.is_some() {
+            return Err(Error::Invalid("for 6 months after the members made you owner you can't hand it on"));
+        }
+        let mut admins = st.admins.clone();
+        admins.push(*who);
+        let p = Proposal {
+            members: st.members.clone(),
+            title: &st.title,
+            admins: Some(admins),
+            owner: Some(*who),
+            votes: &[],
+        };
+        self.send_proposal(uid, &g, p, 0, now_ms)?;
         self.group(uid)?.ok_or(Error::Invalid("group not stored"))
     }
 
-    /// No current admin has been heard from in [`SILENT_MS`] (§4.8.7.1).
-    pub(crate) fn admins_silent(&self, st: &veasna_proto::group_admin::State, now_ms: i64) -> Result<bool> {
-        for a in &st.admins {
-            if now_ms - self.heard_ms(a)? < SILENT_MS {
-                return Ok(false);
+    /// Claims the group back after the members replaced this account as owner, within 6 months
+    /// (§4.8.7.1). The owner they made stays an admin.
+    pub fn claim_group_back(&mut self, uid: &[u8; 32], now_ms: i64) -> Result<Group> {
+        let me = self.root();
+        let g = self.group_row(uid)?.filter(|g| !g.left).ok_or(Error::NotAContact)?;
+        let st = g.state().at(now_ms);
+        if st.succession.is_none_or(|s| s.prev_owner != me) {
+            return Err(Error::Invalid("this group can't be claimed back"));
+        }
+        let mut admins = st.admins.clone();
+        admins.push(me);
+        let p = Proposal {
+            members: st.members.clone(),
+            title: &st.title,
+            admins: Some(admins),
+            owner: Some(me),
+            votes: &[],
+        };
+        self.send_proposal(uid, &g, p, 0, now_ms)?;
+        self.group(uid)?.ok_or(Error::Invalid("group not stored"))
+    }
+
+    /// The owner hasn't been heard from in [`SILENT_MS`] (§4.8.7.1).
+    pub(crate) fn owner_gone(&self, st: &State, now_ms: i64) -> Result<bool> {
+        match st.owner {
+            Some(o) if o != self.root() => Ok(now_ms - self.heard_ms(&o)? >= SILENT_MS),
+            _ => Ok(false),
+        }
+    }
+
+    /// The line a group shows after the members replaced its owner, or the owner claimed it back
+    /// (§4.8.7.1).
+    pub(crate) fn ownership_line(
+        &self,
+        uid: &[u8; 32],
+        kind: AdminKind,
+        before: Option<&State>,
+        after: &State,
+    ) -> Result<()> {
+        let line = match kind {
+            AdminKind::Succession => {
+                let (Some(old), Some(new)) = (before.and_then(|b| b.owner), after.owner) else {
+                    return Ok(());
+                };
+                format!(
+                    "{} hasn't been seen for 30 days. The members agreed to make {} the owner.",
+                    self.display_name_of(&old)?,
+                    self.display_name_of(&new)?
+                )
+            }
+            AdminKind::ClaimBack => {
+                let Some(o) = after.owner else { return Ok(()) };
+                format!("{} claimed the group back.", self.display_name_of(&o)?)
+            }
+            _ => return Ok(()),
+        };
+        self.store.db.execute("UPDATE groups SET notice = ?2 WHERE uid = ?1", params![&uid[..], line])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Succession (§4.8.7.1)
+
+    /// The successor's side, on a timer: once the owner is gone, ask the members (at most once per
+    /// group a day), and once enough votes for one ask are in, send the event that makes this
+    /// account owner. Votes are kept 14 days.
+    fn run_succession(&mut self, now_ms: i64) -> Result<usize> {
+        self.store.db.execute(
+            "DELETE FROM group_votes WHERE at_ms < ?1 OR stored_ms < ?1",
+            params![now_ms - VOTE_MAX_AGE_MS],
+        )?;
+        let me = self.root();
+        let uids: Vec<Vec<u8>> = {
+            let mut q = self.store.db.prepare("SELECT uid FROM groups WHERE left = 0")?;
+            q.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect()
+        };
+        let mut n = 0;
+        for uid in uids {
+            let uid = key32(&uid)?;
+            let Some(g) = self.group_row(&uid)?.filter(|g| !g.left && g.members.contains(&me)) else {
+                continue;
+            };
+            let st = g.state().at(now_ms);
+            if st.successor() != Some(me) || !self.owner_gone(&st, now_ms)? {
+                self.store.db.execute("DELETE FROM group_asks WHERE uid = ?1", params![&uid[..]])?;
+                continue;
+            }
+            let owner = st.owner.ok_or(Error::Invalid("no owner"))?;
+            if let Some(votes) = self.enough_votes(&uid, &st, &owner)? {
+                let mut admins = st.admins.clone();
+                admins.push(me);
+                let p = Proposal {
+                    members: st.members.clone(),
+                    title: &st.title,
+                    admins: Some(admins),
+                    owner: Some(me),
+                    votes: &votes,
+                };
+                match self.send_proposal(&uid, &g, p, 0, now_ms) {
+                    Ok(()) => n += 1,
+                    Err(e) => tracing::info!("group {}: succession not sent: {e}", hex::encode(&uid[..4])),
+                }
+                continue;
+            }
+            let asked: Option<i64> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT at_ms FROM group_asks WHERE uid = ?1 AND owner = ?2",
+                    params![&uid[..], &owner[..]],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if asked.is_some_and(|at| now_ms - at < ASK_EVERY_MS && now_ms >= at) {
+                continue;
+            }
+            // Our own vote first, then the ask.
+            let vote = Vote::sign(self.device_keys(), self.cert(), &uid, &owner, &me, now_ms);
+            self.keep_vote(&uid, &vote, &owner, &me, now_ms)?;
+            let ask = GroupSuccessionAsk {
+                v: 1,
+                group_uid_hex: hex::encode(uid),
+                owner_hex: hex::encode(owner),
+                successor_hex: hex::encode(me),
+                at_ms: now_ms,
+            };
+            self.send_group(
+                &uid,
+                Kind::Edit,
+                &Body::note(|b| b.group_succession_ask = Some(ask)),
+                false,
+                now_ms,
+            )?;
+            self.store.db.execute(
+                "INSERT INTO group_asks (uid, owner, at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(uid) DO UPDATE SET owner = ?2, at_ms = ?3",
+                params![&uid[..], &owner[..], now_ms],
+            )?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// The votes for one ask that are enough to replace `owner` with this account, if any: from
+    /// distinct members other than the owner, all with one `at_ms` (§4.8.7.1).
+    fn enough_votes(&self, uid: &[u8; 32], st: &State, owner: &PublicKey) -> Result<Option<Vec<Vote>>> {
+        let me = self.root();
+        let rows: Vec<(i64, Vec<u8>, String)> = {
+            let mut q = self.store.db.prepare(
+                "SELECT at_ms, root, json FROM group_votes WHERE uid = ?1 AND owner = ?2 AND successor = ?3
+                 ORDER BY at_ms DESC",
+            )?;
+            q.query_map(params![&uid[..], &owner[..], &me[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        let need = st.votes_needed();
+        let mut ats: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        ats.dedup();
+        for at in ats {
+            let votes: Vec<Vote> = rows
+                .iter()
+                .filter(|r| r.0 == at)
+                .filter(|r| key32(&r.1).is_ok_and(|k| st.members.contains(&k) && k != *owner))
+                .filter_map(|r| serde_json::from_str(&r.2).ok())
+                .collect();
+            if votes.len() >= need.max(1) {
+                return Ok(Some(votes));
             }
         }
-        Ok(!st.admins.is_empty())
+        Ok(None)
+    }
+
+    fn keep_vote(
+        &self,
+        uid: &[u8; 32],
+        v: &Vote,
+        owner: &PublicKey,
+        successor: &PublicKey,
+        now_ms: i64,
+    ) -> Result<()> {
+        let root = v.check(uid).map_err(|_| Error::Invalid("vote"))?;
+        self.store.db.execute(
+            "INSERT OR IGNORE INTO group_votes (uid, at_ms, root, owner, successor, json, stored_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &uid[..],
+                v.at_ms,
+                &root[..],
+                &owner[..],
+                &successor[..],
+                serde_json::to_string(v).unwrap_or_default(),
+                now_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A `group_succession_ask` or `group_succession_vote` note in a group (§4.8.7.1). A member
+    /// answers an ask by itself, once per ask, only when it names the owner held and the successor
+    /// computed and this device too counts the owner as gone. The successor keeps votes.
+    pub(crate) fn take_succession_note(
+        &mut self,
+        uid: &[u8; 32],
+        sender: &PublicKey,
+        body: &Body,
+        now_ms: i64,
+    ) -> Result<()> {
+        let me = self.root();
+        let Some(g) = self.group_row(uid)?.filter(|g| !g.left && g.members.contains(&me)) else {
+            return Ok(());
+        };
+        let st = g.state().at(now_ms);
+        let (Some(owner), Some(successor)) = (st.owner, st.successor()) else { return Ok(()) };
+        let uid_hex = hex::encode(uid);
+        if let Some(ask) = &body.group_succession_ask {
+            let fits = ask.group_uid_hex == uid_hex
+                && ask.owner_hex == hex::encode(owner)
+                && ask.successor_hex == hex::encode(successor)
+                && *sender == successor
+                && me != owner
+                && ask.at_ms <= now_ms + DAY_MS
+                && now_ms - ask.at_ms < VOTE_MAX_AGE_MS;
+            if !fits || !self.owner_gone(&st, now_ms)? {
+                return Ok(());
+            }
+            let voted: bool = self.store.db.query_row(
+                "SELECT count(*) > 0 FROM group_votes WHERE uid = ?1 AND at_ms = ?2 AND root = ?3",
+                params![&uid[..], ask.at_ms, &me[..]],
+                |r| r.get(0),
+            )?;
+            if voted {
+                return Ok(());
+            }
+            let vote = Vote::sign(self.device_keys(), self.cert(), uid, &owner, &successor, ask.at_ms);
+            self.keep_vote(uid, &vote, &owner, &successor, now_ms)?;
+            let note = GroupSuccessionVote { v: 1, group_uid_hex: uid_hex, vote };
+            self.send_group(
+                uid,
+                Kind::Edit,
+                &Body::note(|b| b.group_succession_vote = Some(note)),
+                false,
+                now_ms,
+            )?;
+            return Ok(());
+        }
+        if let Some(v) = &body.group_succession_vote {
+            // Only the successor needs votes, and only for the owner held.
+            if successor != me
+                || v.group_uid_hex != uid_hex
+                || v.vote.owner_hex != hex::encode(owner)
+                || v.vote.successor_hex != hex::encode(me)
+                || now_ms - v.vote.at_ms >= VOTE_MAX_AGE_MS
+            {
+                return Ok(());
+            }
+            let Ok(root) = v.vote.check(uid) else { return Ok(()) };
+            if root != *sender || !st.members.contains(&root) || root == owner {
+                return Ok(());
+            }
+            self.keep_vote(uid, &v.vote, &owner, &me, now_ms)?;
+        }
+        Ok(())
     }
 
     /// Remembers that `root` signed an envelope at `hlc_ms` (its clock, at most ours).
@@ -770,7 +1024,8 @@ impl Core {
         let a = self.run_heals(now_ms)?;
         let b = self.resend_invites(now_ms)?;
         let c = self.send_caps(now_ms)?;
-        Ok(a + b + c)
+        let d = self.run_succession(now_ms)?;
+        Ok(a + b + c + d)
     }
 }
 
@@ -891,8 +1146,10 @@ mod tests {
         // The same answer again changes nothing.
         assert!(d.answer_group_invite(&uid, true, t + 15).is_err());
 
-        // The last admin can't leave; once Bob is admin too, Alice can.
-        assert!(a.leave_group(&uid, t + 20).is_err());
+        // Dara joined last.
+        let joined: Vec<(String, u32)> = ag.members.iter().map(|m| (m.root_hex.clone(), m.joined)).collect();
+        assert!(joined.contains(&(hex::encode(d.root()), 3)) && joined.contains(&(hex::encode(a.root()), 0)));
+        // Alice, the owner, makes Bob admin and leaves: Bob, the successor, is the owner.
         a.make_group_admins(&uid, &[b.root()], t + 21).expect("admin");
         settle(&mut [&mut a, &mut b, &mut c, &mut d], t + 22);
         assert!(b.group(&uid).expect("g").expect("g").i_admin);
@@ -900,6 +1157,7 @@ mod tests {
         settle(&mut [&mut a, &mut b, &mut c, &mut d], t + 24);
         let bg = b.group(&uid).expect("g").expect("g");
         assert_eq!(bg.admins, vec![hex::encode(b.root())]);
+        assert!(bg.i_owner);
         assert_eq!(bg.members.len(), 3);
         assert!(!a.is_group(&uid).expect("a"));
         // Bob, now the admin, takes Chan out: Chan is told.
@@ -989,47 +1247,79 @@ mod tests {
     }
 
     #[test]
-    fn demote_step_down_and_the_last_admin() {
+    fn only_the_owner_removes_admins() {
         let t = T0 + 100;
         let (mut a, mut b, mut c, uid) = three(t);
         assert!(view(&a, &uid, t + 3).all_support_admin_v2);
-        // The last admin can't be removed or step down.
+        assert!(view(&a, &uid, t + 3).i_owner);
+        // The owner can't step down.
         assert!(a.remove_group_admin(&uid, &a.root(), t + 3).is_err());
-        a.make_group_admins(&uid, &[b.root()], t + 4).expect("bob admin");
+        a.make_group_admins(&uid, &[b.root(), c.root()], t + 4).expect("admins");
         settle(&mut [&mut a, &mut b, &mut c], t + 5);
-        // Bob demotes Alice: she stays a member.
-        b.remove_group_admin(&uid, &a.root(), t + 6).expect("demote");
+        // Admins can't remove each other, nor the owner.
+        assert!(b.remove_group_admin(&uid, &a.root(), t + 6).is_err());
+        assert!(b.remove_group_admin(&uid, &c.root(), t + 6).is_err());
+        assert!(b.update_group(&uid, None, Some(&[b.root(), c.root()]), t + 6).is_err());
+        // The owner removes Bob as admin: he stays a member.
+        a.remove_group_admin(&uid, &b.root(), t + 6).expect("remove admin");
         settle(&mut [&mut a, &mut b, &mut c], t + 7);
+        let mut want = vec![hex::encode(a.root()), hex::encode(c.root())];
+        want.sort();
         for x in [&a, &b, &c] {
             let g = view(x, &uid, t + 8);
-            assert_eq!((g.admins.clone(), g.members.len()), (vec![hex::encode(b.root())], 3));
+            assert_eq!((g.admins.clone(), g.members.len()), (want.clone(), 3));
         }
-        // Chan (a member) can't demote; Bob can't remove the last admin, himself.
-        assert!(c.remove_group_admin(&uid, &b.root(), t + 9).is_err());
-        assert!(b.remove_group_admin(&uid, &b.root(), t + 9).is_err());
-        // Bob makes Chan admin and steps down.
-        b.make_group_admins(&uid, &[c.root()], t + 10).expect("chan admin");
-        settle(&mut [&mut a, &mut b, &mut c], t + 11);
-        b.remove_group_admin(&uid, &b.root(), t + 12).expect("step down");
+        // Chan steps down himself.
+        c.remove_group_admin(&uid, &c.root(), t + 9).expect("step down");
+        settle(&mut [&mut a, &mut b, &mut c], t + 10);
+        assert_eq!(view(&b, &uid, t + 11).admins, vec![hex::encode(a.root())]);
+        // Alice hands ownership to Bob, who wasn't an admin: he is both now, she stays admin.
+        assert!(b.make_group_owner(&uid, &c.root(), t + 12).is_err());
+        a.make_group_owner(&uid, &b.root(), t + 12).expect("hand over");
         settle(&mut [&mut a, &mut b, &mut c], t + 13);
         for x in [&a, &b, &c] {
-            assert_eq!(view(x, &uid, t + 14).admins, vec![hex::encode(c.root())]);
+            let g = view(x, &uid, t + 14);
+            assert_eq!(g.owner_hex, hex::encode(b.root()));
+            assert_eq!(g.admins.len(), 2);
         }
+        // Now Bob removes Alice as admin.
+        b.remove_group_admin(&uid, &a.root(), t + 15).expect("bob removes alice");
+        settle(&mut [&mut a, &mut b, &mut c], t + 16);
+        assert_eq!(view(&c, &uid, t + 17).admins, vec![hex::encode(b.root())]);
     }
 
-    /// Alice and Bob, both admins, demote each other at the same moment. Whatever order the events
-    /// arrive in, every device ends with the same admin (the lower root), on one key, and the
+    #[test]
+    fn the_last_admin_leaving_passes_the_group_on() {
+        let t = T0 + 100;
+        let (mut a, mut b, mut c, uid) = three(t);
+        a.leave_group(&uid, t + 3).expect("leave");
+        settle(&mut [&mut a, &mut b, &mut c], t + 4);
+        // The earliest member left: Bob and Chan joined together, so the lower root.
+        let next = b.root().min(c.root());
+        for x in [&b, &c] {
+            let g = view(x, &uid, t + 5);
+            assert_eq!((g.owner_hex.clone(), g.admins.clone()), (hex::encode(next), vec![hex::encode(next)]));
+        }
+        // And again, down to one member.
+        let (first, rest) = if next == b.root() { (&mut b, &mut c) } else { (&mut c, &mut b) };
+        first.leave_group(&uid, t + 6).expect("leave");
+        settle(&mut [&mut *first, &mut *rest], t + 7);
+        let g = view(rest, &uid, t + 8);
+        assert_eq!((g.members.len(), g.owner_hex.clone()), (1, hex::encode(rest.root())));
+    }
+
+    /// Alice (owner) removes Bob as admin while Bob renames the group. Whatever order the events
+    /// arrive in, every device ends with the same state (the lower root's), on one key, and the
     /// healing stops.
     #[test]
-    fn crossing_demotes_settle_in_both_orders() {
+    fn crossing_changes_settle_in_both_orders() {
         for a_first in [true, false] {
             let t = T0 + 100;
             let (mut a, mut b, mut c, uid) = three(t);
             a.make_group_admins(&uid, &[b.root()], t + 3).expect("bob admin");
             settle(&mut [&mut a, &mut b, &mut c], t + 4);
-            a.remove_group_admin(&uid, &b.root(), t + 5).expect("a demotes b");
-            b.remove_group_admin(&uid, &a.root(), t + 5).expect("b demotes a");
-            // Chan gets them in one order, then everything is carried.
+            a.remove_group_admin(&uid, &b.root(), t + 5).expect("a removes b");
+            b.update_group(&uid, Some("Beach"), None, t + 5).expect("b renames");
             if a_first {
                 carry(&mut a, &mut c, t + 6);
                 carry(&mut b, &mut c, t + 6);
@@ -1038,17 +1328,21 @@ mod tests {
                 carry(&mut a, &mut c, t + 6);
             }
             settle(&mut [&mut a, &mut b, &mut c], t + 7);
-            let lower = a.root().min(b.root());
+            let a_wins = a.root() < b.root();
             for x in [&a, &b, &c] {
-                assert_eq!(view(x, &uid, t + 8).admins, vec![hex::encode(lower)], "a_first={a_first}");
+                let g = view(x, &uid, t + 8);
+                if a_wins {
+                    assert_eq!((g.admins.len(), g.title.as_str()), (1, "Trip"), "a_first={a_first}");
+                } else {
+                    assert_eq!((g.admins.len(), g.title.as_str()), (2, "Beach"), "a_first={a_first}");
+                }
             }
-            let loser = if lower == a.root() { &b } else { &a };
+            let loser = if a_wins { &b } else { &a };
             assert!(
                 view(loser, &uid, t + 8).notice.contains("crossed"),
                 "{}",
                 view(loser, &uid, t + 8).notice
             );
-            // The loser heals with one plain rekey; after that, nothing more goes for a day.
             let mut sent = 0;
             for step in 1..=24 {
                 let now = t + 8 + step * 60 * MIN;
@@ -1078,35 +1372,78 @@ mod tests {
     }
 
     #[test]
-    fn takeover_after_silence_and_take_back() {
+    fn the_members_replace_a_gone_owner_and_she_claims_it_back() {
         let t = T0 + 100;
         let (mut a, mut b, mut c, uid) = three(t);
-        // Alice was heard just now: no takeover.
-        assert!(!view(&c, &uid, t + 3).can_take_over);
-        assert!(c.take_over_group(&uid, t + 3).is_err());
-        // 31 days of silence from Alice.
+        a.make_group_admins(&uid, &[b.root()], t + 3).expect("bob admin");
+        settle(&mut [&mut a, &mut b, &mut c], t + 4);
+        // Alice was heard just now: nobody asks.
+        assert!(!view(&b, &uid, t + 5).owner_away);
+        assert_eq!(b.run_succession(t + 5).expect("succession"), 0);
+        // 31 days of silence from Alice. Bob, the successor, asks by himself; Chan votes by himself.
         let later = t + 31 * 24 * 60 * MIN;
-        assert!(view(&c, &uid, later).can_take_over);
-        c.take_over_group(&uid, later).expect("take over");
-        // Alice is away: only Bob gets it.
-        carry(&mut c, &mut b, later + 1);
-        let bg = view(&b, &uid, later + 2);
-        assert_eq!(
-            (bg.admins.clone(), bg.displaced.clone()),
-            (vec![hex::encode(c.root())], vec![hex::encode(a.root())])
-        );
-        // Chan can't take Alice out while she is displaced.
-        assert!(c.update_group(&uid, None, Some(&[b.root(), c.root()]), later + 3).is_err());
-        // Alice comes back, sees it, and takes it back.
-        settle(&mut [&mut a, &mut b, &mut c], later + 4);
-        let ag = view(&a, &uid, later + 5);
-        assert!(ag.i_displaced && !ag.i_admin);
-        a.take_back_group(&uid, later + 6).expect("take back");
-        settle(&mut [&mut a, &mut b, &mut c], later + 7);
-        for x in [&a, &b, &c] {
-            let g = view(x, &uid, later + 8);
-            assert_eq!((g.admins.clone(), g.displaced.len()), (vec![hex::encode(a.root())], 0));
+        assert!(view(&c, &uid, later).owner_away);
+        assert_eq!(c.run_succession(later).expect("not the successor"), 0);
+        assert_eq!(b.run_succession(later).expect("ask"), 1);
+        assert_eq!(b.run_succession(later + 1).expect("once a day"), 0);
+        carry(&mut b, &mut c, later + 2);
+        carry(&mut c, &mut b, later + 3);
+        // Bob and Chan: 2 votes of 2 needed. The event goes with the next round.
+        assert_eq!(b.run_succession(later + 4).expect("succession"), 1);
+        carry(&mut b, &mut c, later + 5);
+        for x in [&b, &c] {
+            let g = view(x, &uid, later + 6);
+            assert_eq!(g.owner_hex, hex::encode(b.root()));
+            assert_eq!(g.prev_owner_hex, hex::encode(a.root()));
+            assert!(g.admins.contains(&hex::encode(a.root())), "Alice stays admin");
+            assert!(g.notice.contains("hasn't been seen for 30 days"), "{}", g.notice);
         }
+        // For 6 months Bob can't hand it on, nor remove Alice.
+        assert!(b.make_group_owner(&uid, &c.root(), later + 7).is_err());
+        assert!(b.remove_group_admin(&uid, &a.root(), later + 7).is_err());
+        // Settle: nothing more goes for 3 days but capability notes.
+        let mut asks = 0;
+        for d in 1..=3 {
+            let now = later + d * 24 * 60 * MIN;
+            for x in [&mut b, &mut c] {
+                asks += x.run_succession(now).expect("succession");
+            }
+            settle(&mut [&mut b, &mut c], now + 1);
+        }
+        assert_eq!(asks, 0, "no ask or vote after the succession");
+        // Alice comes back and claims it back; Bob stays admin.
+        let back = later + 4 * 24 * 60 * MIN;
+        settle(&mut [&mut a, &mut b, &mut c], back);
+        assert!(view(&a, &uid, back + 1).can_claim_back);
+        a.claim_group_back(&uid, back + 2).expect("claim back");
+        settle(&mut [&mut a, &mut b, &mut c], back + 3);
+        for x in [&a, &b, &c] {
+            let g = view(x, &uid, back + 4);
+            assert_eq!(
+                (g.owner_hex.clone(), g.prev_owner_hex.clone()),
+                (hex::encode(a.root()), String::new())
+            );
+            assert!(g.admins.contains(&hex::encode(b.root())));
+            assert!(g.notice.contains("claimed the group back"), "{}", g.notice);
+        }
+    }
+
+    #[test]
+    fn no_vote_while_the_owner_is_heard() {
+        let t = T0 + 100;
+        let (mut a, mut b, mut c, uid) = three(t);
+        a.make_group_admins(&uid, &[b.root()], t + 3).expect("bob admin");
+        settle(&mut [&mut a, &mut b, &mut c], t + 4);
+        let later = t + 31 * 24 * 60 * MIN;
+        // Chan heard Alice yesterday; Bob didn't.
+        a.send_text(&c.root(), "hi", None, later - 24 * 60 * MIN).expect("text");
+        carry(&mut a, &mut c, later - 24 * 60 * MIN);
+        assert_eq!(b.run_succession(later).expect("ask"), 1);
+        carry(&mut b, &mut c, later + 1);
+        let (_, n) = carry(&mut c, &mut b, later + 2);
+        assert_eq!(n, 0, "Chan doesn't vote");
+        assert_eq!(b.run_succession(later + 3).expect("not enough"), 0);
+        assert_eq!(view(&b, &uid, later + 4).owner_hex, hex::encode(a.root()));
     }
 
     #[test]

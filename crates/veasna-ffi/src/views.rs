@@ -202,16 +202,21 @@ pub struct GroupView {
     pub i_admin: bool,
     /// Every member's app supports admins (§4.8.10): show admin tools, Claim admin and invites only then.
     pub all_support_admin: bool,
-    /// Every member's app supports demote and takeover (§4.8.10): show Remove admin, Step down,
-    /// Take over and Take back only then.
+    /// Every member's app supports the owner rules (§4.8.10): show Remove admin, Step down, Make
+    /// owner and Claim back only then.
     pub all_support_admin_v2: bool,
-    /// Admins a takeover put aside (§4.8.7.1), root hex.
-    pub displaced: Vec<String>,
-    /// This account was taken over from: it may take the group back.
-    pub i_displaced: bool,
-    /// Every admin has been silent for 30 days: this member may take the group over.
-    pub can_take_over: bool,
-    /// The last refused change, in plain words; empty when none.
+    /// The owner (§4.8.7), root hex; empty when the group has no admin.
+    pub owner_hex: String,
+    pub i_owner: bool,
+    /// The owner the members replaced (§4.8.7.1), while they may claim the group back; else empty.
+    pub prev_owner_hex: String,
+    /// Until when the replaced owner may claim back and the owner can't hand on; 0 when not set.
+    pub succession_until_ms: i64,
+    /// This account may claim the group back (`claim_group_back`).
+    pub can_claim_back: bool,
+    /// The owner hasn't been seen for 30 days: the members' apps are replacing them.
+    pub owner_away: bool,
+    /// The last refused change or ownership change, in plain words; empty when none.
     pub notice: String,
     pub last: Option<MessageView>,
     pub unread: u32,
@@ -227,8 +232,10 @@ pub struct GroupMemberView {
     pub admin: bool,
     pub supports_admin: bool,
     pub supports_admin_v2: bool,
-    /// A takeover put them aside (§4.8.7.1).
-    pub displaced: bool,
+    /// The owner (§4.8.7).
+    pub owner: bool,
+    /// Their place in the order of joining, from 0 (§4.8.7).
+    pub joined: u32,
     /// When they last signed anything this device got (their clock), 0 when never.
     pub heard_ms: i64,
 }
@@ -275,7 +282,8 @@ impl From<veasna_core::Group> for GroupView {
                     admin: m.admin,
                     supports_admin: m.supports_admin,
                     supports_admin_v2: m.supports_admin_v2,
-                    displaced: m.displaced,
+                    owner: m.owner,
+                    joined: m.joined,
                     heard_ms: m.heard_ms,
                 })
                 .collect(),
@@ -285,9 +293,12 @@ impl From<veasna_core::Group> for GroupView {
             i_admin: g.i_admin,
             all_support_admin: g.all_support_admin,
             all_support_admin_v2: g.all_support_admin_v2,
-            displaced: g.displaced,
-            i_displaced: g.i_displaced,
-            can_take_over: g.can_take_over,
+            owner_hex: g.owner_hex,
+            i_owner: g.i_owner,
+            prev_owner_hex: g.prev_owner_hex,
+            succession_until_ms: g.succession_until_ms,
+            can_claim_back: g.can_claim_back,
+            owner_away: g.owner_away,
             notice: g.notice,
             last: g.last.map(MessageView::from),
             unread: g.unread,

@@ -955,7 +955,10 @@ ImCloud always writes):
 | `group_key_hex` | 64 hex | The 32-byte epoch key, random |
 | `member_root_pubs_hex` | [64 hex] | Every member's root key in this epoch, the sender included, **sorted** as hex text |
 | `admins_hex` | [64 hex], optional | The group's admins from this epoch on, **sorted** as hex text (§4.8.7). A sender that doesn't know the field leaves it out, and that changes nothing: the admins stay as they were. Written after `member_root_pubs_hex`. |
-| `displaced_hex` | [64 hex], optional | Admins a takeover put aside (§4.8.7.1), **sorted**. Sent only while there are any, after `admins_hex`. Only a device that doesn't hold the group yet reads it. |
+| `owner_hex` | 64 hex, optional | The group's owner (§4.8.7). Left out: the owner held, or the earliest admin. |
+| `order_hex` | [64 hex], optional | The members from the earliest to join to the latest (§4.8.7). Left out: the order held, new members last. |
+| `prev_owner_hex`, `succeeded_ms` | 64 hex, i64, optional | Set while an owner replaced by the members may still claim the group back (§4.8.7.1). |
+| `votes` | [object], optional | Only on the event that replaces an owner: the members' signed votes (§4.8.7.1). |
 | `readable_by` | [64 hex], optional | ImCloud only: set on a copy sealed to a Mini LAN Agent. Members never see it. |
 
 Field order above is the order ImCloud writes, which the vector uses. Receivers verify the exact
@@ -1087,84 +1090,125 @@ Members who are still unreachable get the message when the sender reaches them l
 An app that implements §4.8.7 MUST also send `group_devices` after every `init` and `rotate_key`, as
 this section says, and apply it as written. It never shares an envelope with `group_event`.
 
-#### 4.8.7 Admins
+#### 4.8.7 Admins and the owner
 
 A root is an **admin** of an epoch when it is in both `admins_hex` and `member_root_pubs_hex` of
 that epoch. A root that isn't a member is never an admin. The group is **managed** when the newest
 epoch you hold has at least one admin. Otherwise it is **unmanaged**, and every member may still
 change the members and the title, as before this section.
 
-So a member who leaves is never still an admin, and an app that leaves `admins_hex` out changes
-nothing: the admins stay as they were.
+One admin of a managed group is its **owner**, the ultimate admin. Only the owner takes the admin
+right from another admin or takes an admin out of the group; admins never remove each other.
 
-**What a device keeps.** Besides the newest epoch's members, admins and title, a device that
-follows this section keeps, for the group:
+**Seniority.** `order_hex` lists the members from the earliest to join to the latest. The
+**earliest admin** is the admin that comes first in it, and the **earliest member** the member that
+comes first. A device keeps the order of the newest epoch; members missing from it (an event from an
+app without this field) come after those in it, sorted as hex text. A new member goes last.
+
+**Who the owner is.** The owner is the root in `owner_hex` when it is an admin of the epoch.
+Otherwise (an event without the field, or an owner who is no longer an admin) the owner is the
+earliest admin. So a managed group always has exactly one owner, and every device names the same.
+
+So a member who leaves is never still an admin or the owner, and an app that leaves `admins_hex`
+out changes nothing: the admins stay as they were.
+
+**What a device keeps.** Besides the newest epoch's members, order, admins, owner and title, a
+device that follows this section keeps, for the group:
 
 - `by`: the sender root of the event whose state it holds for the newest epoch (§4.8.7.2);
-- `before`: the members, admins, title and displaced admins as they were just before that event
-  (unknown for a group first held at that epoch);
-- `displaced`: the admins that a takeover put aside (§4.8.7.1), while they are members. Empty
-  when there was no takeover.
+- `before`: the members, order, admins, owner, succession and title as they were just before that
+  event (unknown for a group first held at that epoch);
+- `succession`: after an owner was replaced by the members (§4.8.7.1), the replaced owner
+  (`prev_owner_hex`) and when (`succeeded_ms`, the `hlc_ms` of that event). Events carry both while
+  they are set, so a device that joins later knows them too. They are cleared 6 months after
+  `succeeded_ms`, when the replaced owner claims the group back, or when the replaced owner is no
+  longer a member.
 
 ##### The rules
 
 Compare an event with the newest epoch you hold (for an event for that same epoch, see §4.8.7.2).
-"Unchanged" means the same as that epoch; an empty `title` means unchanged. An admin or a
-displaced admin is **in charge**.
+"Unchanged" means the same as that epoch; an empty `title` means unchanged; `admins_hex` or
+`owner_hex` left out means the ones held. The **successor** is the earliest admin other than the
+owner, or, with no other admin, the earliest member other than the owner.
 
 | The group is | The sender is | The event | You |
 |---|---|---|---|
-| (not held yet) | | any | **accept all**; its admins are its `admins_hex` that are members, and `displaced` its `displaced_hex` that are members and not admins |
-| unmanaged | a member | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *claim*: the group is now managed, with that admin |
+| (not held yet) | | any | **accept all**; its admins, owner and order are the event's |
+| unmanaged | a member | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *claim*: the group is now managed, and the sender is its owner |
 | unmanaged | a member | anything else | accept it as before this section; leave `admins_hex` out |
-| managed | any member | members are yours minus the sender, same title, `admins_hex` left out or the admins held (with or without the sender) | **accept all**. The sender stops being an admin and stops being displaced |
-| managed | in charge | at least one admin is left, and (unless the sender is displaced) no displaced root is dropped from the member list | **accept all**. A displaced sender ends the takeover: `displaced` becomes empty |
-| managed | a member, not in charge | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *takeover* (§4.8.7.1): the admins held join `displaced` |
-| managed | any member | same members, same title, same admins (or `admins_hex` left out) | accept the key and the epoch. Nothing else changes |
+| managed | any member but the owner | members are yours minus the sender, same title, the admins held minus the sender, same owner | **accept all**: the sender *leaves*. If the sender was the last admin, the event must make the earliest remaining member admin and owner (*the group passes on*); otherwise refuse |
+| managed | the owner | members are yours minus the sender, same title, the owner is the successor and an admin, the other admins stay | **accept all**: the owner leaves and the successor takes over |
+| managed | the owner | the owner stays an admin (and, while `succession` is set, so does `prev_owner_hex`, who also stays a member), or hands ownership to another admin of the event (not while a `succession` is set: an owner made by the members waits 6 months) | **accept all** |
+| managed | an admin, not the owner | every admin held stays an admin and a member, except the sender may step down; same owner | **accept all**: rename, add and remove members who are no admin, make admins, step down |
+| managed | a member | `owner_hex` is the successor, who is an admin of the event; the old owner stays an admin and a member; nothing else changes; and `votes` holds valid signatures (§4.8.7.1) | **accept all**: the owner was replaced. `succession` is set |
+| managed | `prev_owner_hex`, still a member | `owner_hex` is the sender, who is an admin of the event; the owner held stays an admin and a member; nothing else changes; the event's `hlc_ms` is less than 6 months after `succeeded_ms` | **accept all**: the replaced owner *claims the group back*. `succession` is cleared |
+| managed | any member | same members, same title, same admins, same owner | accept the key and the epoch. Nothing else changes |
 | managed | | anything else | **refuse the whole event**: no key is kept, nothing changes |
 
-The rows are read in this order; the first that fits decides. "At least one admin is left" means
-the event's `admins_hex` (or the admins held, when it is left out) has at least one root that is
-in its member list.
+The rows are read in this order; the first that fits decides. `order_hex` follows the members: it
+must hold the members held in the same order, without those who left, with new members at the end;
+an event whose order breaks this is refused (an event without the field keeps the order held).
 
-- **An admin can make others admin, remove an admin (*demote*), step down, and take an admin out
-  of the group**, all with one `rotate_key`, as long as one admin is left. There is no seniority:
-  any admin may demote any other admin, the group's creator included. A demoted admin stays a
-  member.
-- **The last admin can't be demoted and can't step down.** To leave a group with other members in
-  it, the last admin makes someone else admin first. An app that leaves `admins_hex` out (older
-  than this section) can still let the last admin leave; the group is then unmanaged again, and
-  anyone may claim it.
+- **An admin** renames the group, adds and removes members who are not admins, makes admins, and
+  steps down. **The owner** also removes admins (they stay members) and takes admins out of the
+  group, and may hand ownership to another admin.
+- **The last admin leaving** makes the earliest remaining member admin and owner in the same event,
+  and so on, until nobody is left; the group then ends. The owner leaving makes the successor owner.
+- **The owner can't step down** without handing ownership over (or leaving).
 - An event below the newest epoch you hold changes nothing; only its key is kept.
 
-##### 4.8.7.1 Takeover: replacing an admin who is gone
+##### 4.8.7.1 An owner who is gone: succession by the members
 
-An admin who loses a device gets the group back from their other devices or their 24 words. But
-an admin who is gone for good would leave a group stuck. So:
+An owner who loses a device gets the group back from their other devices or their 24 words. An owner
+who is gone for good would leave the group without anyone who can remove an admin. So the members
+may replace them, but only together:
 
-- When other admins are around, they **demote** the absent one, or take them out.
-- When no admin is around, any member may **take over**: a rekey with the same members, the same
-  title and `admins_hex = [sender]`. Every updated device accepts it (the takeover row). An app
-  offers it only when the device has had no envelope (of any kind, in any conversation) signed by
-  any current admin's root for **30 days**, and asks the person first. Receivers can't check that
-  wait, so they don't: instead the takeover can always be undone.
-- **Undoing.** Each admin held when a takeover arrives becomes *displaced*. A displaced root is
-  in charge (the fifth row) as long as it stays a member, so when it comes back its app can send
-  one rekey that puts the admins back as they were (*take back*), and then demote or remove whoever
-  took over. While anyone is displaced, the admins can't take a displaced root out of the group;
-  only the displaced root itself can (by leaving, or by any change it makes, which ends the
-  takeover).
-- A second takeover adds the admins of that moment to `displaced`, so the first one can be undone
-  too.
+- **Who.** Only the successor (§4.8.7, the rules) may become owner this way. Every member's app
+  knows who that is, so nobody chooses, and nobody can put themself forward.
+- **When.** An app counts the owner as *gone* when the device has had no envelope (of any kind, in
+  any conversation) signed by the owner's root for **30 days**. Receivers can't check the wait, so
+  they check agreement instead.
+- **The ask.** The successor's app, once it counts the owner as gone, sends by itself a
+  `group_succession_ask` note to the group, sealed once with the epoch key:
+  `{"v":1,"group_uid_hex":"…","owner_hex":"<the owner>","successor_hex":"<the sender>","at_ms":…}`,
+  at most once per group per 24 hours, until it becomes owner or the owner is heard from again.
+- **A vote.** A member's app answers an ask **by itself**, with no question to the person, only when
+  the ask names the owner it holds and the successor it computes, and it too counts the owner as
+  gone. It sends at most one vote per ask. The vote is a `group_succession_vote` note to the group,
+  sealed with the epoch key:
+  `{"v":1,"group_uid_hex":"…","owner_hex":"…","successor_hex":"…","at_ms":…,
+  "root_hex":"<the voter>","cert_hex":"<the voting device's certificate>","sig_hex":"…"}`.
+  `sig_hex` is the device key's Ed25519 signature over
+  `"veasna-group-succession-v1\0" ‖ group_uid ‖ owner_root ‖ successor_root ‖ u64(at_ms)`
+  (32-byte roots, `at_ms` big-endian), where `at_ms` is the ask's.
+- **Enough votes.** Votes from at least `ceil(2/3 × n)` distinct member roots, where `n` is the
+  number of members other than the owner, the successor's own vote included. Then the successor
+  sends one `rotate_key` with `owner_hex = [successor]`, the successor in `admins_hex`, everything
+  else unchanged, and `votes`: the votes (each as above, without `v` and `group_uid_hex`).
+- **Checking** (every receiver): each vote's certificate verifies and names its `root_hex`, the
+  signature verifies with its device key, the roots are members of the event other than the old
+  owner, they are distinct, the owner and successor named are the owner held and the event's new
+  owner, all votes carry one `at_ms`, and that `at_ms` is at most 14 days before the event's
+  `hlc_ms`. Anything short of that refuses the whole event. A modified app can't make a vote it was
+  not given, so it can't take a group over on its own.
+- **After.** The old owner stays an admin and a member, and the new owner can't remove them as admin
+  or take them out while `succession` is set. When they come back within **6 months** of the vote,
+  their app offers *Claim the group back*: one rekey with `owner_hex = [them]`, nothing else changed
+  (the rules' claim-back row); the owner made by the members stays an admin. For those 6 months the
+  owner made by the members can't hand ownership to anyone else, so ownership can't be passed on
+  before the old owner had the chance to come back. After 6 months `succession` is cleared, and the
+  old owner is an admin like the others.
+- The app shows a line for each step: *"{owner} hasn't been seen for 30 days. The members agreed to
+  make {successor} the owner."* and *"{owner} claimed the group back."*
 
 ##### 4.8.7.2 Two events for one epoch
 
 Two members rotate from the same epoch at the same time, so both events carry the next one: two
-claims, two admins demoting each other, a rename and a takeover. Devices get them in different
-orders, and each sender holds its own key for that epoch. So every device picks the same **winner**
-for the epoch, from what the events are, not from when they came:
+claims, a rename and a step-down, an owner's removal and an admin's leaving. Devices get them in
+different orders, and each sender holds its own key for that epoch. So every device picks the same
+**winner** for the epoch, from what the events are, not from when they came:
 
-1. An event that **changes** something (members, admins, displaced or title) beats one that only
+1. An event that **changes** something (members, order, admins, owner or title) beats one that only
    rekeys.
 2. Between two that are alike, the **lower sender root hex** wins.
 
@@ -1180,7 +1224,7 @@ When `before` is unknown, keep only the key, as an event below the newest epoch.
 
 **Healing after a lost epoch.** The loser's devices hold their own key for that epoch, the others
 hold the winner's. When a device sees an event win over the one it holds from **its own account**,
-it sends **one** plain rekey for the next epoch (the members, admins, displaced and title it now
+it sends **one** plain rekey for the next epoch (the members, order, admins, owner and title it now
 holds) after `1 minute × place`, its place among its account's devices sorted by device key,
 unless a later epoch arrived meanwhile. If its own lost event changed something, the app shows a
 line in the group: *"Your change crossed with {winner}'s and wasn't kept. Try again."* It does not
@@ -1279,8 +1323,8 @@ Vector: `groups_admins.group_removed`.
 - A note with this field alone. `caps` lists what the app of **the device that signed the
   envelope** supports. A receiver ignores names it doesn't know. `caps: []` takes everything back.
   `group_admin` means the app follows §4.8.7–§4.8.9. `group_admin_v2` means it also follows the
-  demote, takeover and same-epoch rules of §4.8.7 as written on 2026-12-21 (an app of the
-  2026-12-20 version refuses a demote).
+  owner, succession and same-epoch rules of §4.8.7 (owner version, 2026-12-21). An app of the
+  2026-12-20 version would refuse an owner's removal of an admin.
 - **Keeping it.** A receiver keeps `caps` for that root and device only when the sender is its own
   root, an approved contact, or, for a note sealed with a group's epoch key, a root in that group's
   current member list. A newer note from the same device (by `hlc_ms`) replaces the older.
@@ -1297,12 +1341,12 @@ Vector: `groups_admins.group_removed`.
 - Caps decide only what the app shows: admin tools, Claim admin and the invite picker. Apps hide
   them while any member doesn't support `group_admin`, because an older app's change would be
   refused. **Caps never decide whether an event is accepted.** §4.8.7 doesn't read them.
-- **Remove admin, Step down, Take over and Take back** (§4.8.7, §4.8.7.1) show only while every
+- **Remove admin, Step down, Make owner and Claim back** (§4.8.7, §4.8.7.1), and the succession
+  ask and votes, happen only while every
   member supports `group_admin_v2` (as above, with that name). Two exceptions, for both names: a
   member who is an admin of the newest epoch counts as supporting `group_admin` (only an app with
   §4.8.7 ever names admins), and a member from whom the device has had no envelope at all in the
-  last 30 days is left out of the check, so an admin who is gone doesn't hide the tools that replace
-  them.
+  last 30 days is left out of the check, so an owner who is gone doesn't hold up their succession.
 
 Vector: `groups_admins.device_caps`.
 
@@ -1312,7 +1356,9 @@ in all. A healing rekey changes nothing, so it can only lose to a change or to a
 healing rekey, and each such round has one sender fewer. An invite's answer closes it, and a closed invite
 is never answered again. `device_caps` has a hard budget: one note per device per group per epoch
 and per 24 hours, one per contact per change, and the own note every 6 hours. A note is never sent
-because a note arrived.
+because a note arrived, with one exception: a member's app answers a succession ask with at most
+one vote per ask, and the successor's app sends at most one ask per group per 24 hours, only while
+the owner is gone, so votes are bounded by members × asks. A vote never makes anyone send.
 
 ## 5. Attachments
 
@@ -2569,6 +2615,7 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | §4.8.7 admins and the owner (nokor-im/nokor #323, owner decisions 2026-12-21; replaces the same day's any-admin demote and takeover): one owner per managed group (`owner_hex`, else the earliest admin by `order_hex`); only the owner removes admins or takes them out; admins and the owner remove other members, make admins, rename; admins step down; the owner hands ownership to another admin; the owner leaving passes it to the successor, the last admin leaving to the earliest member. §4.8.7.1: an owner gone 30 days is replaced by the successor with signed votes from 2/3 of the other members, asked and voted by the apps themselves (`group_succession_ask`, `group_succession_vote`, `votes`); the replaced owner can claim the group back within 6 months, during which the new owner can't hand ownership on (`prev_owner_hex`, `succeeded_ms`). `displaced_hex` and take over / take back are gone. §4.8.7.2 unchanged in spirit (now over members, order, admins, owner and title). Optional fields only; no version bump. |
 | 2026-12-21 | §4.8.7 admins v2 (nokor-im/nokor #323): any admin may demote another admin or step down as long as one admin is left; an admin may take another admin out of the group; a member may take over a managed group (the app waits 30 days of silence from every admin), and the displaced admins stay in charge until they take it back; every pair of events for one epoch is settled the same way everywhere (a change beats a plain rekey, then the lower sender root), judged against the state before the epoch, and the loser's device heals with one plain rekey (§4.8.7.2, generalising the claim tie); healing after a refusal only for an epoch above the one held, at most 3 healing rekeys per group in 24 h. §4.8.2 step 6 for the same epoch. §4.8.2 optional `displaced_hex`, read only by a device joining. §4.8.10 cap `group_admin_v2` and the gate for the new tools (admins count as supporting; members silent for 30 days are left out). One optional field, ignored by older apps; no version bump. Vector `groups_admins` (new `judge` cases and format). |
 | 2026-12-20 | §4.8.7 (new) group admins and the rules for changing a group, with healing after a refusal; §4.8.8 invites; §4.8.9 leaving and removal (`group_removed`, in a kind-7 envelope like `group_devices`); §4.8.10 `device_caps`; §4.8.2 `admins_hex` in `group_event` and the receiving steps; §4.8.5 who may rotate; §4.8.6 apps with admins send `group_devices`; §11 rows. Optional fields that travel alone; no version bump. Vector `groups_admins` (veasna-core #71). |
 | 2026-12-20 | §7.4 (new): personal pins on all of an account's devices. An `own_pins` own-device note (§7.1 sealing) carries items keyed by `(conv, author, target_id)` with `pinned`, `clock` and `dev`; the larger `(clock, dev)` wins, unpins stay as tombstones, items over 10 minutes ahead are ignored. Pins made on a device leave within about 3 s, one note per conversation; applying a note marks nothing. A device asks for a snapshot (`ask`) at most once a day, and answers an asking device at most once per 30 minutes (`snapshot`, `as_of`, ≤ 2,000 items); a snapshot is never answered. Local pins of older Lite builds convert once. §4.5 row, §11 rows, vector `own_pins`. Optional field that travels alone; no version bump (veasna-core#71). |
