@@ -316,6 +316,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (uid, at_ms, root)
     );
     "#,
+    // 22: chat notification mutes (§7.1.2), per chat id of §7.1.1; `here`: changed on this device
+    // (not taken from another one).
+    r#"
+    CREATE TABLE mutes (
+        chat_id INTEGER PRIMARY KEY, until_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+        here INTEGER NOT NULL DEFAULT 1
+    );
+    "#,
 ];
 
 /// An open store.

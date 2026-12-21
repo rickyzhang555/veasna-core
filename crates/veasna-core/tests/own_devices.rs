@@ -470,3 +470,36 @@ fn wallpaper_follows_only_the_owner_and_reset_survives_replay() {
     }
     assert_eq!(b.wallpaper(&peer).expect("wallpaper fixture"), "default");
 }
+
+/// PROTOCOL §7.1.2: a mute made on one device reaches the other through the contact snapshot,
+/// the unmute follows back, and nothing bounces: a taken mute never sends a snapshot of its own.
+#[test]
+fn a_chat_mute_follows_the_account_and_never_bounces() {
+    let mut a1 = Core::create(store(), "Alice", T0).expect("a1");
+    let mut bob = Core::create(store(), "Bob", T0).expect("bob");
+    friends(&mut a1, &mut bob, T0);
+    let mut a2 = Core::restore(store(), &a1.phrase(), "Alice", T0 + 100).expect("a2");
+    assert!(a2.announce_self(T0 + 101).expect("announce"));
+    carry(&mut a2, &mut a1, T0 + 102);
+    assert!(a1.sync_contacts(T0 + 103).expect("sync"));
+    carry(&mut a1, &mut a2, T0 + 104);
+    assert!(!a2.sync_contacts(T0 + 105).expect("no echo"));
+
+    let chat = bob.root();
+    let hour = T0 + 3_600_000;
+    a1.set_mute(&chat, Some(hour), T0 + 110).expect("mute");
+    assert_eq!(a1.contacts().expect("c")[0].muted_until_ms, hour);
+    assert!(a1.sync_contacts(T0 + 111).expect("the mute goes out"));
+    assert!(!a1.sync_contacts(T0 + 112).expect("once"));
+    let ev = carry(&mut a1, &mut a2, T0 + 113);
+    assert!(ev.contains(&Event::ContactsChanged), "{ev:?}");
+    assert!(a2.is_muted(&chat, T0 + 114).expect("muted on the laptop"));
+    assert!(!a2.sync_contacts(T0 + 115).expect("taking it sends nothing back"));
+
+    a2.set_mute(&chat, None, T0 + 120).expect("unmute");
+    assert!(a2.sync_contacts(T0 + 121).expect("the unmute goes out"));
+    carry(&mut a2, &mut a1, T0 + 122);
+    assert!(!a1.is_muted(&chat, T0 + 123).expect("unmuted on the phone"));
+    assert!(!a1.sync_contacts(T0 + 124).expect("and it settles"));
+    assert!(carry(&mut a1, &mut a2, T0 + 125).is_empty());
+}

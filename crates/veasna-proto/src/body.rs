@@ -218,6 +218,21 @@ pub struct P2pSyncEntry {
 pub struct P2pSync {
     #[serde(default)]
     pub entries: Vec<P2pSyncEntry>,
+    /// Chat notification mutes (§7.1.2). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted: Vec<MuteEntry>,
+}
+
+/// One chat's notification mute in the own-device snapshot. PROTOCOL §7.1.2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuteEntry {
+    /// The chat id of §7.1.1.
+    pub chat_id: u64,
+    /// Muted until then (ms); 0: not muted.
+    #[serde(default)]
+    pub until_ms: i64,
+    /// When the account changed it, on the device that did.
+    pub updated_ms: i64,
 }
 
 /// A private per-conversation background (§7.1.1).

@@ -61,6 +61,10 @@ pub struct Group {
     pub last: Option<Message>,
     pub unread: u32,
     pub updated_ms: i64,
+    /// Notifications for this group are muted until then (ms, §7.1.2); 0: not muted. The time may
+    /// have passed (the mute ran out).
+    #[serde(default)]
+    pub muted_until_ms: i64,
 }
 
 /// A member of a group.
@@ -1276,6 +1280,7 @@ impl Core {
             last,
             unread,
             updated_ms,
+            muted_until_ms: self.muted_until(uid)?,
         }))
     }
 

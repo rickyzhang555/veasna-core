@@ -221,6 +221,8 @@ pub struct GroupView {
     pub last: Option<MessageView>,
     pub unread: u32,
     pub updated_ms: i64,
+    /// Muted until then (ms); 0 or a time passed: not muted.
+    pub muted_until_ms: i64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -303,6 +305,7 @@ impl From<veasna_core::Group> for GroupView {
             last: g.last.map(MessageView::from),
             unread: g.unread,
             updated_ms: g.updated_ms,
+            muted_until_ms: g.muted_until_ms,
         }
     }
 }
@@ -359,6 +362,8 @@ pub struct ContactView {
     pub avatar: Option<String>,
     pub badges: u32,
     pub last: Option<MessageView>,
+    /// Muted until then (ms); 0 or a time passed: not muted.
+    pub muted_until_ms: i64,
 }
 
 impl ContactView {
@@ -374,6 +379,7 @@ impl ContactView {
             avatar: c.avatar,
             badges: c.badges,
             last,
+            muted_until_ms: c.muted_until_ms,
         }
     }
 }

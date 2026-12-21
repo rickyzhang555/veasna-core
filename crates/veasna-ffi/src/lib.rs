@@ -1189,25 +1189,46 @@ impl Messenger {
         Ok(sent)
     }
 
-    /// The number of unread messages in all chats (for the app icon).
+    /// The number of unread messages in chats that aren't muted (for the app icon).
     pub async fn unread(&self) -> u32 {
         let Ok(node) = self.node().await else { return 0 };
         let c = node.core();
+        let t = now();
         c.contacts()
             .unwrap_or_default()
             .iter()
-            .filter(|c| c.state == ContactState::Approved)
+            .filter(|c| c.state == ContactState::Approved && c.muted_until_ms <= t)
             .map(|c| c.unread)
             .sum::<u32>()
-            + c.groups().unwrap_or_default().iter().filter(|g| !g.left).map(|g| g.unread).sum::<u32>()
+            + c.groups()
+                .unwrap_or_default()
+                .iter()
+                .filter(|g| !g.left && g.muted_until_ms <= t)
+                .map(|g| g.unread)
+                .sum::<u32>()
+    }
+
+    /// Mutes a chat (a contact's root or a group's id, hex) until `until_ms`, or unmutes it
+    /// (`None`). Your other devices follow (PROTOCOL §7.1.2).
+    pub async fn set_mute(&self, chat_hex: String, until_ms: Option<i64>) -> Res<()> {
+        let node = self.node().await?;
+        let chat = root_of(&chat_hex)?;
+        node.core().set_mute(&chat, until_ms, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
     }
 
     /// What a notification for this message says. `with_text`: the person allowed message text.
-    /// `None` when there is nothing to tell (our own message, a deleted one, not a contact).
+    /// `None` when there is nothing to tell (our own message, a deleted one, not a contact, a
+    /// muted chat).
     pub async fn alert_for(&self, contact_hex: String, message_id: i64, with_text: bool) -> Option<Alert> {
         let node = self.node().await.ok()?;
         let c = node.core();
         let m = c.message(message_id).ok().flatten().filter(|m| !m.outgoing && !m.deleted)?;
+        // A muted chat stays quiet (§7.1.2).
+        if c.is_muted(&root_of(&contact_hex).ok()?, now()).unwrap_or(false) {
+            return None;
+        }
         // In a group: "Dara in Trip".
         if let Some(g) = c.groups().ok()?.into_iter().find(|g| g.uid_hex == contact_hex && !g.left) {
             let who = g

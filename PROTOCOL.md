@@ -2018,7 +2018,7 @@ device that unblocked someone ignores older entries that still block them.
 
 `contact_name` is the name the account gave them (empty: use `display_name`). The certificates
 are imported, so the device can write to the person at once. `archived` entries (chat archive
-marks) may be present; Lite ignores them.
+marks) may be present; Lite ignores them. `muted` entries are chat notification mutes (§7.1.2).
 
 #### 7.1.1 Private chat wallpapers
 
@@ -2036,6 +2036,31 @@ and timestamps outside (0, now + 600000]. Keep the greatest (updated_ms, value) 
 using bytewise order, including resets. Local edits advance past the stored timestamp.
 Receiving never triggers a reply. Old clients can ignore the field. Existing local photos
 require an explicit new selection before sharing. Defaults and theme remain device-local.
+
+#### 7.1.2 Chat notification mutes
+
+A muted chat raises no notification and doesn't count on the app icon; its messages still arrive
+and show. The snapshot of §7.1 carries the account's mutes in an optional field, left out when
+there are none:
+
+```
+p2p_sync { entries: [..], muted: [ {chat_id, until_ms, updated_ms} ] }
+```
+
+- `chat_id` is the chat id of §7.1.1 (a DM or a P2P group). Ignore any other id.
+- `until_ms`: muted until then (ms since the epoch). `0`: not muted (an unmute). "Until I turn it
+  back on" is `253370764800000` (9999-01-01). A time that has passed means not muted.
+- `updated_ms`: when the account changed it, on the device that did. A local change takes a time
+  later than the one stored for that chat, so it beats every change this device knew of.
+
+**Taking.** Per chat, keep the entry with the greater `updated_ms`; ignore one dated more than
+10 minutes ahead. A device sends at most 500 entries, newest first, and leaves out mutes that ran
+out (an unmute is kept, so it can beat an older mute).
+
+**Sending.** A device sends a snapshot when a mute changed **on this device** since its last
+snapshot, as well as for the reasons of §7.1. Taking a mute from another device never sends a
+snapshot, so a change goes out once from the device where it was made and nothing bounces between
+devices. Apps that don't know the field ignore it.
 
 ### 7.2 History
 

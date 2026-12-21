@@ -16,6 +16,7 @@ mod lanaddr;
 pub mod link_preview;
 pub mod loopback;
 pub mod media;
+pub mod mute;
 mod names;
 pub mod nearby;
 pub mod net;
@@ -130,6 +131,10 @@ pub struct Contact {
     pub avatar: Option<String>,
     /// Their badges (§2.6), 0 for none.
     pub badges: u32,
+    /// Notifications for this chat are muted until then (ms, §7.1.2); 0: not muted. The time may
+    /// have passed (the mute ran out).
+    #[serde(default)]
+    pub muted_until_ms: i64,
 }
 
 /// A chat message as the UI shows it.
@@ -580,6 +585,7 @@ impl Core {
                 unread: self.unread_count(&root)?,
                 avatar: self.person(&root, 0).ok().and_then(|p| p.avatar),
                 badges: self.badges(&root)?,
+                muted_until_ms: self.muted_until(&root)?,
             });
         }
         Ok(out)

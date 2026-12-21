@@ -17,7 +17,8 @@ fn valid(v: &str) -> bool {
         })
 }
 impl Core {
-    fn wallpaper_id(&self, chat: &PublicKey) -> Result<u64> {
+    /// The chat id of §7.1.1 for a contact's root or a group's id.
+    pub(crate) fn sync_chat_id(&self, chat: &PublicKey) -> Result<u64> {
         if !self.knows_group(chat)? {
             return Ok(local_dm_chat_id(&self.conv_of(chat)?));
         }
@@ -33,14 +34,14 @@ impl Core {
     }
     /// Returns the synced override, or "default" to use this device's background.
     pub fn wallpaper(&self, chat: &PublicKey) -> Result<String> {
-        Ok(self.wall_record(self.wallpaper_id(chat)?)?.map_or_else(|| "default".into(), |w| w.value))
+        Ok(self.wall_record(self.sync_chat_id(chat)?)?.map_or_else(|| "default".into(), |w| w.value))
     }
     /// Queues an encrypted own-account note only for an explicit edit.
     pub fn set_wallpaper(&mut self, chat: &PublicKey, value: &str, now_ms: i64) -> Result<()> {
         if !valid(value) || now_ms <= 0 {
             return Err(Error::Invalid("wallpaper"));
         }
-        let chat_id = self.wallpaper_id(chat)?;
+        let chat_id = self.sync_chat_id(chat)?;
         let mut updated_ms = now_ms;
         if let Some(old) = self.wall_record(chat_id)? {
             if old.value == value {
