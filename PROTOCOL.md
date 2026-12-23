@@ -1938,6 +1938,17 @@ multicast but never hears it (an iPhone or iPad without Apple's multicast entitl
 you. Dial a newly heard key once (`hi`) for its card. Someone unheard for 20 s has left; a `bye`
 says so at once.
 
+An optional shake beacon notifies nearby peers when the user shakes their device:
+
+```
+"INBS" ‖ session_pub (32) ‖ shake_at_ms (i64 BE) ‖ tcp_port (u16 BE)   46 bytes
+```
+
+Two shakes within ±10 s (`SHAKE_WINDOW_S = 10`) match. A device whose own shake is still within
+the active window replies once by unicast per `(session_pub, shake_at_ms)` (and at most once per
+5 s per address) so two shaking devices do not echo each other in a loop. Once the window passes,
+the local shake timestamp expires.
+
 #### 6.6.2 Channel
 
 One short TCP connection per command. `Noise_XX_25519_ChaChaPoly_SHA256`, prologue
