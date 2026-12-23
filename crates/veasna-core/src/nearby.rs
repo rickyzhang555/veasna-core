@@ -194,6 +194,18 @@ impl Inner {
         self.ignored.get(key).is_some_and(|t| t.elapsed() < Duration::from_secs(nb::IGNORE_S))
     }
 
+    /// Returns our shake timestamp while it is still inside `SHAKE_WINDOW_S`, clearing it once
+    /// expired so old shakes stop matching.
+    fn active_shake_ms(&mut self, now: i64) -> Option<i64> {
+        let t = self.my_shake_at_ms?;
+        if now.abs_diff(t) <= nb::SHAKE_WINDOW_S * 1000 {
+            Some(t)
+        } else {
+            self.my_shake_at_ms = None;
+            None
+        }
+    }
+
     /// Counts a wave against the 10-a-minute limit; false when over it.
     fn wave_allowed(&mut self) -> bool {
         while self.waves.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
@@ -522,7 +534,7 @@ impl Nearby {
         for p in i.people.values_mut() {
             p.lapse();
         }
-        let my_shake_at_ms = i.my_shake_at_ms;
+        let my_shake_at_ms = i.active_shake_ms(now_ms());
         let mut people: Vec<NearbyPerson> = i
             .people
             .iter()
@@ -934,6 +946,10 @@ impl Nearby {
         let mut buf = [0u8; 64];
         // When each address last got our beacon by unicast.
         let mut answered: HashMap<SocketAddr, Instant> = HashMap::new();
+        // When each address last got our shake beacon reply by unicast.
+        let mut shake_addr_answered: HashMap<SocketAddr, Instant> = HashMap::new();
+        // Each (peer_key, shake_at_ms) is answered at most once so two shaking devices settle.
+        let mut shake_answered: HashMap<(Key, i64), Instant> = HashMap::new();
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
             let Some(this) = me.upgrade() else { return };
@@ -949,6 +965,7 @@ impl Nearby {
                     continue;
                 }
                 let addr = SocketAddr::new(from.ip(), port);
+                let now = now_ms();
                 let my_shake = {
                     let mut i = this.inner();
                     if i.blocked(Some(&key), addr.ip()) {
@@ -956,12 +973,28 @@ impl Nearby {
                     }
                     let p = i.people.entry(key).or_insert_with(|| Person::new(Some(addr)));
                     p.shake_at_ms = Some(shake_at);
-                    i.my_shake_at_ms
+                    i.active_shake_ms(now)
                 };
                 if let Some(t) = my_shake
                     && nb::shake_matches(t, shake_at)
                 {
-                    let _ = sock.send_to(&nb::shake_beacon(&this.pk, t, this.port), from).await;
+                    let every = Duration::from_secs(nb::BEACON_EVERY_S);
+                    let keep = Duration::from_secs(nb::SHAKE_WINDOW_S * 2);
+                    if shake_answered.len() > 256 {
+                        shake_answered.retain(|_, seen| seen.elapsed() < keep);
+                    }
+                    if shake_addr_answered.len() > 256 {
+                        shake_addr_answered.retain(|_, seen| seen.elapsed() < every);
+                    }
+                    let seen_before =
+                        shake_answered.get(&(key, shake_at)).is_some_and(|s| s.elapsed() < keep);
+                    let addr_cooled =
+                        shake_addr_answered.get(&from).is_none_or(|seen| seen.elapsed() >= every);
+                    if !seen_before && addr_cooled {
+                        shake_answered.insert((key, shake_at), Instant::now());
+                        shake_addr_answered.insert(from, Instant::now());
+                        let _ = sock.send_to(&nb::shake_beacon(&this.pk, t, this.port), from).await;
+                    }
                 }
                 this.heard(key, addr);
                 this.changed();
@@ -1149,5 +1182,41 @@ mod tests {
             ([127, 0, 0, 1], b.port()).into()
         ));
         assert!(!person(&a, &bk).expect("b").shake_match);
+
+        // Local shake expires once SHAKE_WINDOW_S has passed.
+        a.inner().my_shake_at_ms = Some(t_a - (nb::SHAKE_WINDOW_S as i64 + 5) * 1000);
+        assert_eq!(a.state().my_shake_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn two_shaking_devices_reply_once_and_settle() {
+        let a = Nearby::start("Dara", "🌴").await.expect("a");
+        let t_a = a.shake().await;
+
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let (_peer_sk, peer_pk) = nb::session_keys().expect("peer keys");
+        let target: SocketAddr = ([127, 0, 0, 1], nb::BEACON_PORT).into();
+        let pkt = nb::shake_beacon(&peer_pk, t_a, 45678);
+
+        // Send the same shake beacon twice; `a` should answer at most once.
+        peer_sock.send_to(&pkt, target).await.expect("send1");
+        let mut buf = [0u8; 64];
+        let mut replies = 0u32;
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(400), peer_sock.recv_from(&mut buf)).await
+            && let Some((k, _, _)) = nb::parse_shake_beacon(&buf[..n])
+            && k == a.pk
+        {
+            replies += 1;
+        }
+        peer_sock.send_to(&pkt, target).await.expect("send2");
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(400), peer_sock.recv_from(&mut buf)).await
+            && let Some((k, _, _)) = nb::parse_shake_beacon(&buf[..n])
+            && k == a.pk
+        {
+            replies += 1;
+        }
+        assert!(replies <= 1, "expected at most 1 reply, got {replies}");
     }
 }
