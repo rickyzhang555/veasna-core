@@ -1,6 +1,6 @@
 # 0004 — Veasna relays only, plain iroh relays off by default
 
-- Status: Accepted
+- Status: Accepted; the point on plain iroh public relays is superseded by ADR 0007
 - Date: 2026-12-10
 
 ## Context

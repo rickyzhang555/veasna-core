@@ -10,6 +10,11 @@ use veasna_proto::relay_list::{Relay, RelayList, SignedRelayList};
 pub const TRUSTED_RELAY_LIST_KEYS: &[&str] =
     &["34a71cc7f97d061f7dd5033e04701410da066e2f28043418c2e0dede3a283232"];
 
+/// The newest signed relay list when this version was made, so a fresh build reaches relays with
+/// no setup. It is checked like any other list, and a newer one replaces it. To update it, see
+/// ADR 0007.
+pub const BUILT_IN_LIST: &str = include_str!("../relays.json");
+
 const META_PQ_KEY: &str = "relay_list_pq_key";
 
 fn trusted() -> Vec<[u8; 32]> {
@@ -147,6 +152,20 @@ mod tests {
         assert_eq!(base_url("https://a.example.org/relay/"), "https://a.example.org/");
         assert_eq!(base_url("https://a.example.org/"), "https://a.example.org/");
         assert_eq!(base_url("https://relay/"), "https://relay/");
+    }
+
+    #[test]
+    fn the_built_in_list_works_for_a_new_account() {
+        // Any time after it was signed will do: it must not expire.
+        let now = verify_list(BUILT_IN_LIST, i64::MAX / 2).expect("signed by a trusted key").issued_at_ms;
+        let mut core =
+            Core::create(crate::Store::open(":memory:", &[1; 32]).expect("s"), "A", now).expect("c");
+        assert!(core.offer_relay_list(BUILT_IN_LIST, now).expect("offer"));
+        assert!(!core.offer_relay_list(BUILT_IN_LIST, now).expect("again"), "the same list is not news");
+        let l = core.relay_list(now).expect("l").expect("in use");
+        assert!(!relay_urls(&l).is_empty());
+        assert_eq!(list_mailboxes(&l).len(), MAX_MAILBOXES);
+        assert!(pairing_relay(&l).is_some());
     }
 
     #[test]

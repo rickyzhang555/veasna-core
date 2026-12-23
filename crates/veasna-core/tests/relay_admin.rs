@@ -32,6 +32,7 @@ async fn link_read_act_unlink() {
         bind: Some("127.0.0.1:0".parse().expect("addr")),
         mailboxes: vec![m],
         device_name: "test".into(),
+        own_relays_only: true,
         ..NetConfig::default()
     };
     let bob = Node::start(
@@ -43,7 +44,11 @@ async fn link_read_act_unlink() {
     // An admin with no relays of its own: admin calls reach any relay.
     let admin = Node::start(
         Core::create(Store::open(":memory:", &[3; 32]).expect("s"), "Owner", now()).expect("a"),
-        NetConfig { bind: Some("127.0.0.1:0".parse().expect("addr")), ..NetConfig::default() },
+        NetConfig {
+            bind: Some("127.0.0.1:0".parse().expect("addr")),
+            own_relays_only: true,
+            ..NetConfig::default()
+        },
     )
     .await
     .expect("admin");

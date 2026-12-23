@@ -22,6 +22,7 @@ async fn start(core: Core, name: &str, drops: &std::path::Path) -> std::sync::Ar
         app: "test".into(),
         device_name: format!("{name}'s laptop"),
         quick_drop: Some(drops.to_path_buf()),
+        own_relays_only: true,
         ..NetConfig::default()
     };
     Node::start(core, cfg).await.expect("node")

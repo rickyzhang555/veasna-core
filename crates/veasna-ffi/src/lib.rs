@@ -241,6 +241,8 @@ impl Messenger {
         }
         Ok(NetConfig {
             relays,
+            // Unit tests must not register their throwaway accounts at the public relays.
+            own_relays_only: cfg!(test),
             bind: None,
             app: self.app_name.clone(),
             beacon: s.lan,
@@ -383,7 +385,8 @@ impl Messenger {
 impl Messenger {
     /// `data_dir`: the app's private folder. `app_name` (`veasna-android/0.0.1`) and
     /// `device_name` (`Veasna Lite on Pixel 8`) are what contacts' devices see. `relay_list_urls`
-    /// (comma-separated https URLs) is where the first signed relay list comes from (§10).
+    /// (comma-separated https URLs, may be empty) are more places to fetch the signed relay list
+    /// from (§10), besides the built-in list and the relays in it.
     #[uniffi::constructor]
     pub fn new(
         data_dir: String,
@@ -838,11 +841,6 @@ impl Messenger {
         self.stop_waiting();
         if self.db().exists() {
             return Err(fail("There is already an account on this phone."));
-        }
-        if self.relay_list_urls.is_empty() {
-            return Err(fail(
-                "This build doesn't know where to find relays, so it can't link. Restore with your 24 words instead.",
-            ));
         }
         let link =
             veasna_core::net::NewDeviceLink::open(&self.relay_list_urls, qr).await.map_err(pair_error)?;

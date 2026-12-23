@@ -27,7 +27,7 @@ Plain meanings of the words used in PROTOCOL.md and the code.
 | **Relay** | A server that passes encrypted packets between devices that can't reach each other. |
 | **veasna-relay** | Our open-source relay. It is iroh-compatible, and adds a mailbox, rendezvous and lookup. |
 | **Home relay** | The relay a device stays connected to, so others can reach it. |
-| **Relay list** | The signed list of relays apps use by default. It can be updated without an app update. |
+| **Relay list** | The signed list of relays apps use by default. The newest one is built in, and it can be updated without an app update. |
 | **Mailbox** | Storage on a relay that holds envelopes for an offline device. |
 | **Pass** | A per-contact key that allows dropping mail in someone's mailbox. The relay never learns who holds it. |
 | **Rendezvous slot** | A numbered meeting point on a relay where two apps exchange pairing messages. |

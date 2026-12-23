@@ -14,7 +14,7 @@ def cli(*args):
 
 
 def start(d):
-    p = subprocess.Popen([BIN, "--data", os.path.join(TMP, d), "run"], stdin=subprocess.PIPE,
+    p = subprocess.Popen([BIN, "--data", os.path.join(TMP, d), "run", "--own-relays-only"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     q = queue.Queue()
     threading.Thread(target=lambda: [q.put(l.rstrip()) for l in p.stdout], daemon=True).start()

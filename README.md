@@ -71,6 +71,15 @@ Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test                     # unit tests + test vectors
 ```
 
+Try it: make an account and go online. No setup is needed, because the current relays are built in,
+and the public iroh relays step in if none of them can be reached
+([ADR 0007](docs/adr/0007-relays-out-of-the-box.md)).
+
+```bash
+cargo run -p veasna-cli -- --data /tmp/alice init --name Alice
+cargo run -p veasna-cli -- --data /tmp/alice run     # then type: help, status, link
+```
+
 The workspace holds three crates (see [ARCHITECTURE.md](ARCHITECTURE.md)):
 
 | Crate | What it is |

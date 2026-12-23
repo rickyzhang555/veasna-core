@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 pub mod partial;
 mod pins;
+mod public_relays;
 mod relay_admin;
 mod stickers;
 pub use relay_admin::AdminActionDone;
@@ -55,9 +56,13 @@ pub const VIA_DIRECT: &str = "direct P2P";
 /// How the endpoint reaches the world.
 #[derive(Clone, Debug, Default)]
 pub struct NetConfig {
-    /// Relays from the signed relay list (§10), plus any the user added. Empty: no relay at all
-    /// (LAN and direct addresses only). Plain public iroh relays are never used by default.
+    /// Relays the user added. The relays of the signed relay list (§10) are used besides these:
+    /// the list in the store, or the one built into this crate when that is newer.
     pub relays: Vec<RelayUrl>,
+    /// Use only `relays`, `mailboxes` and a list already in the store: not the built-in list, and
+    /// never the public iroh relays, which otherwise step in when no other relay works. With no
+    /// relays at all, this device is reached on the LAN and by direct addresses only.
+    pub own_relays_only: bool,
     /// Bind to this IPv4 address and port (port 0 = any).
     pub bind: Option<SocketAddr>,
     /// The app's version, sent in `hello` (§6.2).
@@ -67,8 +72,8 @@ pub struct NetConfig {
     /// Relay mailboxes this account keeps its offline mail in (PROTOCOL §9.2), at most 2. Their
     /// relays are added to `relays`.
     pub mailboxes: Vec<veasna_proto::mailbox::MailboxAddr>,
-    /// Where to fetch the signed relay list (§10) before this device has one: `relays.json` URLs.
-    /// Once it has a list, it also fetches from the relays in it, every 6 hours.
+    /// More places to fetch the signed relay list (§10) from: `relays.json` URLs. A device with a
+    /// list, such as the built-in one, also fetches from the relays in it, every 6 hours.
     pub relay_list_urls: Vec<String>,
     /// This device's name in plain words ("Lite on the command line"), shown to contacts in
     /// delivery reports (§4.5). Never an address. Empty: no name.
@@ -283,9 +288,16 @@ fn endpoint_id(key: &PublicKey) -> NetResult<iroh::EndpointId> {
 
 impl Node {
     /// Binds the endpoint with the device signing key and starts the accept and delivery loops.
-    pub async fn start(core: Core, cfg: NetConfig) -> NetResult<Arc<Self>> {
+    pub async fn start(mut core: Core, cfg: NetConfig) -> NetResult<Arc<Self>> {
         let secret = SecretKey::from_bytes(&core.endpoint_secret());
         let mut cfg = cfg;
+        // The list built into this crate is taken only when it is newer than the one in the store,
+        // so a new device, or a fork, has relays before it ever fetched a list.
+        if !cfg.own_relays_only
+            && let Err(e) = core.offer_relay_list(crate::relays::BUILT_IN_LIST, now_ms())
+        {
+            tracing::warn!("built-in relay list: {e}");
+        }
         // The signed relay list (§10) gives the relays, and the mailboxes unless the app chose some.
         let list = core.relay_list(now_ms()).ok().flatten();
         if let Some(list) = &list {
@@ -313,7 +325,12 @@ impl Node {
             let m = veasna_proto::mailbox::MailboxAddr { relay_url: url.to_string(), ..m.clone() };
             own_mailboxes.push((url, id, m));
         }
-        let relay_mode = if cfg.relays.is_empty() {
+        // No relay at all (a fork with its own list key and no list yet): the public ones, from
+        // the start. With relays, `public_relays_loop` steps in only when none of them works.
+        let public_now = cfg.relays.is_empty() && !cfg.own_relays_only;
+        let relay_mode = if public_now {
+            RelayMode::Custom(public_relays::relay_map())
+        } else if cfg.relays.is_empty() {
             RelayMode::Disabled
         } else {
             let map = RelayMap::empty();
@@ -329,30 +346,18 @@ impl Node {
         if let Some(addr) = cfg.bind {
             b = b.bind_addr(addr).map_err(|e| NetError::Bind(e.to_string()))?;
         }
+        let endpoint = b.bind().await.map_err(|e| NetError::Bind(e.to_string()))?;
         // §6.4: find devices by key at the list's pkarr services, and publish our home relay
         // there (never our addresses), so a contact whose card has no usable hint, or who moved
         // to another relay, is still found.
-        let mut lookups = 0;
-        for dns in list
+        let lookups: Vec<url::Url> = list
             .iter()
             .flat_map(|l| l.relays.iter())
             .filter(|r| r.has("dns"))
-            .filter_map(|r| r.dns.as_deref())
-        {
-            let Ok(u) = dns.parse::<url::Url>() else { continue };
-            if u.scheme() != "https" {
-                continue;
-            }
-            b = b
-                .address_lookup(
-                    iroh::address_lookup::PkarrPublisher::builder(u.clone())
-                        .addr_filter(iroh::address_lookup::AddrFilter::relay_only()),
-                )
-                .address_lookup(iroh::address_lookup::PkarrResolver::builder(u));
-            lookups += 1;
-        }
-        tracing::debug!("{lookups} address lookup service(s)");
-        let endpoint = b.bind().await.map_err(|e| NetError::Bind(e.to_string()))?;
+            .filter_map(|r| r.dns.as_deref()?.parse().ok())
+            .filter(|u: &url::Url| u.scheme() == "https")
+            .collect();
+        public_relays::set_lookups(&endpoint, &lookups, public_now)?;
         let (events, _) = broadcast::channel(256);
         let (transfers, _) = broadcast::channel(256);
         let node = Arc::new(Self {
@@ -392,6 +397,9 @@ impl Node {
             tokio::spawn(Self::mailbox_loop(node.clone(), url, id));
         }
         tokio::spawn(Self::relay_list_loop(node.clone(), cfg.relay_list_urls.clone()));
+        if !cfg.own_relays_only && !public_now {
+            tokio::spawn(Self::public_relays_loop(node.clone(), cfg.relays.clone(), lookups));
+        }
         tokio::spawn(Self::reputation_loop(node.clone()));
         tokio::spawn(Self::history_loop(node.clone()));
         tokio::spawn(Self::relay_admin_loop(node.clone()));
@@ -2781,7 +2789,8 @@ fn list_client() -> Result<reqwest::Client, String> {
 
 const NO_INTERNET: &str = "Linking needs the internet. Check the connection and try again.";
 
-/// Fetches and checks the signed relay list for a device that has no account yet.
+/// Fetches and checks the signed relay list for a device that has no account yet. When no URL
+/// gives one, it is the list built into this crate.
 pub async fn fetch_relay_list(urls: &[String]) -> NetResult<(String, veasna_proto::relay_list::RelayList)> {
     let client = list_client().map_err(NetError::Connect)?;
     for u in urls {
@@ -2793,6 +2802,9 @@ pub async fn fetch_relay_list(urls: &[String]) -> NetResult<(String, veasna_prot
         if let Some(list) = crate::relays::verify_list(&body, now_ms()) {
             return Ok((body, list));
         }
+    }
+    if let Some(list) = crate::relays::verify_list(crate::relays::BUILT_IN_LIST, now_ms()) {
+        return Ok((crate::relays::BUILT_IN_LIST.to_string(), list));
     }
     Err(NetError::Pairing(NO_INTERNET.into()))
 }
