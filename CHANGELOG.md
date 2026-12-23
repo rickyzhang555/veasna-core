@@ -4,7 +4,7 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 
 ## Unreleased
 
-- Nearby shake beacon (PROTOCOL §6.6.1): optional 46-byte `INBS` LAN beacon (`"INBS" ‖ session_pub ‖ shake_at_ms ‖ tcp_port`) with a ±10 s match window (`Nearby::shake`, `Nearby::note_shake`, `NearbyPerson::shake_at_ms`, `NearbyPerson::shake_match`). Matching shakes reply at most once per `(session_pub, shake_at_ms)` and per 5 s per address, and expire after the window passes so two shaking devices settle without looping.
+- Nearby shake beacon (PROTOCOL §6.6.1): optional 46-byte `INBS` LAN beacon (`"INBS" ‖ session_pub ‖ shake_at_ms ‖ tcp_port`) with a ±10 s match window (`Nearby::shake`, `Nearby::note_shake`, `NearbyPerson::shake_at_ms`, `NearbyPerson::shake_match`). Matching shakes reply at most once per `(session_pub, shake_at_ms)` and per 5 s per address, and expire after the window passes so two shaking devices settle without looping. No app uses it yet. By @rickyzhang555 (#89).
 - Relays work out of the box (PROTOCOL §10, ADR 0007): the newest signed relay list is built in (`relays::BUILT_IN_LIST`, `crates/veasna-core/relays.json`), so a fresh clone or a fork connects without setting a list URL, and a new device can be linked. When a device has no relay at all, or none of its relays works for a minute, it uses the public iroh relays and goes back once one of its own answers. New `NetConfig::own_relays_only` (CLI `--own-relays-only`) turns both off; `--relay-list` is now optional for `veasna-cli link`.
 - A pairing code connects both people at once (PROTOCOL §3.2): `Core::add_paired`, used by `Node::pair_wait` / `pair_join`, makes the other person a contact as soon as the code matches. Before, the contact stayed on "waiting" until a request and an answer had crossed, which could take hours when the other device couldn't be reached directly (for example Nokor IM at home behind its Mini LAN Agent). A new code also repairs a contact whose other side still waits.
 - Early Bird badge (PROTOCOL §2.6): bit 5 of an honour certificate, `honour::bits::EARLY_BIRD`, for some of the first people to use the app (amber disc with a white bird). Display only: endorsing still needs Trusted or a badge from bits 0–4 (`bits::RANKED`). Apps show it from the badge bits they already get (`ContactView.badges`, `ProfileView.badges`).
@@ -90,4 +90,4 @@ Plain-language notes for people who use or build on veasna-core. Newest first.
 - Honour badges: permanent badges signed by the project owner, shown next to a person's name.
 - The wire protocol is written down (PROTOCOL.md draft 0.2), with test vectors that anyone can
   check.
-- Contributor guide, architecture notes and instructions for AI coding agents.
+- Contributor guide and architecture notes.
