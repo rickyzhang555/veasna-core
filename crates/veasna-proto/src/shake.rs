@@ -240,6 +240,27 @@ pub struct ShakePeer {
     pub delta_ms: i64,
 }
 
+impl ShakePeer {
+    /// Treats the relay's answer as untrusted: checks both keys are valid 32-byte hex and returns
+    /// a sanitized copy with control and Unicode bidi characters stripped from `name` and `emoji`.
+    pub fn validate(&self) -> Result<Self> {
+        let is_key = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_key(&self.session_pub) {
+            return Err(Error::Malformed("invalid peer session_pub"));
+        }
+        if !is_key(&self.endpoint) {
+            return Err(Error::Malformed("invalid peer endpoint"));
+        }
+        Ok(Self {
+            session_pub: self.session_pub.to_ascii_lowercase(),
+            endpoint: self.endpoint.to_ascii_lowercase(),
+            name: clean_display(&self.name, MAX_NAME),
+            emoji: clean_display(&self.emoji, MAX_EMOJI),
+            delta_ms: self.delta_ms,
+        })
+    }
+}
+
 /// Relay → client shake response (PROTOCOL §9.9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShakeMatches {
@@ -298,5 +319,20 @@ mod tests {
         assert_eq!(emoji.split(' ').count(), 4);
         assert_eq!(words.split(", ").count(), 4);
         assert_eq!(clean_display("  A\u{202E}B\x07C  ", MAX_NAME), "ABC");
+
+        let peer = ShakePeer {
+            session_pub: "AA".repeat(32),
+            endpoint: "BB".repeat(32),
+            name: "  Al\u{202E}ice\x07  ".into(),
+            emoji: "👋\u{200F}".into(),
+            delta_ms: -200,
+        };
+        let cleaned = peer.validate().expect("valid peer");
+        assert_eq!(cleaned.name, "Alice");
+        assert_eq!(cleaned.emoji, "👋");
+        assert_eq!(cleaned.session_pub, "aa".repeat(32));
+        let mut bad = peer;
+        bad.endpoint = "short".into();
+        assert!(bad.validate().is_err());
     }
 }

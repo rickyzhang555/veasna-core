@@ -2624,23 +2624,43 @@ endpoint; a `session_pub` already held by another endpoint is refused.
   }
 ```
 
-- **Waiting & settling.** One `shake`, then optionally one `shake_wait` (up to 10 s, like
-  `rdv_wait`), answered when someone matches or when the entry expires. Each match is sent once to
-  each side, and receiving a match never triggers another `shake`.
-- **Who dials.** When a match arrives, the peer with the lexicographically lower `session_pub`
-  (compared as raw bytes) dials and is the Noise initiator (`I`); the other only answers (`R`).
-- **4-emoji SAS check (commit-then-reveal).** Right after `Noise_XX_25519_ChaChaPoly_SHA256`
-  finishes with handshake hash `h` (32 bytes) and ordered static keys `pk_I`, `pk_R`, both sides
-  draw a fresh 32-byte nonce (`r_I`, `r_R`):
-  1. Exchange commitments before revealing:
+- **Waiting & settling.** One `shake` is answered immediately with `shake_matches` (with
+  `peers: []` if nobody has matched yet). The client may then send one `shake_wait` (up to 10 s,
+  like `rdv_wait`), which is answered with `shake_matches` as soon as a peer matches, or with
+  `peers: []` when `wait_ms` expires or the entry ends. Each match is sent once to each side, and
+  receiving a match never triggers another `shake`.
+- **Challenge source.** Relay `welcome` frames carry `challenge` only from version 2. `shake`
+  requires a session with a `challenge`; a relay whose mailbox is off either omits `shake` from
+  its features (answering `unsupported`) or enables `v >= 2` with a `challenge` for `shake`.
+- **Channel & key verification.** Temporary endpoints talk over iroh using ALPN
+  `imcloud/shake/1`, `Noise_XX_25519_ChaChaPoly_SHA256` with prologue `"Veasna Shake v1"` (separate
+  from LAN Nearby), and §6.6.2 framing.
+  - The peer with the lexicographically lower `session_pub` (compared as raw bytes) dials and is
+    the Noise initiator (`I`); the other only answers (`R`).
+  - The dialler must verify the responder's static key equals the `session_pub` from its match.
+  - The responder must verify the caller's static key is one it was matched with.
+  - Both close the connection immediately if the check fails.
+- **4-emoji SAS check (commit-then-reveal).** Right after `Noise_XX` finishes with handshake hash
+  `h` (32 bytes) and ordered static keys `pk_I`, `pk_R`, both sides draw a fresh 32-byte nonce
+  (`r_I`, `r_R`) and exchange these JSON messages (§6.6.2 framing):
+
+| Message | JSON |
+|---|---|
+| Commitment | `{"t":"shake_commit","c":"<32-byte hex>"}` |
+| Reveal | `{"t":"shake_reveal","r":"<32-byte hex>"}` |
+| Confirm | `{"t":"shake_ok"}` |
+
+  1. Exchange `shake_commit` before revealing:
      `c_I = SHA-256("veasna-shake-commit-v1\0" ‖ "I" ‖ h ‖ pk_I ‖ pk_R ‖ r_I)`
      `c_R = SHA-256("veasna-shake-commit-v1\0" ‖ "R" ‖ h ‖ pk_I ‖ pk_R ‖ r_R)`
-  2. Wait for the peer's commitment, then exchange `r_I` and `r_R`. Verify in constant time.
+  2. Wait for the peer's `shake_commit`, then exchange `shake_reveal` and verify in constant time.
   3. Derive 4 emoji indices from §8's shared 64-emoji table:
      `sas = SHA-256("veasna-shake-sas-v1\0" ‖ h ‖ pk_I ‖ pk_R ‖ r_I ‖ r_R)[0..4]`, each byte mod 64.
+  4. Each side displays the 4 emoji and sends `shake_ok` only when its user confirms.
   - **One attempt per connection.** On mismatch, timeout, or "no", close the connection and drop the
     match; retrying requires a new shake with new keys.
-  - **No waves, messages, or cards** may be sent until the emoji check has finished on both sides.
+  - **No waves, messages, or cards** may be sent before both sides have sent and received
+    `shake_ok`; anything received earlier must be refused.
 - **Limits & hygiene.** Entries live 15 s in memory only and are never logged or written to disk.
   Proof of work is not used in v1. Relays enforce per-IP limits first, then per-connection and
   total caps; refused requests never consume a slot. When full, evict the oldest entries from the
