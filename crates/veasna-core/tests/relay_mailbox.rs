@@ -29,6 +29,7 @@ fn cfg(m: &MailboxAddr) -> NetConfig {
         bind: Some("127.0.0.1:0".parse().expect("addr")),
         mailboxes: vec![m.clone()],
         device_name: "test".into(),
+        own_relays_only: true,
         ..NetConfig::default()
     }
 }

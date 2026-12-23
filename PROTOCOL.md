@@ -2556,8 +2556,10 @@ Vector: `presence_beat`.
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra
-features. Lite uses only relays from the signed list, plus relays the user adds. Plain public iroh
-relays are **off** by default.
+features. Lite uses relays from the signed list, plus relays the user adds. It comes with the newest
+signed list built in, checked by the rules below like any other. Plain public iroh relays are the
+**last resort**: Lite uses them only while it has no relay at all, or none of its relays works, and
+goes back once one does. They keep no offline mail and serve no pairing slots.
 
 **Signed relay list:**
 

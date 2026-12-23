@@ -13,6 +13,7 @@ async fn node(name: &str) -> std::sync::Arc<Node> {
     let cfg = NetConfig {
         bind: Some("127.0.0.1:0".parse().expect("addr")),
         app: "test".into(),
+        own_relays_only: true,
         ..NetConfig::default()
     };
     Node::start(core, cfg).await.expect("node")
@@ -204,6 +205,7 @@ async fn lan_beacon_finds_a_contact() {
         let cfg = NetConfig {
             bind: Some("0.0.0.0:0".parse().expect("addr")),
             beacon: true,
+            own_relays_only: true,
             ..NetConfig::default()
         };
         Node::start(core, cfg).await.expect("node")
@@ -231,7 +233,11 @@ async fn a_restarted_contact_is_reached_at_its_new_port() {
     let db = db.to_str().expect("path");
     let a = node("Alice").await;
     let b_core = Core::create(Store::open(db, &[5; 32]).expect("store"), "Bob", now()).expect("account");
-    let cfg = || NetConfig { bind: Some("127.0.0.1:0".parse().expect("addr")), ..NetConfig::default() };
+    let cfg = || NetConfig {
+        bind: Some("127.0.0.1:0".parse().expect("addr")),
+        own_relays_only: true,
+        ..NetConfig::default()
+    };
     let b = Node::start(b_core, cfg()).await.expect("bob");
     link_up(&a, &b);
     let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());

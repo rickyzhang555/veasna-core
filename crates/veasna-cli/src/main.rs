@@ -46,15 +46,19 @@ enum Cmd {
         /// What the other device calls this one.
         #[arg(long, default_value = "Veasna Lite (command line)")]
         device_name: String,
-        /// Where to fetch the signed relay list (repeat for more).
-        #[arg(long = "relay-list", required = true)]
+        /// Where to fetch the signed relay list (repeat for more). None: the built-in list.
+        #[arg(long = "relay-list")]
         relay_list_urls: Vec<String>,
     },
     /// Go online and chat. Type `help` once it runs.
     Run {
-        /// A relay to use (repeat for more). None: LAN and direct addresses only.
+        /// A relay to use besides those in the signed relay list (repeat for more).
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Use only the relays given here (and a list this device already has): not the built-in
+        /// list, and never the public iroh relays. With none: LAN and direct addresses only.
+        #[arg(long)]
+        own_relays_only: bool,
         /// UDP port for QUIC (0 = any).
         #[arg(long, default_value_t = 0)]
         port: u16,
@@ -65,8 +69,8 @@ enum Cmd {
         /// `GET /imcloud/v1/caps` or `/veasna/v1/caps`). Repeat for a second one.
         #[arg(long = "mailbox")]
         mailboxes: Vec<String>,
-        /// Fetch the signed relay list from this `relays.json` URL (repeat for more). Once the
-        /// app has a list, it uses its relays, mailboxes and pairing slots.
+        /// Also fetch the signed relay list from this `relays.json` URL (repeat for more). The app
+        /// starts with the built-in list and asks the relays in it for a newer one.
         #[arg(long = "relay-list")]
         relay_list_urls: Vec<String>,
         /// Take Quick Drops (files and folders from own devices and contacts on the LAN) into
@@ -294,7 +298,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let core = Core::load(store(&cli.data, false)?).map_err(|e| e.to_string())?;
             println!("{}", core.phrase().as_str());
         }
-        Cmd::Run { relays, port, no_beacon, mailboxes, relay_list_urls, drop_dir } => {
+        Cmd::Run { relays, own_relays_only, port, no_beacon, mailboxes, relay_list_urls, drop_dir } => {
             let core = Core::load(store(&cli.data, false)?).map_err(|e| e.to_string())?;
             let relays = relays
                 .iter()
@@ -302,6 +306,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .collect::<Result<Vec<_>, _>>()?;
             let cfg = NetConfig {
                 relays,
+                own_relays_only,
                 bind: Some(([0, 0, 0, 0], port).into()),
                 app: format!("veasna-cli {}", env!("CARGO_PKG_VERSION")),
                 lease_rank: Some(1),
