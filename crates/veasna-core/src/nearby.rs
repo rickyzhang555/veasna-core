@@ -1143,7 +1143,11 @@ mod tests {
         assert_eq!(s.people[1].shake_at_ms, None);
 
         // A stale shake outside ±SHAKE_WINDOW_S does not match.
-        assert!(a.note_shake(&bk, t_a + (nb::SHAKE_WINDOW_S as i64 + 5) * 1000, ([127, 0, 0, 1], b.port()).into()));
+        assert!(a.note_shake(
+            &bk,
+            t_a + (nb::SHAKE_WINDOW_S as i64 + 5) * 1000,
+            ([127, 0, 0, 1], b.port()).into()
+        ));
         assert!(!person(&a, &bk).expect("b").shake_match);
     }
 }
