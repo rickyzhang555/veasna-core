@@ -601,6 +601,27 @@ impl Core {
         self.add_card(c, note, now_ms)
     }
 
+    /// Adds someone this device just swapped a pairing code with (PROTOCOL §3.2): a contact at
+    /// once, with nothing to wait for, because the code proves both people agreed. Our request
+    /// still goes, once: it tells their app, and unlocks one that waits for us (they approved us
+    /// long ago, or an older app that only asks). At most one accept comes back, and an accept is
+    /// never answered. Someone blocked here stays blocked.
+    pub fn add_paired(&mut self, link: &str, now_ms: i64) -> Result<PublicKey> {
+        let c = card::parse_link(link, now_ms)?;
+        let (root, name) = (c.root_pub, c.name.clone());
+        let before = self.contact_state(&root)?;
+        self.add_card(c, "", now_ms)?;
+        match before {
+            // `add_card` answered their request: approved, accept sent.
+            Some(ContactState::RequestedIn) => return Ok(root),
+            // `add_card` did nothing: a new code repairs a contact whose app still waits for us.
+            Some(ContactState::Approved) => self.send_request(&root, "", now_ms)?,
+            _ => self.upsert_contact(&root, Some(&name), ContactState::Approved, "", now_ms)?,
+        }
+        self.welcome_notes(&root, now_ms)?;
+        Ok(root)
+    }
+
     /// Adds the person of a verified card and asks them to chat (§3.3).
     pub(crate) fn add_card(&mut self, c: card::Card, note: &str, now_ms: i64) -> Result<PublicKey> {
         if note.chars().count() > MAX_REQUEST_NOTE {
@@ -640,6 +661,12 @@ impl Core {
         self.store
             .db
             .execute("UPDATE contacts SET hints = ?2 WHERE root = ?1", params![&c.root_pub[..], hints])?;
+        self.send_request(&c.root_pub, note, now_ms)?;
+        self.note_request_sent(&c.root_pub, note, now_ms, 0, now_ms)?;
+        Ok(c.root_pub)
+    }
+
+    fn send_request(&mut self, to: &PublicKey, note: &str, now_ms: i64) -> Result<()> {
         let body = Body::note(|b| {
             b.contact_request = Some(ContactRequest {
                 note: note.into(),
@@ -647,9 +674,8 @@ impl Core {
             });
             b.sender_name = Some(self.name.clone()).filter(|n| !n.is_empty());
         });
-        self.send(&c.root_pub, Kind::Edit, &body, false, now_ms)?;
-        self.note_request_sent(&c.root_pub, note, now_ms, 0, now_ms)?;
-        Ok(c.root_pub)
+        self.send(to, Kind::Edit, &body, false, now_ms)?;
+        Ok(())
     }
 
     /// Remembers that we asked someone to chat: the note, when, how often, and the relays we could
@@ -707,14 +733,7 @@ impl Core {
             if !reachable_anew && now_ms - rec.at_ms < wait {
                 continue;
             }
-            let body = Body::note(|b| {
-                b.contact_request = Some(ContactRequest {
-                    note: rec.note.clone(),
-                    certs_hex: vec![hex::encode(self.cert.to_bytes())],
-                });
-                b.sender_name = Some(self.name.clone()).filter(|n| !n.is_empty());
-            });
-            self.send(&root, Kind::Edit, &body, false, now_ms)?;
+            self.send_request(&root, &rec.note, now_ms)?;
             self.note_request_sent(&root, &rec.note, rec.first_ms, rec.tries.saturating_add(1), now_ms)?;
             sent += 1;
         }

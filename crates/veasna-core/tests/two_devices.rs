@@ -543,6 +543,91 @@ fn an_unanswered_request_goes_again_less_and_less_often_then_stops() {
     assert!(sent.len() < 40, "{}", sent.len());
 }
 
+/// Runs both apps until nothing moves; returns how many envelopes that took. Fails when it never
+/// goes quiet.
+fn settle(a: &mut Core, b: &mut Core, mut t: i64) -> usize {
+    let mut moved = 0;
+    for _ in 0..8 {
+        a.resend_requests(t).expect("resend");
+        b.resend_requests(t).expect("resend");
+        let n: usize = [a.due(t).expect("due"), b.due(t).expect("due")]
+            .iter()
+            .flatten()
+            .map(|o| o.envelopes.len())
+            .sum();
+        if n == 0 {
+            return moved;
+        }
+        moved += n;
+        carry(a, b, t + 1);
+        carry(b, a, t + 2);
+        t += 10;
+    }
+    panic!("the two sides never settle ({moved} envelopes)");
+}
+
+fn state_of(c: &Core, other: &Core) -> ContactState {
+    let root = hex::encode(other.root());
+    c.contacts().expect("c").into_iter().find(|c| c.root_hex == root).expect("a contact").state
+}
+
+#[test]
+fn a_pairing_code_connects_both_at_once_and_settles() {
+    // PROTOCOL §3.2: nothing has travelled yet and both can already write.
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let (la, lb) = (a.card_link("", &[], T0).expect("link"), b.card_link("", &[], T0).expect("link"));
+    let b_root = a.add_paired(&lb, T0).expect("add");
+    let a_root = b.add_paired(&la, T0).expect("add");
+    assert_eq!(state_of(&a, &b), ContactState::Approved);
+    assert_eq!(state_of(&b, &a), ContactState::Approved);
+    a.send_text(&b_root, "hello", None, T0 + 1).expect("write at once");
+    let n = settle(&mut a, &mut b, T0 + 2);
+    assert!(n <= 16, "{n} envelopes for one pairing");
+    assert_eq!(b.messages(&a_root, 5).expect("m")[0].text, "hello");
+    // A day later there is nothing to ask again.
+    assert_eq!(settle(&mut a, &mut b, T0 + 86_400_000), 0);
+}
+
+#[test]
+fn a_pairing_code_unlocks_a_side_that_still_waits() {
+    // The two start out disagreeing: Bob's app is older and only asks after the code.
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let (la, lb) = (a.card_link("", &[], T0).expect("link"), b.card_link("", &[], T0).expect("link"));
+    a.add_paired(&lb, T0).expect("add");
+    b.add_contact(&la, "", T0).expect("add");
+    assert_eq!(state_of(&b, &a), ContactState::RequestedOut);
+    settle(&mut a, &mut b, T0 + 1);
+    assert_eq!((state_of(&a, &b), state_of(&b, &a)), (ContactState::Approved, ContactState::Approved));
+
+    // Alice approved Carol long ago and Carol never heard of it: a new code repairs that.
+    let mut c = core("Carol");
+    let lc = c.card_link("", &[], T0).expect("link");
+    c.add_contact(&la, "", T0).expect("add");
+    carry(&mut c, &mut a, T0 + 20);
+    a.accept_contact(&c.root(), T0 + 21).expect("accept");
+    lose(&mut a, T0 + 22);
+    assert_eq!((state_of(&a, &c), state_of(&c, &a)), (ContactState::Approved, ContactState::RequestedOut));
+    a.add_paired(&lc, T0 + 30).expect("again");
+    settle(&mut a, &mut c, T0 + 31);
+    assert_eq!(state_of(&c, &a), ContactState::Approved);
+}
+
+#[test]
+fn a_pairing_code_answers_a_waiting_request_and_never_unblocks() {
+    let (mut a, mut b) = (core("Alice"), core("Bob"));
+    let (la, lb) = (a.card_link("", &[], T0).expect("link"), b.card_link("", &[], T0).expect("link"));
+    b.add_contact(&la, "hi", T0).expect("add");
+    carry(&mut b, &mut a, T0 + 1);
+    assert_eq!(state_of(&a, &b), ContactState::RequestedIn);
+    a.add_paired(&lb, T0 + 2).expect("add");
+    settle(&mut a, &mut b, T0 + 3);
+    assert_eq!((state_of(&a, &b), state_of(&b, &a)), (ContactState::Approved, ContactState::Approved));
+
+    a.block(&b.root(), T0 + 100).expect("block");
+    assert!(matches!(a.add_paired(&lb, T0 + 101), Err(Error::Blocked)));
+    assert_eq!(state_of(&a, &b), ContactState::Blocked);
+}
+
 /// Carries the files of `envs` from `a` to `b` the way a push's `need` does (§6.2).
 fn carry_blobs(a: &Core, b: &mut Core, envs: &[veasna_proto::envelope::Envelope], now: i64) -> Vec<Event> {
     let mut events = Vec::new();

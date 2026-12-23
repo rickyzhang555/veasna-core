@@ -2001,7 +2001,7 @@ impl Node {
         })?;
         let root = self
             .core()
-            .add_contact(&link, "", now_ms())
+            .add_paired(&link, now_ms())
             .map_err(|e| NetError::Pairing(format!("Paired, but their card can't be used: {e}.")))?;
         self.kick();
         Ok(root)

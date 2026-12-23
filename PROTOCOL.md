@@ -665,8 +665,12 @@ slot, so a guesser gets one try in 100 000. Relay messages for slots are defined
 veasna-relay's PROTOCOL.md ("rendezvous"): the creator sends `rdv_open` and reads out the slot
 it gets; the joiner sends `rdv_join`. Each side sends its SPAKE2 message and then its sealed card
 as `rdv_send` data (the base64 text above), reads the other's with `rdv_wait`, and ends with
-`rdv_close` (`done`, or `wrong_code` when the card fails to open). Both then add the other's card
-(§3.3); the two requests cross, so both are approved without a question. Lite v0.1 always makes
+`rdv_close` (`done`, or `wrong_code` when the card fails to open). The code
+proves that both people agreed, so each side then adds the other's card as an **approved** contact at
+once, without waiting for an answer, and sends its `contact_request` (§3.3) once. The request tells
+the other app, and unlocks one that still waits: an older app that only asks, or one whose earlier
+approval got lost (so it goes even when the contact was approved already). A blocked person stays
+blocked. Lite v0.1 always makes
 relay codes, and can't join a local-network code (990–999) yet: that meeting point is not
 specified here.
 
