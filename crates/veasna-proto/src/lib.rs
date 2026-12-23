@@ -14,21 +14,25 @@ pub mod envelope;
 mod error;
 pub mod frames;
 pub mod group;
+pub mod group_admin;
 pub mod honour;
 pub mod identity;
 pub mod link;
 pub mod links;
 pub mod mailbox;
+pub mod media;
 pub mod mldsa;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nearby;
 pub mod pairing;
+pub mod pins;
 pub mod pq;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quickdrop;
 pub mod relay_admin;
 pub mod relay_list;
 pub mod rep;
+pub mod sticker;
 mod util;
 
 pub use error::{Error, Result};

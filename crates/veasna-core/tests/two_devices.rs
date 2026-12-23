@@ -391,6 +391,42 @@ fn a_voice_message_and_its_played_note() {
 }
 
 #[test]
+fn a_sticker_travels_as_a_reference() {
+    // PROTOCOL §5.6: the emoji is the text, the reference arrives whole, and a broken or P2P one
+    // can't be sent.
+    use veasna_core::stickers::Sticker;
+    let (mut a, mut b) = friends();
+    let st = Sticker {
+        src: "server:im.example.org".into(),
+        pack: "cats".into(),
+        id: "wave".into(),
+        sha256: "ab".repeat(32),
+        size: 4000,
+        w: 512,
+        h: 384,
+        emoji: "👋".into(),
+        kind: "webp".into(),
+        relays: vec![],
+    };
+    let bad = Sticker { pack: "Cats!".into(), ..st.clone() };
+    assert!(a.send_sticker(&b.root(), bad, None, T0 + 10).is_err(), "not a valid reference");
+    let p2p = Sticker { src: format!("p2p:{}", "cd".repeat(32)), ..st.clone() };
+    assert!(a.send_sticker(&b.root(), p2p, None, T0 + 10).is_err(), "P2P packs come later");
+
+    let first = a.send_text(&b.root(), "hi", None, T0 + 10).expect("text");
+    let sent = a.send_sticker(&b.root(), st.clone(), Some(first.id), T0 + 11).expect("sticker");
+    assert_eq!((sent.text.as_str(), sent.sticker.as_ref()), ("👋", Some(&st)));
+    assert_eq!(sent.reply_to_id, Some(first.id));
+    assert!(sent.file.is_none());
+
+    carry(&mut a, &mut b, T0 + 12);
+    let got = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    assert_eq!(got.text, "👋");
+    assert_eq!(got.sticker, Some(st));
+    assert!(got.reply_to_id.is_some());
+}
+
+#[test]
 fn key_records_turn_wraps_hybrid() {
     // PROTOCOL §2.4: once a contact's device published its ML-KEM record, our wraps to it are
     // hybrid; before that they stay classic, so an older app can still open them.
@@ -663,6 +699,19 @@ fn a_big_file_streams_in_and_out_one_part_at_a_time() {
     assert_eq!(open_file(&plan, |sha| b.blob(sha), &mut out).expect("open"), plain.len() as u64);
     assert_eq!(out, plain);
 
+    // A player reads it by ranges (§5.5): within a chunk, across chunks, across the two parts,
+    // and at the end.
+    for (at, n) in [(0u64, 10usize), (65_530, 20), (part as u64 - 5, 300), (plain.len() as u64 - 3, 10)] {
+        let got = b.read_range(m.id, at, n).expect("range").expect("here");
+        let end = (at as usize + n).min(plain.len());
+        // A read stops at the end of a part: the rest comes with the next one.
+        let end = if (at as usize) < part { end.min(part) } else { end };
+        assert_eq!(&got[..], &plain[at as usize..end], "at {at}");
+    }
+    assert!(b.read_range(m.id, plain.len() as u64, 10).expect("past the end").expect("end").is_empty());
+    let big = b.read_range(m.id, 0, usize::MAX).expect("capped").expect("here");
+    assert_eq!(big.len(), veasna_core::media::MAX_RANGE);
+
     // Bob forwards it back to Alice: same blobs, no new encryption.
     let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
     let f = fwd.file.expect("file");
@@ -670,4 +719,81 @@ fn a_big_file_streams_in_and_out_one_part_at_a_time() {
         (f.sha256_hex, f.size, f.available),
         (sent.file.expect("f").sha256_hex, plain.len() as u64, true)
     );
+}
+
+#[test]
+fn a_video_carries_its_preview_and_a_forward_keeps_it() {
+    // PROTOCOL §5.4: size, length and a tiny picture go in `blob`, so the chat can show the
+    // video's frame at its size before the file is here.
+    use veasna_core::media::{FileMeta, Preview};
+    let (mut a, mut b) = friends();
+    let thumb = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[3u8; 600][..]].concat();
+    let preview = Preview {
+        width: Some(1280),
+        height: Some(720),
+        duration_ms: Some(12_345),
+        thumb: Some(thumb.clone()),
+    };
+    let meta = FileMeta { caption: Some("look"), preview, ..FileMeta::named("video.mp4", "video/mp4") };
+    let sent = a.send_media(&b.root(), b"mp4 bytes", meta, T0 + 10).expect("send");
+    let p = sent.file.as_ref().and_then(|f| f.preview.clone()).expect("own preview");
+    assert_eq!((p.width, p.height, p.duration_ms), (Some(1280), Some(720), Some(12_345)));
+    assert_eq!(sent.text, "look");
+
+    let envs = a.due(T0 + 11).expect("due")[0].envelopes.clone();
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let f = m.file.as_ref().expect("file");
+    assert!(!f.available, "the preview shows before the file is here");
+    assert!(b.read_range(m.id, 0, 10).expect("read").is_none(), "nothing to play yet");
+    let p = f.preview.clone().expect("preview");
+    assert_eq!((p.width, p.height, p.duration_ms), (Some(1280), Some(720), Some(12_345)));
+    let as_sent = veasna_proto::body::BlobRef { thumb_b64: p.thumb_b64, ..Default::default() };
+    assert_eq!(Preview::of(&as_sent).thumb, Some(thumb));
+
+    // A plain file shows no preview, even when a sender put one on it.
+    let meta = FileMeta {
+        preview: Preview { width: Some(10), height: Some(10), ..Default::default() },
+        ..FileMeta::named("notes.pdf", "application/pdf")
+    };
+    let pdf = a.send_media(&b.root(), b"%PDF", meta, T0 + 12).expect("pdf");
+    assert!(pdf.file.expect("f").preview.is_none());
+
+    // Forwarding keeps the whole `blob`, preview and all.
+    carry_blobs(&a, &mut b, &envs, T0 + 14);
+    assert_eq!(&b.read_range(m.id, 4, 100).expect("read").expect("here now")[..], b"bytes");
+    let fwd = b.forward_file(m.id, &a.root(), T0 + 20).expect("forward");
+    assert_eq!(fwd.file.and_then(|f| f.preview).and_then(|p| p.width), Some(1280));
+}
+
+#[test]
+fn a_video_plays_from_the_chunks_that_arrived() {
+    // PROTOCOL §5.5: each chunk opens on its own, before the whole blob is here.
+    use std::sync::Arc;
+    use veasna_core::net::partial::Partials;
+    let (mut a, mut b) = friends();
+    let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = a.send_file(&b.root(), &plain, "video.mp4", "video/mp4", T0 + 10).expect("send");
+    let sha = sent.file.expect("f").sha256_hex;
+    carry(&mut a, &mut b, T0 + 11);
+    let m = b.messages(&a.root(), 5).expect("m").pop().expect("message");
+    let blob = a.blob(&sha).expect("blob").expect("a has it");
+
+    let arriving = Arc::new(Partials::default());
+    let incoming = arriving.start(&sha, blob.len());
+    let get = |s: &str| arriving.get(s);
+    assert!(b.read_range_from(m.id, 0, 10, &get).expect("read").is_none(), "nothing yet");
+    // The header and two whole chunks (12 + 2 × 65 552 bytes) and a bit of the third.
+    incoming.push(&blob[..12 + 2 * 65_552 + 100]);
+    let got = b.read_range_from(m.id, 65_000, 200_000, &get).expect("read").expect("some");
+    assert_eq!(&got[..], &plain[65_000..131_072], "up to where whole chunks end");
+    assert!(b.read_range_from(m.id, 131_072, 10, &get).expect("read").is_none(), "chunk 2 isn't whole");
+    // A chunk with a changed byte doesn't open: nothing unchecked reaches the player.
+    drop(incoming);
+    let bent = Arc::new(Partials::default());
+    let mut bad = blob[..12 + 65_552].to_vec();
+    bad[40] ^= 1;
+    let held = bent.start(&sha, blob.len());
+    held.push(&bad);
+    assert!(b.read_range_from(m.id, 0, 10, &|s| bent.get(s)).is_err());
 }

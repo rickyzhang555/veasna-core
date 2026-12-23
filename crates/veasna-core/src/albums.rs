@@ -80,12 +80,14 @@ mod tests {
                 multi_part: false,
                 parts_here: 1,
                 parts_total: 1,
+                preview: None,
             }),
             voice: None,
             listened: false,
             sender_hex: from.into(),
             sender_name: String::new(),
             album_id: 0,
+            sticker: None,
         }
     }
 

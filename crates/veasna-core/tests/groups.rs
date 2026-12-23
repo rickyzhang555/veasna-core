@@ -92,7 +92,12 @@ fn a_group_of_three_where_two_are_strangers() {
     assert_eq!((g2.epoch, g2.members.len()), (2, 2));
     carry(&mut a, &mut b, T0 + 31);
     assert_eq!(b.group(&uid).expect("g").expect("g").epoch, 2);
-    assert!(a.due(T0 + 31).expect("due").iter().all(|o| o.device_sign_pub != c.cert().device_sign_pub));
+    // Chan gets only the note that he was taken out (§4.8.9), never the key.
+    carry(&mut a, &mut c, T0 + 31);
+    let cg = c.group(&uid).expect("g").expect("g");
+    assert!(cg.removed && cg.left, "{cg:?}");
+    assert_eq!(cg.epoch, 1, "no key of epoch 2");
+    assert!(!c.is_group(&uid).expect("c"));
     b.send_text(&uid, "Just us", None, T0 + 32).expect("send");
     assert!(
         b.due(T0 + 32).expect("due").iter().all(|o| o.device_sign_pub != c.cert().device_sign_pub

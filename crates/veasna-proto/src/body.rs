@@ -28,6 +28,17 @@ pub struct BlobRef {
     /// The other parts of a file over 32 MiB, in order, after `sha256_hex` (part 0). PROTOCOL §5.3.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub parts: Option<Vec<String>>,
+    /// Preview of a photo, video or audio clip sent as media (PROTOCOL §5.4); check them with
+    /// [`crate::media::Preview::of`]. A field of the wrong type reads as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub duration_ms: Option<u64>,
+    /// A tiny JPEG, standard base64.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub thumb_b64: Option<String>,
 }
 
 /// A voice message's extra facts, next to its audio `blob`. PROTOCOL §5.1.
@@ -207,6 +218,29 @@ pub struct P2pSyncEntry {
 pub struct P2pSync {
     #[serde(default)]
     pub entries: Vec<P2pSyncEntry>,
+    /// Chat notification mutes (§7.1.2). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted: Vec<MuteEntry>,
+}
+
+/// One chat's notification mute in the own-device snapshot. PROTOCOL §7.1.2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuteEntry {
+    /// The chat id of §7.1.1.
+    pub chat_id: u64,
+    /// Muted until then (ms); 0: not muted.
+    #[serde(default)]
+    pub until_ms: i64,
+    /// When the account changed it, on the device that did.
+    pub updated_ms: i64,
+}
+
+/// A private per-conversation background (§7.1.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wallpaper {
+    pub chat_id: u64,
+    pub updated_ms: i64,
+    pub value: String,
 }
 
 /// The body fields Lite v0.1 sends or reads. Everything else is ignored.
@@ -276,15 +310,43 @@ pub struct Body {
     /// "I played these voice messages" (envelope ids, §5.1). Alone in a note.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub voice_played: Option<Vec<String>>,
+    /// A sticker: a reference to a file in a pack, on a `message` whose `text` is its emoji (§5.6).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sticker: Option<crate::sticker::Sticker>,
+    /// Private background for one chat on linked devices.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub wallpaper: Option<Wallpaper>,
     /// Contacts on all own devices (§7.1).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub p2p_sync: Option<P2pSync>,
+    /// Asks an approved contact to join a group (§4.8.8). Alone in a 1:1 note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_invite: Option<crate::group_admin::GroupInvite>,
+    /// The answer to a `group_invite` (§4.8.8). Alone in a 1:1 note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_invite_reply: Option<crate::group_admin::GroupInviteReply>,
+    /// "Your account is no longer in this group" (§4.8.9). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_removed: Option<crate::group_admin::GroupRemoved>,
+    /// What the sending device's app supports (§4.8.10). Alone in a note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub device_caps: Option<crate::group_admin::DeviceCaps>,
+    /// The successor asks the members to replace an owner who is gone (§4.8.7.1). Alone in a
+    /// group note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_succession_ask: Option<crate::group_admin::GroupSuccessionAsk>,
+    /// A member's signed vote for the successor (§4.8.7.1). Alone in a group note.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group_succession_vote: Option<crate::group_admin::GroupSuccessionVote>,
     /// Relay admin invites for the account's other devices (§9.7.1). Own notes only.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub relay_admin_share: Option<Vec<crate::relay_admin::AdminShare>>,
     /// Relays (URLs) the sending device is now an admin of, so the others stop inviting it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub relay_admin_done: Option<Vec<String>>,
+    /// Personal pins on all own devices (§7.4). Own notes only.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub own_pins: Option<crate::pins::OwnPins>,
 }
 
 /// The longest text one message carries, in characters. A longer text goes as several messages
@@ -334,6 +396,13 @@ impl Body {
             p2p_only: Some(true),
             ..Self::default()
         }
+    }
+
+    /// A sticker message: `text` is the sticker's emoji, so apps without stickers show that (§5.6).
+    pub fn sticker(sticker: crate::sticker::Sticker, sender_name: Option<&str>) -> Self {
+        let mut b = Self::text(&sticker.emoji, sender_name);
+        b.sticker = Some(sticker);
+        b
     }
 
     /// A note carrying one control field (the one-field rule, §4.5).

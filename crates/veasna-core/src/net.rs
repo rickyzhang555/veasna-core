@@ -20,7 +20,10 @@ use veasna_proto::mailbox;
 use veasna_proto::pairing;
 use zeroize::Zeroizing;
 
+pub mod partial;
+mod pins;
 mod relay_admin;
+mod stickers;
 pub use relay_admin::AdminActionDone;
 
 /// The ALPN of the direct transport (PROTOCOL §6.1).
@@ -145,6 +148,8 @@ pub struct Node {
     transfers: broadcast::Sender<TransferEvent>,
     /// Blob sha256 hashes the user explicitly cancelled; skipped until resumed.
     cancelled_transfers: Mutex<HashSet<String>>,
+    /// Blobs arriving now, readable before they are whole (§5.5).
+    partials: Arc<partial::Partials>,
     kick: Notify,
     /// Envelopes being pushed to a device right now, `(device, env id)`: a round never waits
     /// for them, and never pushes them twice.
@@ -368,6 +373,7 @@ impl Node {
             presence: Mutex::new(HashMap::new()),
             beat_relays: Mutex::new(HashMap::new()),
             beats_sent: Mutex::new(HashMap::new()),
+            partials: Arc::default(),
             goodbye_at: Mutex::new(None),
             statuses: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
@@ -389,6 +395,7 @@ impl Node {
         tokio::spawn(Self::reputation_loop(node.clone()));
         tokio::spawn(Self::history_loop(node.clone()));
         tokio::spawn(Self::relay_admin_loop(node.clone()));
+        tokio::spawn(Self::pins_loop(node.clone()));
         if let Some(dir) = cfg.quick_drop {
             match crate::quickdrop::QuickDrop::start(&node, dir).await {
                 Ok(q) => {
@@ -476,6 +483,25 @@ impl Node {
     }
 
     /// Cancels an active or pending blob transfer by its `sha256_hex`.
+    /// Plaintext of a message's file from `offset` for a player, also from a part that is
+    /// arriving right now (§5.5). `None`: not here yet; the part that holds `offset` is then asked
+    /// for first in the next `need`. See [`Core::read_range`].
+    pub fn read_range(
+        &self,
+        message_id: i64,
+        offset: u64,
+        max_len: usize,
+    ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        let core = self.core();
+        let got = core.read_range_from(message_id, offset, max_len, &|sha| self.partials.get(sha))?;
+        if got.is_none()
+            && let Some(sha) = core.part_at(message_id, offset)?
+        {
+            self.partials.want_first(&sha);
+        }
+        Ok(got)
+    }
+
     pub fn cancel_transfer(&self, sha256_hex: &str) {
         let sha = sha256_hex.to_ascii_lowercase();
         self.cancelled_transfers.lock().unwrap_or_else(|p| p.into_inner()).insert(sha.clone());
@@ -585,10 +611,13 @@ impl Node {
             return frames::decode_payload(t, payload).map_err(|e| NetError::Protocol(e.to_string()));
         }
 
-        let mut payload = vec![0u8; len];
-        stalled(async { recv.read_exact(&mut payload[..64]).await.map_err(io) }).await?;
-        let sha = std::str::from_utf8(&payload[..64]).unwrap_or("").to_ascii_lowercase();
+        let mut head = [0u8; 64];
+        stalled(async { recv.read_exact(&mut head).await.map_err(io) }).await?;
+        let sha = std::str::from_utf8(&head).unwrap_or("").to_ascii_lowercase();
         let total = (len - 64) as u64;
+        // The bytes collect where a player can read them as they come (§5.5).
+        let incoming = self.partials.start(&sha, len - 64);
+        let mut step = vec![0u8; BLOB_CHUNK];
         let started = Instant::now();
         let mut last_emit = started;
         self.emit_transfer(&sha, TransferDirection::Receive, 0, total, started, TransferState::Active);
@@ -607,9 +636,8 @@ impl Node {
                 return Err(NetError::Cancelled);
             }
             let end = (offset + BLOB_CHUNK).min(len);
-            if let Err(e) =
-                stalled(async { recv.read_exact(&mut payload[offset..end]).await.map_err(io) }).await
-            {
+            let piece = &mut step[..end - offset];
+            if let Err(e) = stalled(async { recv.read_exact(piece).await.map_err(io) }).await {
                 self.emit_transfer(
                     &sha,
                     TransferDirection::Receive,
@@ -620,6 +648,7 @@ impl Node {
                 );
                 return Err(e);
             }
+            incoming.push(&step[..end - offset]);
             offset = end;
             if last_emit.elapsed() >= PROGRESS_EVERY {
                 last_emit = Instant::now();
@@ -633,7 +662,10 @@ impl Node {
                 );
             }
         }
-        let decoded = frames::decode_payload(t, payload).map_err(|e| {
+        // The same checks as `frames::decode_payload`, without copying the blob again.
+        let bytes = incoming.finish();
+        let mut sha256 = [0u8; 32];
+        if hex::decode_to_slice(&sha, &mut sha256).is_err() || veasna_proto::sha256(&[&bytes]) != sha256 {
             self.emit_transfer(
                 &sha,
                 TransferDirection::Receive,
@@ -642,8 +674,9 @@ impl Node {
                 started,
                 TransferState::Failed,
             );
-            NetError::Protocol(e.to_string())
-        })?;
+            return Err(NetError::Protocol("blob does not match its hash".into()));
+        }
+        let decoded = Frame::Blob { sha256, bytes };
         self.emit_transfer(&sha, TransferDirection::Receive, total, total, started, TransferState::Done);
         Ok(decoded)
     }
@@ -908,11 +941,15 @@ impl Node {
             }
             // Files of messages we now hold (only approved senders' messages are stored, so an
             // unapproved sender is asked for nothing).
-            core.wanted_blobs(&envelopes)
+            let mut wanted = core
+                .wanted_blobs(&envelopes)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|sha| !self.is_transfer_cancelled(sha))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // A part someone is waiting to play comes first (§5.5).
+            self.partials.order(&mut wanted);
+            wanted
         };
         write_msg(&mut send, &Message::Need { blobs: wanted.clone() }).await?;
         loop {
@@ -997,6 +1034,10 @@ impl Node {
             }
             if let Err(e) = self.core().announce_pq_sig(now_ms()) {
                 tracing::debug!("post-quantum signature records: {e}");
+            }
+            // Group healing rekeys, invites going again and capability notes (§4.8.7–§4.8.10).
+            if let Err(e) = self.core().run_group_tasks(now_ms()) {
+                tracing::debug!("group tasks: {e}");
             }
             // Unanswered contact requests go again, above all once we can be reached (§3.3).
             match self.core().resend_requests(now_ms()) {
@@ -2717,6 +2758,11 @@ impl RelaySessionV2 {
         let _ = self.inner.send.finish();
         self.inner.conn.close(0u32.into(), b"done");
     }
+}
+
+/// An HTTPS client with the built-in root certificates (relay lists, sticker files).
+pub(crate) fn https_client() -> Result<reqwest::Client, String> {
+    list_client()
 }
 
 fn list_client() -> Result<reqwest::Client, String> {

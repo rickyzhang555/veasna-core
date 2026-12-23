@@ -13,14 +13,20 @@ mod error;
 pub mod files;
 mod history;
 mod lanaddr;
+pub mod link_preview;
 pub mod loopback;
+pub mod media;
+pub mod mute;
 mod names;
 pub mod nearby;
 pub mod net;
 mod own;
 mod people;
+mod pins;
+mod wallpaper;
 pub use names::{DirSettings, NameView};
 pub use veasna_proto::body::resample_waveform;
+mod group_admin;
 mod groups;
 mod pq;
 mod pqsig;
@@ -28,8 +34,11 @@ pub mod quickdrop;
 pub mod relay_admin;
 pub mod relays;
 pub mod status;
+pub mod sticker_maker;
+pub mod stickers;
 mod store;
 mod voice;
+pub use group_admin::GroupInviteView;
 pub use groups::{Group, GroupMember};
 pub use pq::PqStatus;
 
@@ -122,6 +131,10 @@ pub struct Contact {
     pub avatar: Option<String>,
     /// Their badges (§2.6), 0 for none.
     pub badges: u32,
+    /// Notifications for this chat are muted until then (ms, §7.1.2); 0: not muted. The time may
+    /// have passed (the mute ran out).
+    #[serde(default)]
+    pub muted_until_ms: i64,
 }
 
 /// A chat message as the UI shows it.
@@ -160,6 +173,9 @@ pub struct Message {
     /// (worked out locally by [`albums::mark_albums`], never sent).
     #[serde(default)]
     pub album_id: i64,
+    /// A sticker message: the checked reference; its `text` is the sticker's emoji (§5.6).
+    #[serde(default)]
+    pub sticker: Option<veasna_proto::sticker::Sticker>,
 }
 
 /// What a voice message adds to its file (§5.1).
@@ -196,6 +212,9 @@ pub struct FileInfo {
     pub parts_here: u32,
     #[serde(default)]
     pub parts_total: u32,
+    /// What the chat can show before the file is here (PROTOCOL §5.4), for photos and videos.
+    #[serde(default)]
+    pub preview: Option<media::PreviewInfo>,
 }
 
 /// What an incoming envelope changed, for the UI.
@@ -259,6 +278,12 @@ pub enum Event {
     /// A group was created, got a new key, member list or title, or we left it (§4.8).
     GroupChanged {
         group_hex: String,
+    },
+    /// An approved contact invites this account into a group (§4.8.8): ask to accept or decline.
+    GroupInvite {
+        group_hex: String,
+        from_hex: String,
+        title: String,
     },
 }
 
@@ -560,6 +585,7 @@ impl Core {
                 unread: self.unread_count(&root)?,
                 avatar: self.person(&root, 0).ok().and_then(|p| p.avatar),
                 badges: self.badges(&root)?,
+                muted_until_ms: self.muted_until(&root)?,
             });
         }
         Ok(out)
@@ -753,6 +779,30 @@ impl Core {
         chat_item: bool,
         now_ms: i64,
     ) -> Result<Envelope> {
+        self.send_with(to, kind, body, chat_item, envelope::DEFAULT_TTL_MS, now_ms)
+    }
+
+    /// A 1:1 note that lives `ttl_ms` (§4.8.8 invites live 7 days).
+    pub(crate) fn send_ttl(
+        &mut self,
+        to: &PublicKey,
+        kind: Kind,
+        body: &Body,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Envelope> {
+        self.send_with(to, kind, body, false, ttl_ms, now_ms)
+    }
+
+    fn send_with(
+        &mut self,
+        to: &PublicKey,
+        kind: Kind,
+        body: &Body,
+        chat_item: bool,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Envelope> {
         if self.is_group(to)? {
             return self.send_group(to, kind, body, chat_item, now_ms);
         }
@@ -780,7 +830,7 @@ impl Core {
             mailbox_tag: mailbox_tag(to),
             hlc_ms: hlc,
             random_id: random_i64(),
-            expires_at_ms: hlc + envelope::DEFAULT_TTL_MS,
+            expires_at_ms: hlc + ttl_ms,
             body_json: &body_json,
             sender: &self.dev,
             sender_cert: &self.cert,
@@ -957,6 +1007,7 @@ impl Core {
         if !self.revocations(&sender)?.iter().all(|r| !r.revokes(&opened.sender_cert)) {
             return Err(veasna_proto::Error::Revoked.into());
         }
+        self.heard(&sender, opened.hlc_ms, now_ms)?;
         let me = self.root();
         let body = Body::parse(&opened.body_json);
         // ML-DSA attestations prove themselves (§2.4.1): take them before the pins are checked,
@@ -988,6 +1039,8 @@ impl Core {
                 self.take_group_event(&opened, ev, now_ms)?
             } else if let Some(d) = &body.group_devices {
                 self.take_group_devices(&opened, d, now_ms)?
+            } else if let Some(r) = &body.group_removed {
+                self.take_group_removed(&opened, r)?
             } else {
                 return Ok(Event::Ignored);
             };
@@ -1145,6 +1198,17 @@ impl Core {
             }
             if let Some(up_to) = body.read_up_to_ms {
                 return self.take_read(&sender, &peer, up_to);
+            }
+            // Groups (§4.8.8, §4.8.10): only approved contacts and our own devices get this far.
+            if let Some(inv) = &body.group_invite {
+                return self.take_group_invite(&opened, &peer, inv, now_ms);
+            }
+            if let Some(r) = &body.group_invite_reply {
+                return self.take_group_invite_reply(&opened, r, now_ms);
+            }
+            if let Some(c) = &body.device_caps {
+                self.take_caps(&opened.sender_cert, c, opened.hlc_ms)?;
+                return Ok(Event::Ignored);
             }
             if let Some(ids) = &body.voice_played {
                 return self.take_played(&sender, &peer, ids);
@@ -1349,6 +1413,7 @@ impl Core {
             sender_hex: hex::encode(r.get::<_, Vec<u8>>(12)?),
             sender_name: body.sender_name.clone().unwrap_or_default(),
             album_id: 0,
+            sticker: stickers::sticker_info(&body),
         })
     }
 
@@ -1388,6 +1453,7 @@ impl Core {
             multi_part: parts.len() > 1,
             parts_here: here as u32,
             parts_total: parts.len() as u32,
+            preview: media::PreviewInfo::of(b),
         })
     }
 
@@ -1490,7 +1556,7 @@ impl Core {
         mime_type: &str,
         now_ms: i64,
     ) -> Result<Message> {
-        self.send_blob(to, plain, file_name, mime_type, None, None, None, now_ms)
+        self.send_blob(to, plain, media::FileMeta::named(file_name, mime_type), None, now_ms)
     }
 
     /// Sends a file with an optional caption and reply target (PROTOCOL §5, §5.2).
@@ -1505,20 +1571,18 @@ impl Core {
         reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
-        self.send_blob(to, plain, file_name, mime_type, None, caption, reply_to, now_ms)
+        let meta = media::FileMeta { caption, reply_to, ..media::FileMeta::named(file_name, mime_type) };
+        self.send_blob(to, plain, meta, None, now_ms)
     }
 
-    /// [`Core::send_file`], with optional voice facts (§5.1), caption and reply target.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Core::send_file`], with the file's name, type, caption, reply target and preview in
+    /// `meta`, and optional voice facts (§5.1).
     pub(crate) fn send_blob(
         &mut self,
         to: &PublicKey,
         plain: &[u8],
-        file_name: &str,
-        mime_type: &str,
+        meta: media::FileMeta<'_>,
         voice: Option<veasna_proto::body::VoiceNote>,
-        caption: Option<&str>,
-        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
         self.require_approved(to)?;
@@ -1528,7 +1592,7 @@ impl Core {
             |sha, data| self.put_blob(sha, data, now_ms),
             |_, _| {},
         )?;
-        self.send_sealed(to, sealed, file_name, mime_type, voice, caption, reply_to, now_ms)
+        self.send_sealed(to, sealed, meta, voice, now_ms)
     }
 
     /// Keeps a blob of a file this device is sending ([`files::seal_file`] hands them over one by
@@ -1566,25 +1630,36 @@ impl Core {
         reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
+        let meta = media::FileMeta { caption, reply_to, ..media::FileMeta::named(file_name, mime_type) };
+        self.send_sealed_media(to, sealed, meta, now_ms)
+    }
+
+    /// Sends a file sealed with [`files::seal_file`] (its blobs already stored with
+    /// [`Core::store_own_blob`]), with everything about it in `meta`: name, type, caption, reply
+    /// target and a photo's or video's preview (§5, §5.4).
+    pub fn send_sealed_media(
+        &mut self,
+        to: &PublicKey,
+        sealed: files::SealedFile,
+        meta: media::FileMeta<'_>,
+        now_ms: i64,
+    ) -> Result<Message> {
         self.require_approved(to)?;
         if !sealed.shas.iter().all(|s| self.has_blob(s)) {
             return Err(Error::Invalid("a part of the file was not stored"));
         }
-        self.send_sealed(to, sealed, file_name, mime_type, None, caption, reply_to, now_ms)
+        self.send_sealed(to, sealed, meta, None, now_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send_sealed(
         &mut self,
         to: &PublicKey,
         sealed: files::SealedFile,
-        file_name: &str,
-        mime_type: &str,
+        meta: media::FileMeta<'_>,
         voice: Option<veasna_proto::body::VoiceNote>,
-        caption: Option<&str>,
-        reply_to: Option<i64>,
         now_ms: i64,
     ) -> Result<Message> {
+        let media::FileMeta { file_name, mime_type, caption, reply_to, preview } = meta;
         let files::SealedFile { key, mut shas, size } = sealed;
         if shas.is_empty() {
             return Err(Error::Invalid("the file has no blob"));
@@ -1621,7 +1696,11 @@ impl Core {
             file_name: clean_file_name(file_name),
             file_key_hex: hex::encode(&key[..]),
             parts,
+            ..Default::default()
         });
+        if let Some(b) = body.blob.as_mut() {
+            preview.apply(b);
+        }
         body.voice_note = voice;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
@@ -1656,58 +1735,6 @@ impl Core {
         body.voice_note = old.voice_note;
         let env = self.send(to, Kind::Message, &body, true, now_ms)?;
         self.message_by_env(&env.id)?.ok_or(Error::Invalid("message not stored"))
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Pinned messages (local encrypted store)
-
-    /// Pins a message in `chat` so the UI can keep it at the top of the conversation.
-    pub fn pin_message(&mut self, chat: &PublicKey, message_id: i64, now_ms: i64) -> Result<()> {
-        let conv = self.conv_of(chat)?;
-        let exists: bool = self.store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND conv = ?2 AND deleted = 0)",
-            params![message_id, &conv[..]],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(Error::Invalid("no such message in this chat"));
-        }
-        self.store.db.execute(
-            "INSERT INTO pinned_messages (conv, message_id, pinned_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(conv, message_id) DO UPDATE SET pinned_ms = ?3",
-            params![&conv[..], message_id, now_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Removes a pinned message from `chat`.
-    pub fn unpin_message(&mut self, chat: &PublicKey, message_id: i64) -> Result<()> {
-        let conv = self.conv_of(chat)?;
-        self.store.db.execute(
-            "DELETE FROM pinned_messages WHERE conv = ?1 AND message_id = ?2",
-            params![&conv[..], message_id],
-        )?;
-        Ok(())
-    }
-
-    /// Pinned messages for `chat`, newest pinned first (skipping any that were later deleted).
-    pub fn pinned_messages(&self, chat: &PublicKey) -> Result<Vec<Message>> {
-        let conv = self.conv_of(chat)?;
-        let mut stmt = self.store.db.prepare(
-            "SELECT p.message_id FROM pinned_messages p
-             JOIN messages m ON m.id = p.message_id
-             WHERE p.conv = ?1 AND m.deleted = 0
-             ORDER BY p.pinned_ms DESC",
-        )?;
-        let ids: Vec<i64> =
-            stmt.query_map(params![&conv[..]], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(m) = self.message(id)? {
-                out.push(m);
-            }
-        }
-        Ok(out)
     }
 
     /// What opening a message's file needs ([`files::open_file`]): an app streams a big file to

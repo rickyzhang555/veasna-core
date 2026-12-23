@@ -61,6 +61,7 @@ impl UiEvent {
             Event::DevicesChanged { root_hex } => Self::simple("devices", &root_hex),
             Event::RelayAdminLinked => Self::simple("relay_admin", ""),
             Event::GroupChanged { group_hex } => Self::simple("group", &group_hex),
+            Event::GroupInvite { group_hex, .. } => Self::simple("group_invite", &group_hex),
             Event::Duplicate | Event::Ignored | Event::RelaysChanged | Event::RelayAdminInvited => {
                 return None;
             }
@@ -80,6 +81,67 @@ pub struct FileView {
     /// Parts on this phone and in all (1 and 1 for a one-blob file), for progress.
     pub parts_here: u32,
     pub parts_total: u32,
+    /// A photo's or video's preview (PROTOCOL §5.4), shown before the file is here.
+    pub preview: Option<PreviewView>,
+}
+
+/// A photo's or video's size, length and tiny JPEG (PROTOCOL §5.4). Every field may be missing.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PreviewView {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    /// Standard base64 of a JPEG, its long side at most 96 px.
+    pub thumb_b64: Option<String>,
+}
+
+/// A sticker: a reference to one file in a pack (PROTOCOL §5.6). Show the app's own copy of a
+/// built-in sticker only when `sha256` matches it; any other file comes from `sticker_file`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StickerView {
+    /// `builtin`, `server:<host>` or `p2p:<root hex>`.
+    pub src: String,
+    pub pack: String,
+    pub id: String,
+    pub sha256: String,
+    pub size: u64,
+    pub w: u32,
+    pub h: u32,
+    pub emoji: String,
+    pub relays: Vec<String>,
+}
+
+impl From<veasna_core::stickers::Sticker> for StickerView {
+    fn from(s: veasna_core::stickers::Sticker) -> Self {
+        Self {
+            src: s.src,
+            pack: s.pack,
+            id: s.id,
+            sha256: s.sha256,
+            size: s.size,
+            w: s.w,
+            h: s.h,
+            emoji: s.emoji,
+            relays: s.relays,
+        }
+    }
+}
+
+impl From<StickerView> for veasna_core::stickers::Sticker {
+    fn from(s: StickerView) -> Self {
+        Self {
+            src: s.src,
+            pack: s.pack,
+            id: s.id,
+            sha256: s.sha256,
+            size: s.size,
+            w: s.w,
+            h: s.h,
+            emoji: s.emoji,
+            kind: "webp".into(),
+            relays: s.relays,
+        }
+    }
 }
 
 /// A voice message's length and waveform (PROTOCOL §5.1).
@@ -121,6 +183,8 @@ pub struct MessageView {
     /// The `id` of the album's first item for a photo or video in an album, else 0: the first item
     /// draws the grid, the others have no row of their own.
     pub album_id: i64,
+    /// A sticker message (its `text` is the emoji, shown until the file is here).
+    pub sticker: Option<StickerView>,
 }
 
 /// A group chat (PROTOCOL §4.8). Its `uid_hex` stands wherever a chat takes a `root_hex`.
@@ -131,9 +195,34 @@ pub struct GroupView {
     pub members: Vec<GroupMemberView>,
     /// This account left: the history stays, nothing is sent or received.
     pub left: bool,
+    /// An admin took this account out (PROTOCOL §4.8.9); `left` is set too.
+    pub removed: bool,
+    /// Admins of the newest epoch, root hex (§4.8.7). Empty: no admin.
+    pub admins: Vec<String>,
+    pub i_admin: bool,
+    /// Every member's app supports admins (§4.8.10): show admin tools, Claim admin and invites only then.
+    pub all_support_admin: bool,
+    /// Every member's app supports the owner rules (§4.8.10): show Remove admin, Step down, Make
+    /// owner and Claim back only then.
+    pub all_support_admin_v2: bool,
+    /// The owner (§4.8.7), root hex; empty when the group has no admin.
+    pub owner_hex: String,
+    pub i_owner: bool,
+    /// The owner the members replaced (§4.8.7.1), while they may claim the group back; else empty.
+    pub prev_owner_hex: String,
+    /// Until when the replaced owner may claim back and the owner can't hand on; 0 when not set.
+    pub succession_until_ms: i64,
+    /// This account may claim the group back (`claim_group_back`).
+    pub can_claim_back: bool,
+    /// The owner hasn't been seen for 30 days: the members' apps are replacing them.
+    pub owner_away: bool,
+    /// The last refused change or ownership change, in plain words; empty when none.
+    pub notice: String,
     pub last: Option<MessageView>,
     pub unread: u32,
     pub updated_ms: i64,
+    /// Muted until then (ms); 0 or a time passed: not muted.
+    pub muted_until_ms: i64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -142,6 +231,41 @@ pub struct GroupMemberView {
     pub name: String,
     pub me: bool,
     pub contact: bool,
+    pub admin: bool,
+    pub supports_admin: bool,
+    pub supports_admin_v2: bool,
+    /// The owner (§4.8.7).
+    pub owner: bool,
+    /// Their place in the order of joining, from 0 (§4.8.7).
+    pub joined: u32,
+    /// When they last signed anything this device got (their clock), 0 when never.
+    pub heard_ms: i64,
+}
+
+/// An invite into a group, waiting for an answer (PROTOCOL §4.8.8).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupInviteView {
+    pub group_hex: String,
+    pub title: String,
+    pub from_hex: String,
+    pub from_name: String,
+    pub members: Vec<String>,
+    pub received_ms: i64,
+    pub expires_ms: i64,
+}
+
+impl From<veasna_core::GroupInviteView> for GroupInviteView {
+    fn from(i: veasna_core::GroupInviteView) -> Self {
+        Self {
+            group_hex: i.group_hex,
+            title: i.title,
+            from_hex: i.from_hex,
+            from_name: i.from_name,
+            members: i.members,
+            received_ms: i.received_ms,
+            expires_ms: i.expires_ms,
+        }
+    }
 }
 
 impl From<veasna_core::Group> for GroupView {
@@ -152,12 +276,36 @@ impl From<veasna_core::Group> for GroupView {
             members: g
                 .members
                 .into_iter()
-                .map(|m| GroupMemberView { root_hex: m.root_hex, name: m.name, me: m.me, contact: m.contact })
+                .map(|m| GroupMemberView {
+                    root_hex: m.root_hex,
+                    name: m.name,
+                    me: m.me,
+                    contact: m.contact,
+                    admin: m.admin,
+                    supports_admin: m.supports_admin,
+                    supports_admin_v2: m.supports_admin_v2,
+                    owner: m.owner,
+                    joined: m.joined,
+                    heard_ms: m.heard_ms,
+                })
                 .collect(),
             left: g.left,
+            removed: g.removed,
+            admins: g.admins,
+            i_admin: g.i_admin,
+            all_support_admin: g.all_support_admin,
+            all_support_admin_v2: g.all_support_admin_v2,
+            owner_hex: g.owner_hex,
+            i_owner: g.i_owner,
+            prev_owner_hex: g.prev_owner_hex,
+            succession_until_ms: g.succession_until_ms,
+            can_claim_back: g.can_claim_back,
+            owner_away: g.owner_away,
+            notice: g.notice,
             last: g.last.map(MessageView::from),
             unread: g.unread,
             updated_ms: g.updated_ms,
+            muted_until_ms: g.muted_until_ms,
         }
     }
 }
@@ -184,12 +332,19 @@ impl From<veasna_core::Message> for MessageView {
                 multi_part: f.multi_part,
                 parts_here: f.parts_here,
                 parts_total: f.parts_total,
+                preview: f.preview.map(|p| PreviewView {
+                    width: p.width,
+                    height: p.height,
+                    duration_ms: p.duration_ms,
+                    thumb_b64: p.thumb_b64,
+                }),
             }),
             voice: m.voice.map(|v| VoiceView { duration_ms: v.duration_ms, waveform: v.waveform }),
             listened: m.listened,
             sender_hex: m.sender_hex,
             sender_name: m.sender_name,
             album_id: m.album_id,
+            sticker: m.sticker.map(Into::into),
         }
     }
 }
@@ -207,6 +362,8 @@ pub struct ContactView {
     pub avatar: Option<String>,
     pub badges: u32,
     pub last: Option<MessageView>,
+    /// Muted until then (ms); 0 or a time passed: not muted.
+    pub muted_until_ms: i64,
 }
 
 impl ContactView {
@@ -222,6 +379,7 @@ impl ContactView {
             avatar: c.avatar,
             badges: c.badges,
             last,
+            muted_until_ms: c.muted_until_ms,
         }
     }
 }
@@ -500,4 +658,38 @@ impl From<crate::settings::Settings> for SettingsView {
             notify_text: s.notify_text,
         }
     }
+}
+
+/// A picture made into a sticker file (`make_sticker`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MadeStickerView {
+    pub webp: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// One sticker of a pack being published (`publish_sticker_pack`): an id (a-z, 0-9, `_`, `-`),
+/// the file `make_sticker` made, its emoji and search words.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NewStickerView {
+    pub id: String,
+    pub webp: Vec<u8>,
+    pub emoji: String,
+    pub keywords: Vec<String>,
+}
+
+/// A link's preview card, once the person pressed Preview ([`crate::Messenger::link_preview`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkPreviewView {
+    /// The link as it was in the message.
+    pub url: String,
+    /// The site's name ("YouTube"), else the host without `www.`.
+    pub site: String,
+    pub title: String,
+    /// The page's description; for YouTube, the channel.
+    pub description: String,
+    /// A JPEG of at most 640 px a side, made by the engine, or empty.
+    pub picture: Vec<u8>,
+    /// A video: draw a play button on the picture.
+    pub video: bool,
 }

@@ -41,6 +41,7 @@ offline. No server ever sees who talks to whom, or what they say.
 | Quantum-safe key wraps (§2.4) | |
 | Groups of up to 50 (§4.8) | |
 | Files and pictures up to 64 MiB (§5) | Post-quantum signatures (§2.4.1) |
+| Stickers from built-in, Main Server and P2P packs (§5.6) | Animated stickers |
 | Direct QUIC transport, LAN discovery (§6) | Quick Drop: files and folders on the LAN (§6.5) |
 | History and contacts on every own device (§7) | |
 | Offline mail on a relay (§9) | |
@@ -250,7 +251,7 @@ an account gives a chat the same number.
 
 ### 2.6 Honour badges
 
-The project owner gives a person a **badge** ("Tester", "Supporter", "Contributor") with a signed
+The project owner gives a person a **badge** ("Tester", "Supporter", "Contributor", "Early Bird") with a signed
 certificate. Badges never expire. The **newest** certificate for a person decides their badges, so
 the owner takes a badge back by signing a newer certificate without it; one with no badges takes
 them all back.
@@ -279,22 +280,27 @@ A receiver MUST check all of the following:
 | 2 | Contributor | badge |
 | 3 | Verified (blue check) | check |
 | 4 | Official (gold check) | check |
+| 5 | Early Bird | badge, display only |
 
 Bits 3 and 4 set together mean Official. Which certificate decides is under *Keeping them
 visible* below.
 
-**Showing them.** After the person's name, show the check first, then Tester, Supporter and
-Contributor:
+**Showing them.** After the person's name, show the check first, then Tester, Supporter,
+Contributor and Early Bird:
 - **One check only:** show the highest one the person has, Verified below Official. Apps that
   know other sources of checks (such as a "Notable" check) rank them Verified < Notable <
   Official. Lite has no other sources.
 - **Badges:** one icon for each badge. Contributor is a green (`#1f7a4d`) disc with a white
-  `</>` and a thin white ring, the same size and outline as the Tester disc.
+  `</>` and a thin white ring, the same size and outline as the Tester disc. Early Bird is an
+  amber (`#a35200`) disc with a white bird, a small morning sun behind it, and the same ring.
+- **Early Bird is display only:** some of the first people to use the app. It doesn't count as a
+  badge for endorsing (§2.7.5, "a badge" means bits 0–4), points or `@@name` keeping. Relays do give
+  its holders the badge mailbox limits (veasna-relay PR 52).
 - **No rights:** a check from a certificate is for display only. It gives no naming or other
   rights.
 
 **Giving them.** The owner's action is *P2P Give Badges*, with switches for Verified, Official,
-Tester, Supporter and Contributor. Verified and Official exclude each other.
+Tester, Supporter, Contributor and Early Bird. Verified and Official exclude each other.
 
 **Keeping them visible.** A holder sends its whole certificate set again to its own devices and
 its contacts whenever the set changes, and once a month.
@@ -801,6 +807,7 @@ The body is JSON. Unknown fields MUST be ignored. Fields Lite v0.1 sends or read
 | `p2p_sync` | §7.1 | note to own mailbox | Contacts on all own devices |
 | `mailbox_helper` | §9.3 | note | Where my offline mail waits |
 | `net_hint` | object | note to own mailbox, own devices only | Same-LAN path (§7.3) |
+| `own_pins` | §7.4 | note to own mailbox, own devices only | Personal pins on all own devices |
 
 **Long text.** A text over 4,096 characters (Unicode scalar values) goes as several `message`
 envelopes in order, as Nokor IM sends it: each part is cut at the last line break within 4,096
@@ -819,7 +826,11 @@ decimal number as an envelope id. Apps never put a local id or an envelope id on
 | `pq_key` | record hex | note | The sending device's ML-KEM key record (§2.4) |
 | `group_event` | object | `group_event` envelope | A group's key, epoch and members (§4.8.2) |
 | `group_devices` | object | `group_event` envelope | Lite: members' devices and relays (§4.8.6) |
+| `group_invite`, `group_invite_reply` | object | note | Adding a member with their agreement (§4.8.8) |
+| `group_removed` | object | `group_event` envelope | "Your account is no longer in this group" (§4.8.9) |
+| `device_caps` | object | note | What the sending device's app supports (§4.8.10) |
 | `voice_note` | `{duration_ms, waveform_hex}` | `message` with an audio `blob` | A voice message (§5.1) |
+| `sticker` | object | `message`, with `text` = its emoji | A sticker (§5.6) |
 | `voice_played` | [envelope id] | note | "I played these voice messages" (§5.1). At most 100. |
 | `delivery_report` | `{device, items:[{env_id, random_id, via, at_ms}]}` | note | "These reached this device". At most 200 items. `device` is the device's name in plain words, `via` the route in plain words (`"direct P2P"`), `at_ms` the receiver's clock; never an address. A receiver sends one for the messages of each push it takes from a contact; apps show the sender's "delivered" tick from it. A message with a file is reported only once the whole file is here (every part, §5.3), so a tick never claims a file that hasn't arrived. Likewise a read mark (`read_up_to_ms`) shows a file message read only once it was also reported delivered. |
 
@@ -948,6 +959,11 @@ ImCloud always writes):
 | `epoch` | u64 | 1 for `init`, then +1 for each new key |
 | `group_key_hex` | 64 hex | The 32-byte epoch key, random |
 | `member_root_pubs_hex` | [64 hex] | Every member's root key in this epoch, the sender included, **sorted** as hex text |
+| `admins_hex` | [64 hex], optional | The group's admins from this epoch on, **sorted** as hex text (§4.8.7). A sender that doesn't know the field leaves it out, and that changes nothing: the admins stay as they were. Written after `member_root_pubs_hex`. |
+| `owner_hex` | 64 hex, optional | The group's owner (§4.8.7). Left out: the owner held, or the earliest admin. |
+| `order_hex` | [64 hex], optional | The members from the earliest to join to the latest (§4.8.7). Left out: the order held, new members last. |
+| `prev_owner_hex`, `succeeded_ms` | 64 hex, i64, optional | Set while an owner replaced by the members may still claim the group back (§4.8.7.1). |
+| `votes` | [object], optional | Only on the event that replaces an owner: the members' signed votes (§4.8.7.1). |
 | `readable_by` | [64 hex], optional | ImCloud only: set on a copy sealed to a Mini LAN Agent. Members never see it. |
 
 Field order above is the order ImCloud writes, which the vector uses. Receivers verify the exact
@@ -958,11 +974,17 @@ bytes (§4.4), so order doesn't matter to them.
 1. Open it as a 1:1 envelope (§4.4).
 2. Ignore it unless your own root key is in `member_root_pubs_hex`.
 3. For a group without `cloud_chat_id`, ignore it unless the sender is an approved contact or your own
-   account. ImCloud checks nothing more. Apps SHOULD also require the sender to be in the member list
-   of the epoch they hold, if they hold one.
-4. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
-5. If `epoch` is at least the newest one held, make it current: take its member list, and its title
-   unless the title is empty. A lower epoch never replaces a higher one.
+   account. If you hold the group, a root in the member list of the epoch you hold may also send,
+   contact or not. ImCloud checks only the contact.
+4. Apply §4.8.7. It says whether to refuse the whole event.
+5. Keep the key **for that epoch**, and keep every older epoch's key, so older messages still open.
+6. If `epoch` is above the newest one held, make it current: take its member list, its admins
+   (§4.8.7) and its title unless the title is empty. A lower epoch never replaces a higher one: only
+   its key is kept. For the epoch already held, §4.8.7.2 says which event's state stays; an app
+   without §4.8.7 takes the later one.
+
+`action` stays as it is. Apps send `rotate_key` for every change after `init`, and a receiver
+treats all four actions the same way.
 
 **Agent routes.** ImCloud also sends each member a second kind-7 envelope after the key, whose body
 holds only `group_routes` (`{group_uid_hex, routes:[{root_hex, hints_hex}]}`): the members' Mini LAN
@@ -1035,18 +1057,20 @@ work the same way; `read_up_to_ms` isn't used in groups.
 
 - **Creating:** pick `group_uid` and a key, set epoch 1, list yourself and the members (approved
   contacts only, each with at least one known device), and send `init` to everyone, yourself
-  included.
+  included. The `init` carries `admins_hex = [creator]` (§4.8.7).
 - **Changing members:** send `rotate_key` with a new random key, `epoch + 1` and the new list, to the
   members of the new list only. A removed member never gets the new key, so they can't read what
   follows. A new member gets only the new key, so they can't read what came before.
-- **Leaving:** ImCloud removes the group on the leaving device only and tells no one. The others keep
-  sending to that member until someone rotates the key without them. Apps MAY send a `rotate_key`
-  without themselves before leaving.
-- **Who may rotate:** any member. There are no admins in P2P groups. When two members rotate at the
-  same time, the higher epoch wins everywhere. Two rotations to the **same** epoch leave members with
-  different keys for it (ImCloud opens that epoch with the first key it got, and sends with the last).
-  So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until your own rotation
-  has gone out.
+- **Leaving:** §4.8.9. ImCloud removes the group on the leaving device only and tells no one; the
+  others keep sending to that member until someone rotates the key without them.
+- **Who may rotate:** §4.8.7. In a group without admins, any member may change the members and
+  the title, as ImCloud does. In a group with admins, only an admin may; any member may still rekey
+  with the same members and title, and leave. When two members rotate at the same time, the higher
+  epoch wins everywhere. Two rotations to the **same** epoch leave members with different keys for
+  it (ImCloud opens that epoch with the first key it got, and sends with the last); the next
+  rotation ends that. So pick `epoch` = the highest epoch you hold + 1, and don't rotate again until
+  your own rotation has gone out.
+  Apps that follow §4.8.7 settle the same epoch the same way everywhere instead (§4.8.7.2).
 - **Size:** ImCloud puts no limit. Veasna Lite allows 50 members. Every message is pushed to each
   member's devices, so large groups cost the sender bandwidth.
 
@@ -1068,6 +1092,279 @@ It keeps a certificate only when it verifies (§2.2) and names that member's roo
 members in that list. Apps that don't know the field ignore it, as ImCloud does `group_routes`.
 Members who are still unreachable get the message when the sender reaches them later.
 
+An app that implements §4.8.7 MUST also send `group_devices` after every `init` and `rotate_key`, as
+this section says, and apply it as written. It never shares an envelope with `group_event`.
+
+#### 4.8.7 Admins and the owner
+
+A root is an **admin** of an epoch when it is in both `admins_hex` and `member_root_pubs_hex` of
+that epoch. A root that isn't a member is never an admin. The group is **managed** when the newest
+epoch you hold has at least one admin. Otherwise it is **unmanaged**, and every member may still
+change the members and the title, as before this section.
+
+One admin of a managed group is its **owner**, the ultimate admin. Only the owner takes the admin
+right from another admin or takes an admin out of the group; admins never remove each other.
+
+**Seniority.** `order_hex` lists the members from the earliest to join to the latest. The
+**earliest admin** is the admin that comes first in it, and the **earliest member** the member that
+comes first. A device keeps the order of the newest epoch; members missing from it (an event from an
+app without this field) come after those in it, sorted as hex text. A new member goes last.
+
+**Who the owner is.** The owner is the root in `owner_hex` when it is an admin of the epoch.
+Otherwise (an event without the field, or an owner who is no longer an admin) the owner is the
+earliest admin. So a managed group always has exactly one owner, and every device names the same.
+
+So a member who leaves is never still an admin or the owner, and an app that leaves `admins_hex`
+out changes nothing: the admins stay as they were.
+
+**What a device keeps.** Besides the newest epoch's members, order, admins, owner and title, a
+device that follows this section keeps, for the group:
+
+- `by`: the sender root of the event whose state it holds for the newest epoch (§4.8.7.2);
+- `before`: the members, order, admins, owner, succession and title as they were just before that
+  event (unknown for a group first held at that epoch);
+- `succession`: after an owner was replaced by the members (§4.8.7.1), the replaced owner
+  (`prev_owner_hex`) and when (`succeeded_ms`, the `hlc_ms` of that event). Events carry both while
+  they are set, so a device that joins later knows them too. They are cleared 6 months after
+  `succeeded_ms`, when the replaced owner claims the group back, or when the replaced owner is no
+  longer a member.
+
+##### The rules
+
+Compare an event with the newest epoch you hold (for an event for that same epoch, see §4.8.7.2).
+"Unchanged" means the same as that epoch; an empty `title` means unchanged; `admins_hex` or
+`owner_hex` left out means the ones held. The **successor** is the earliest admin other than the
+owner, or, with no other admin, the earliest member other than the owner.
+
+| The group is | The sender is | The event | You |
+|---|---|---|---|
+| (not held yet) | | any | **accept all**; its admins, owner and order are the event's |
+| unmanaged | a member | same members, same title, `admins_hex` is exactly `[sender]` | **accept all**. This is a *claim*: the group is now managed, and the sender is its owner |
+| unmanaged | a member | anything else | accept it as before this section; leave `admins_hex` out |
+| managed | any member but the owner | members are yours minus the sender, same title, the admins held minus the sender, same owner | **accept all**: the sender *leaves*. If the sender was the last admin, the event must make the earliest remaining member admin and owner (*the group passes on*); otherwise refuse |
+| managed | the owner | members are yours minus the sender, same title, the owner is the successor and an admin, the other admins stay | **accept all**: the owner leaves and the successor takes over |
+| managed | the owner | the owner stays an admin (and, while `succession` is set, so does `prev_owner_hex`, who also stays a member), or hands ownership to another admin of the event (not while a `succession` is set: an owner made by the members waits 6 months) | **accept all** |
+| managed | an admin, not the owner | every admin held stays an admin and a member, except the sender may step down; same owner | **accept all**: rename, add and remove members who are no admin, make admins, step down |
+| managed | a member | `owner_hex` is the successor, who is an admin of the event; the old owner stays an admin and a member; nothing else changes; and `votes` holds valid signatures (§4.8.7.1) | **accept all**: the owner was replaced. `succession` is set |
+| managed | `prev_owner_hex`, still a member | `owner_hex` is the sender, who is an admin of the event; the owner held stays an admin and a member; nothing else changes; the event's `hlc_ms` is less than 6 months after `succeeded_ms` | **accept all**: the replaced owner *claims the group back*. `succession` is cleared |
+| managed | any member | same members, same title, same admins, same owner | accept the key and the epoch. Nothing else changes |
+| managed | | anything else | **refuse the whole event**: no key is kept, nothing changes |
+
+The rows are read in this order; the first that fits decides. `order_hex` follows the members: it
+must hold the members held in the same order, without those who left, with new members at the end;
+an event whose order breaks this is refused (an event without the field keeps the order held).
+
+- **An admin** renames the group, adds and removes members who are not admins, makes admins, and
+  steps down. **The owner** also removes admins (they stay members) and takes admins out of the
+  group, and may hand ownership to another admin.
+- **The last admin leaving** makes the earliest remaining member admin and owner in the same event,
+  and so on, until nobody is left; the group then ends. The owner leaving makes the successor owner.
+- **The owner can't step down** without handing ownership over (or leaving).
+- An event below the newest epoch you hold changes nothing; only its key is kept.
+
+##### 4.8.7.1 An owner who is gone: succession by the members
+
+An owner who loses a device gets the group back from their other devices or their 24 words. An owner
+who is gone for good would leave the group without anyone who can remove an admin. So the members
+may replace them, but only together:
+
+- **Who.** Only the successor (§4.8.7, the rules) may become owner this way. Every member's app
+  knows who that is, so nobody chooses, and nobody can put themself forward.
+- **When.** An app counts the owner as *gone* when the device has had no envelope (of any kind, in
+  any conversation) signed by the owner's root for **30 days**. Receivers can't check the wait, so
+  they check agreement instead.
+- **The ask.** The successor's app, once it counts the owner as gone, sends by itself a
+  `group_succession_ask` note to the group, sealed once with the epoch key:
+  `{"v":1,"group_uid_hex":"…","owner_hex":"<the owner>","successor_hex":"<the sender>","at_ms":…}`,
+  at most once per group per 24 hours, until it becomes owner or the owner is heard from again.
+- **A vote.** A member's app answers an ask **by itself**, with no question to the person, only when
+  the ask names the owner it holds and the successor it computes, and it too counts the owner as
+  gone. It sends at most one vote per ask. The vote is a `group_succession_vote` note to the group,
+  sealed with the epoch key:
+  `{"v":1,"group_uid_hex":"…","owner_hex":"…","successor_hex":"…","at_ms":…,
+  "root_hex":"<the voter>","cert_hex":"<the voting device's certificate>","sig_hex":"…"}`.
+  `sig_hex` is the device key's Ed25519 signature over
+  `"veasna-group-succession-v1\0" ‖ group_uid ‖ owner_root ‖ successor_root ‖ u64(at_ms)`
+  (32-byte roots, `at_ms` big-endian), where `at_ms` is the ask's.
+- **Enough votes.** Votes from at least `ceil(2/3 × n)` distinct member roots, where `n` is the
+  number of members other than the owner, the successor's own vote included. Then the successor
+  sends one `rotate_key` with `owner_hex = [successor]`, the successor in `admins_hex`, everything
+  else unchanged, and `votes`: the votes (each as above, without `v` and `group_uid_hex`).
+- **Checking** (every receiver): each vote's certificate verifies and names its `root_hex`, the
+  signature verifies with its device key, the roots are members of the event other than the old
+  owner, they are distinct, the owner and successor named are the owner held and the event's new
+  owner, all votes carry one `at_ms`, and that `at_ms` is at most 14 days before the event's
+  `hlc_ms`. Anything short of that refuses the whole event. A modified app can't make a vote it was
+  not given, so it can't take a group over on its own.
+- **After.** The old owner stays an admin and a member, and the new owner can't remove them as admin
+  or take them out while `succession` is set. When they come back within **6 months** of the vote,
+  their app offers *Claim the group back*: one rekey with `owner_hex = [them]`, nothing else changed
+  (the rules' claim-back row); the owner made by the members stays an admin. For those 6 months the
+  owner made by the members can't hand ownership to anyone else, so ownership can't be passed on
+  before the old owner had the chance to come back. After 6 months `succession` is cleared, and the
+  old owner is an admin like the others.
+- The app shows a line for each step: *"{owner} hasn't been seen for 30 days. The members agreed to
+  make {successor} the owner."* and *"{owner} claimed the group back."*
+
+##### 4.8.7.2 Two events for one epoch
+
+Two members rotate from the same epoch at the same time, so both events carry the next one: two
+claims, a rename and a step-down, an owner's removal and an admin's leaving. Devices get them in
+different orders, and each sender holds its own key for that epoch. So every device picks the same
+**winner** for the epoch, from what the events are, not from when they came:
+
+1. An event that **changes** something (members, order, admins, owner or title) beats one that only
+   rekeys.
+2. Between two that are alike, the **lower sender root hex** wins.
+
+An event for the epoch you hold, from another sender than `by`, is judged against `before` with the
+rules above (not against the state it would replace). Then:
+
+- **Refused** against `before`: drop it quietly (no line, no healing: its sender heals, below).
+- **It wins** over the event held: apply it. Its state replaces the one held for this epoch, and `by`
+  becomes its sender. **Keep the key you hold** for the epoch.
+- **It loses**: keep nothing. A rekey that changes nothing keeps its key only if you hold none.
+
+When `before` is unknown, keep only the key, as an event below the newest epoch.
+
+**Healing after a lost epoch.** The loser's devices hold their own key for that epoch, the others
+hold the winner's. When a device sees an event win over the one it holds from **its own account**,
+it sends **one** plain rekey for the next epoch (the members, order, admins, owner and title it now
+holds) after `1 minute × place`, its place among its account's devices sorted by device key,
+unless a later epoch arrived meanwhile. If its own lost event changed something, the app shows a
+line in the group: *"Your change crossed with {winner}'s and wasn't kept. Try again."* It does not
+send its change again by itself.
+
+Two losers' healing rekeys meet again only as two plain rekeys for one epoch, and the lower root
+wins that one, so each round leaves one loser fewer, and it ends.
+
+##### Refusing, and healing after a refusal
+
+When you refuse an event for an epoch **above** the one you hold, write it to the debug log and
+show a line in the group: *"{sender} is on an older app and can't change this group. Ask them to
+update."*
+
+The sender's app accepted its own event, so it holds a key for that epoch that nobody else has. One
+plain rekey for the next epoch (same members, same title, same `admins_hex` as you hold; its epoch
+above the refused one) puts everyone back on one key.
+
+- Each **admin** device that refused the event sends that rekey after
+  `2 minutes × rank + 1 minute × place`. `rank` is its admin's place in the sorted admin list (the
+  lowest admin waits 0), and `place` is its own place among that admin's devices it knows of, sorted
+  by device key.
+- It doesn't send if a `group_event` for an epoch above the refused one has arrived by then.
+- A device sends at most one healing rekey per refused epoch, and **at most 3 per group in 24
+  hours**, whatever the reason. The cap stops an older app and an updated one from undoing each
+  other's rekeys for good (an app of the 2026-12-20 version of this section refuses a demote).
+
+So the lowest admin that is online heals at once, the others stand down when it arrives, and an
+admin who is away doesn't block the rest. Vectors: `groups_admins.judge` (the same-epoch cases too),
+`groups_admins.heal_delay_ms`.
+
+#### 4.8.8 Adding a member: the invite
+
+An admin adds an approved contact of theirs for whom they hold a device certificate. The invited
+person agrees first, and the key comes only with their joining.
+
+```json
+"group_invite": { "v": 1, "invite_id": "<32 random bytes, 64 hex>",
+                  "group_uid_hex": "…", "title": "Trip", "epoch": 7,
+                  "members_hex": ["…"], "admins_hex": ["…"] }
+```
+
+- **The invite** is a 1:1 note to the invited account's devices, with `expires_at_ms` = `hlc_ms` +
+  7 days. It holds **no key**. `epoch`, `members_hex` and `admins_hex` describe the group when it
+  was sent; the receiver only shows them.
+- **The receiver** takes it only from an approved contact. It shows the title, who invites and who
+  is in, with Accept and Decline. Nothing is applied to any group. A newer invite for the same group
+  replaces the older one; one invite waits per group.
+- **The answer:** `{"group_invite_reply": {"v": 1, "invite_id": "…", "group_uid_hex": "…",
+  "accept": true}}`. It is a 1:1 note to the inviter's devices, also wrapped to the sender's own
+  devices (as every 1:1 envelope), so their other devices drop the invite too. Either answer closes
+  the invite.
+- **The inviter** counts an answer only when both of these hold: the device sent an invite with
+  that `invite_id` that has not expired and was not answered, and the sender certificate's root is
+  the invited root. With `accept: true` it checks that it is still an admin at its newest epoch and
+  that the group has room (§4.8.5), then sends **one** `rotate_key` (§4.8.5) with the new member.
+  With `false` the invite is closed. No key is ever sent before an accepted answer. The inviter's
+  other devices see the invite in their own copy of the note and close it when the answer comes.
+- **Asking again.** An invite with no answer goes again with the same `invite_id`, after 1, 2, 4, 8
+  and 16 hours and then daily, as a contact request does (§3.3), until it expires. An expired or
+  declined invite leaves nothing behind.
+- Creating a group is unchanged: the `init` goes to approved contacts without an invite.
+
+Vectors: `groups_admins.group_invite`, `groups_admins.group_invite_reply`.
+
+#### 4.8.9 Leaving and being removed
+
+- **Leaving.** A member sends `rotate_key` with the members minus themselves (§4.8.7 accepts it
+  from any member), then removes the group on its devices. To tell its own other devices, it also
+  sends the field below to its own mailbox with `left: true`.
+- **Removing.** An admin sends `rotate_key` without the member, then the field below to that
+  member's devices. An admin who can address none of that member's devices leaves it out; the
+  member then finds that nothing gets through.
+
+```json
+"group_removed": { "v": 1, "group_uid_hex": "…", "epoch": 8, "left": false }
+```
+
+- It travels like `group_devices` (§4.8.6): alone in a kind-7 envelope with `conv_uid` =
+  `group_uid`, to the member's own mailbox, with `expires_at_ms` = `hlc_ms` + 30 days, because the
+  member may not be a contact of the admin. `epoch` is the epoch of the event that took the
+  receiver out.
+- **The receiver** takes it only from an admin of the epoch it holds (a contact or not), or from its
+  own root, and only for an epoch above the one it holds. The group then shows *You were removed*
+  (or *You left*) and can't be written to; the last members and title stay. If a `group_event`
+  later brings its root a key, the group is live again.
+
+Vector: `groups_admins.group_removed`.
+
+#### 4.8.10 What a device supports: `device_caps`
+
+```json
+"device_caps": { "v": 1, "caps": ["group_admin", "group_admin_v2"] }
+```
+
+- A note with this field alone. `caps` lists what the app of **the device that signed the
+  envelope** supports. A receiver ignores names it doesn't know. `caps: []` takes everything back.
+  `group_admin` means the app follows §4.8.7–§4.8.9. `group_admin_v2` means it also follows the
+  owner, succession and same-epoch rules of §4.8.7 (owner version, 2026-12-21). An app of the
+  2026-12-20 version would refuse an owner's removal of an admin.
+- **Keeping it.** A receiver keeps `caps` for that root and device only when the sender is its own
+  root, an approved contact, or, for a note sealed with a group's epoch key, a root in that group's
+  current member list. A newer note from the same device (by `hlc_ms`) replaces the older.
+- **Sending.**
+  1. To your own mailbox, at start and every 6 h.
+  2. To each approved contact: once when you become contacts, when you learn a new device of
+     theirs, and when your caps change.
+  3. To a group, as a note sealed once with the epoch key and with no `edit_target_id` (§4.8.3). A
+     device sends **at most one such note per group per epoch, and at most one per group per 24
+     hours**: when it first holds the group, and then once in each later epoch.
+- **"Supports group admin."** A member supports it when **every** unrevoked device certificate you
+  hold for their root has `group_admin`, and you hold at least one. Your own devices count. A
+  device with no entry does not support it.
+- Caps decide only what the app shows: admin tools, Claim admin and the invite picker. Apps hide
+  them while any member doesn't support `group_admin`, because an older app's change would be
+  refused. **Caps never decide whether an event is accepted.** §4.8.7 doesn't read them.
+- **Remove admin, Step down, Make owner and Claim back** (§4.8.7, §4.8.7.1), and the succession
+  ask and votes, happen only while every
+  member supports `group_admin_v2` (as above, with that name). Two exceptions, for both names: a
+  member who is an admin of the newest epoch counts as supporting `group_admin` (only an app with
+  §4.8.7 ever names admins), and a member from whom the device has had no envelope at all in the
+  last 30 days is left out of the check, so an owner who is gone doesn't hold up their succession.
+
+Vector: `groups_admins.device_caps`.
+
+**Why none of this loops.** Applying an event never sends one, except one healing rekey per refused
+epoch per device and one per lost epoch (§4.8.7.2), at most 3 healing rekeys per group in 24 hours
+in all. A healing rekey changes nothing, so it can only lose to a change or to a lower root's
+healing rekey, and each such round has one sender fewer. An invite's answer closes it, and a closed invite
+is never answered again. `device_caps` has a hard budget: one note per device per group per epoch
+and per 24 hours, one per contact per change, and the own note every 6 hours. A note is never sent
+because a note arrived, with one exception: a member's app answers a succession ask with at most
+one vote per ask, and the successor's app sends at most one ask per group per 24 hours, only while
+the owner is gone, so votes are bounded by members × asks. A vote never makes anyone send.
+
 ## 5. Attachments
 
 ```
@@ -1082,7 +1379,8 @@ chunk_i = ChaCha20-Poly1305(file_key, nonce = 0⁴ ‖ u64(i), plain[i·65536 ..
   parts (§5.3).
 - **Addressing:** a blob is addressed by `sha256 = H(blob)`.
 - **Body:** a message points at a blob with
-  `blob: {sha256_hex, size, mime_type, file_name, file_key_hex}`.
+  `blob: {sha256_hex, size, mime_type, file_name, file_key_hex}`, and for a photo, video or audio
+  clip optionally its preview: `width`, `height`, `duration_ms`, `thumb_b64` (§5.4).
 - **Larger files:** a file over 32 MiB goes as several blobs, listed in `parts` (§5.3). A profile
   picture always fits one blob and never has `parts`.
 - **Determinism:** blobs are built the same way every time. Any device that holds the file and its
@@ -1155,6 +1453,202 @@ part i      = blob (§5) of plain[i·32 MiB .. (i+1)·32 MiB] under part_key(i),
   showed such a file as unavailable; small files are unchanged, so nothing changes for them.
 
 Vector: `blob_part_key`.
+
+### 5.4 Media: one profile, and a preview
+
+Pictures, videos and sound sent **as media** are encoded again before sending, the same way by
+every app (Veasna Messenger and Nokor IM), so they are small and every app can play them with the
+hardware decoders that every platform has. A file sent **as a file** keeps its original bytes and
+name, and the receiving app opens it with the system's default app for its type.
+
+| Media | Sent as |
+|---|---|
+| Photo | JPEG, quality 85, the long side at most 2048 px (a smaller picture is never made bigger). PNG only when something in it is transparent. Turned upright first, then sent with no metadata (no EXIF, no location); an embedded colour profile MAY stay. An animated picture goes as it is. |
+| Video | MP4 with the `moov` box first ("faststart"), H.264 (High or Main profile), the short side at most 720 px, at most 30 frames a second, about 2 Mbit/s, a keyframe at least every 2 s. Sound AAC-LC, 96 kbit/s, when the video has any. |
+| Voice message, audio clip | AAC-LC in MP4 (`audio/mp4`, `.m4a`), mono, about 32 kbit/s, where the platform can record it (§5.1). Opus is for live sound only. |
+
+An app that can't encode a video to the profile sends it as a file, and says so. Receivers play
+whatever arrives if they can; the profile is what senders aim for, not a check.
+
+**Preview.** So that a chat can show a photo or video at its real size, with a blurred picture,
+before the file has arrived, `blob` MAY carry these fields next to the others:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `width`, `height` | u32 | The size the picture or video is shown at, in pixels, after turning it upright. 1 to 16 384 each. |
+| `duration_ms` | u64 | A video's or audio clip's length. 1 to 86 400 000 (a day). |
+| `thumb_b64` | string | A tiny JPEG of the picture or of the video's first frame, standard base64 with padding. Its long side at most 96 px, at most 4 096 bytes before base64. |
+
+- **Optional:** a sender leaves out what it doesn't know. A photo sends `width`, `height` and
+  `thumb_b64`; a video all four; an audio clip `duration_ms` (a voice message keeps its own
+  `voice_note`, §5.1).
+- **Receivers** ignore a value out of range, and a `thumb_b64` that is too big or isn't a JPEG
+  (`FF D8 FF` first), each on its own: the rest of the message and of `blob` still count. Apps
+  show a preview only for `image/*` and `video/*` files.
+- **Compatibility:** these are fields inside `blob`, which apps read with unknown fields ignored,
+  so older apps (Lite builds before this, and Nokor IM's) show the same file without a preview.
+  Forwarding a file and own-device history (§7.2) keep the `blob` object, so the preview goes
+  with it.
+
+Vector: `media_preview`.
+
+### 5.5 Playing while it downloads
+
+A video or audio clip can play, and seek, while its file is still arriving. Nothing new travels
+for this; it follows from how blobs are built (§5) and asked for (§6.2):
+
+- **Chunks open one by one.** Each 64 KiB chunk of a blob is sealed on its own, with its index and
+  the blob's length in the AAD. A receiver MAY open each chunk as soon as its bytes are here, and
+  hand the plaintext to its player, before the whole blob has arrived and its hash was checked: a
+  chunk that opens came from someone holding the file key. It keeps the blob only once the hash
+  matches; if the hash doesn't match, it throws the blob away (and the player stops).
+- **Where a byte is:** plaintext byte *p* of the file is in part ⌊*p* / 32 MiB⌋ (one part for a
+  file up to 32 MiB), and inside that part's blob in chunk ⌊*q* / 65 536⌋ with *q* = *p* mod
+  32 MiB, whose sealed bytes start at 12 + *k*·65 552 for chunk *k*.
+- **Order.** A receiver asks for a file's parts in order, part 0 first (`need`, §6.2), and a sender
+  sends them in the order asked, so a video can start as soon as its first chunks are here. When
+  someone seeks into a part that isn't here yet, the receiver MAY put that part first in its next
+  `need`; it can't change the order of a push already under way.
+- **Faststart matters:** an MP4 with its `moov` box at the end can't start before the end has
+  arrived, which is why the profile asks for faststart (§5.4).
+
+### 5.6 Stickers
+
+A sticker is a picture from a **pack**, shown large and without a bubble. The message carries a
+small **reference** to the sticker, never its bytes: the receiver takes the file from where the
+pack lives and checks it against the hash in the reference, so no place that serves sticker files
+has to be trusted. Lite and Nokor IM use the same reference in every kind of chat.
+
+**The message.** A sticker is a `message` envelope whose body has `text` set to the sticker's main
+emoji and a `sticker` object. It has no `blob` and no caption; `reply_to_id` works as usual.
+
+```
+sticker = { "src": "builtin", "pack": "fluent3d", "id": "fire",
+            "sha256": "…64 hex…", "size": 18452, "w": 512, "h": 512,
+            "emoji": "🔥", "kind": "webp" }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `src` | string | Where the pack lives (below). At most 300 bytes. |
+| `pack` | string | The pack's id at that place: 1–64 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter or digit. |
+| `id` | string | The sticker's id in the pack, the same characters, 1–64. |
+| `sha256` | string | SHA-256 of the sticker file's exact bytes, 64 lowercase hex characters. |
+| `size` | u32 | The file's length in bytes, 1 to 262 144 (256 KiB). |
+| `w`, `h` | u32 | The picture's size in pixels: one side 512, the other 1 to 512. |
+| `emoji` | string | The sticker's main emoji, at most 32 bytes. Also the message's `text`. |
+| `kind` | string | `webp`: a static WebP. Other kinds are reserved (animated stickers come later). |
+| `relays` | [string] | Only with a `p2p:` source: at most 2 relay URLs that hold the pack (§5.6.3). |
+
+**Where a pack lives (`src`):**
+
+- `builtin`: one of the released packs every app bundles, from the shared sticker repository
+  (`veasna-im/stickers`, `index.json`, packs with `"release": true`). No download is ever needed.
+- `server:<host>`: a pack on a Nokor IM Main Server, `<host>` being a DNS name, optionally with
+  `:<port>`. Anyone may read it over HTTPS without an account:
+  `GET https://<host>/stickers/f/<sha256>` returns the file and
+  `GET https://<host>/stickers/p/<pack>` the pack (§5.6.2).
+- `p2p:<root>`: a pack its creator published without any server, `<root>` being the creator's
+  root public key in hex (§5.6.3).
+
+**Receiving.**
+
+1. Check every field above. A sticker that breaks any rule, or has a `kind` or `src` form the app
+   doesn't know, is shown as an ordinary text message with its `text`.
+2. Find the file, in this order: the app's bundle (`builtin`), the app's own sticker cache, the
+   person's LAN agent if their app has one, the pack's place (`server:` or the relays of a `p2p:`
+   pack), and for a `p2p:` pack the sender's own devices (`need`, §6.2, by `sha256`).
+3. Keep and show a file only when its length is `size` and its SHA-256 is `sha256`. Read the
+   WebP header and check the size before decoding it. Anything else is thrown away and the next
+   place is tried.
+4. Show it without a bubble in a fixed square box (160 points), the same size before and after the
+   file is here, so the chat doesn't move. Until then, and if no place has it, show `emoji` large
+   in that box. A sticker is never part of an album (§5.2).
+5. Tapping it opens its pack: its title and stickers, and **Add pack**.
+
+**Sending.** An app sends only stickers whose file it holds and has checked against the pack.
+Forwarding a sticker sends the same reference. Notifications and the chat list show
+"Sticker" and the emoji.
+
+**Compatibility.** `sticker` rides on a `message` with `text` (like `voice_note` rides with its
+`blob`), so an app that doesn't know stickers shows the emoji as a text message.
+
+Vector: `sticker`.
+
+#### 5.6.1 Built-in packs
+
+`index.json` (format 2) lists each pack (`id`, `version`, `title` by language, `release`,
+`licence`, `credit`, `icon`) and each sticker (`id`, `emoji`, `keywords` by language, `file`,
+`size`, `sha256`, `w`, `h`, `added_in`). A published sticker never changes: its file, size and
+hash are fixed for good, so a reference sent today shows the same picture in every later app.
+Apps bundle the released packs and show each pack's `credit` and licence text in their licences
+screen.
+
+#### 5.6.2 Main Server packs
+
+What a Nokor IM Main Server serves to anyone, without an account:
+
+| Request | Answer |
+|---|---|
+| `GET /stickers/f/<sha256>` | The file (`image/webp`), cached for good (`Cache-Control: public, max-age=31536000, immutable`). 404 when no pack on the server has it. |
+| `GET /stickers/p/<pack>` | The pack as JSON: `{id, title, creator, verified, version, hash, icon, stickers: [{id, sha256, size, w, h, emoji, keywords}]}`. An `ETag` of `hash`; `If-None-Match` with it answers 304. 404 for a removed pack. |
+| `GET /stickers/search?q=&lang=&limit=` | Packs whose title or sticker keywords match (`{packs: [...]}`, at most 50, Verified first). Packs their creator hid from search are left out. |
+| `GET /stickers/featured` | Verified packs (`{packs: [...]}`). |
+
+Making and changing packs needs an account on that server; that is Nokor IM's own API.
+
+#### 5.6.3 P2P packs
+
+Anyone can make a pack without a server: the app makes each picture into a sticker file, one of
+the person's devices signs the pack, and relays that offer `stickers` (veasna-relay PROTOCOL.md
+`stickers`) keep it for everyone to read. Its stickers carry `src = "p2p:<root>"` and, in
+`relays`, the relays that keep it (at most 2).
+
+**Making a sticker.** Any PNG, JPEG, GIF (first frame) or WebP picture becomes a static WebP whose
+long side is 512 pixels (the other side keeps the picture's shape), transparency kept, at most
+256 KiB: the app lowers the quality until it fits.
+
+**The pack document** is a JSON object, at most 64 KiB, kept and passed on as the exact bytes that
+were signed:
+
+```
+{ "v": 1, "root": "…64 hex…", "pack": "cats", "version": 3, "title": "My cats",
+  "icon": "hello", "made_ms": 1766200000000,
+  "stickers": [ { "id": "hello", "sha256": "…", "size": 30112, "w": 512, "h": 480,
+                  "emoji": "👋", "keywords": ["hi", "wave"] } ] }
+```
+
+- `pack` and each sticker `id` follow §5.6's id rules; ids are unique in the pack.
+- `title` has 1–64 characters, `version` starts at 1 and goes up with every change, `made_ms` is
+  when it was made. `icon` is empty or one of the sticker ids.
+- 1–100 stickers, each with the §5.6 rules for `sha256`, `size`, `w`, `h` and `emoji`, and at most
+  8 `keywords` of 1–32 bytes.
+
+**Signature.** A device of the creator signs `"veasna-stpack-v1\0" ‖ SHA-256(document bytes)` with
+its signing key (Ed25519). The pack travels with that device's certificate (§2.2, 200 bytes, hex)
+and the signature (64 bytes, hex). An app shows a P2P pack only when the certificate is a valid
+certificate of the document's `root`, the signature checks, and the document follows the rules.
+
+**Publishing.** The app hands the pack to up to two of the person's own mailbox relays that offer
+`stickers` (in a session that registered the person's mailbox): `stk_put` with the document, then
+`stk_file` with each file the relay is missing. Changing a pack is publishing a higher `version`.
+Packs stay on a relay 30 days after their last use (publishing again, or anyone reading the pack
+or one of its files), so a pack in use stays, and the creator's app hands its packs in again now
+and then. A relay keeps at most 5 packs a person.
+
+**First-seen claims.** The first time a relay sees a sticker file in any pack, it records who
+published it and when, and signs that: `relay (32) ‖ file sha256 (32) ‖ root (32) ‖ first_ms
+(8 BE) ‖ sig (64)`, `sig = Ed25519(relay endpoint key, "veasna-stclaim-v1\0" ‖ the first 104
+bytes)`. The relay returns the claims with the pack. An app shows a pack whose file's claim names
+someone else ("first published by someone else"), so a copied picture is visible, and offers to
+report it.
+
+**Reading.** `GET https://<relay>/stickers/p/<root>/<pack>` returns `{doc, cert, sig, claims}` and
+`GET https://<relay>/stickers/f/<sha256>` the file. The receiver checks every file against the
+reference as for any sticker (§5.6), and a pack against its signature as above.
+
+Vector: none (the signatures are plain Ed25519 over the bytes above; the engine's tests carry a
+claim and a document signature made by the relay's crate).
 
 ## 6. Direct transport
 
@@ -1540,7 +2034,49 @@ device that unblocked someone ignores older entries that still block them.
 
 `contact_name` is the name the account gave them (empty: use `display_name`). The certificates
 are imported, so the device can write to the person at once. `archived` entries (chat archive
-marks) may be present; Lite ignores them.
+marks) may be present; Lite ignores them. `muted` entries are chat notification mutes (§7.1.2).
+
+#### 7.1.1 Private chat wallpapers
+
+An optional standalone own-device note uses §7.1 sealing and the single field
+`wallpaper: {chat_id, updated_ms, value}`. Only accept it from the same account in its own
+conversation. It is never a chat message. The positive integer chat_id for a DM is the §2.5
+local DM id. For a P2P group use 1 400 000 000 000 000 + (big-endian u64 of the first eight
+bytes of SHA-256("imcloud-p2p-group-v1\0" || group_uid) modulo 10¹⁴). Other chat IDs are
+application-specific. Devices never match by contact name, phone number or display order.
+
+The value is `default` (persistent reset), `none`, `doodle`, `dawn`, `ocean`, `forest` or
+`jpeg:` followed by lowercase hex for an orientation-corrected, metadata-free JPEG up to
+16 KiB. Bound the decoded dimensions to 1024 pixels on either side. Ignore invalid notes
+and timestamps outside (0, now + 600000]. Keep the greatest (updated_ms, value) per chat
+using bytewise order, including resets. Local edits advance past the stored timestamp.
+Receiving never triggers a reply. Old clients can ignore the field. Existing local photos
+require an explicit new selection before sharing. Defaults and theme remain device-local.
+
+#### 7.1.2 Chat notification mutes
+
+A muted chat raises no notification and doesn't count on the app icon; its messages still arrive
+and show. The snapshot of §7.1 carries the account's mutes in an optional field, left out when
+there are none:
+
+```
+p2p_sync { entries: [..], muted: [ {chat_id, until_ms, updated_ms} ] }
+```
+
+- `chat_id` is the chat id of §7.1.1 (a DM or a P2P group). Ignore any other id.
+- `until_ms`: muted until then (ms since the epoch). `0`: not muted (an unmute). "Until I turn it
+  back on" is `253370764800000` (9999-01-01). A time that has passed means not muted.
+- `updated_ms`: when the account changed it, on the device that did. A local change takes a time
+  later than the one stored for that chat, so it beats every change this device knew of.
+
+**Taking.** Per chat, keep the entry with the greater `updated_ms`; ignore one dated more than
+10 minutes ahead. A device sends at most 500 entries, newest first, and leaves out mutes that ran
+out (an unmute is kept, so it can beat an older mute).
+
+**Sending.** A device sends a snapshot when a mute changed **on this device** since its last
+snapshot, as well as for the reasons of §7.1. Taking a mute from another device never sends a
+snapshot, so a change goes out once from the device where it was made and nothing bounces between
+devices. Apps that don't know the field ignore it.
 
 ### 7.2 History
 
@@ -1618,6 +2154,68 @@ this device's local networks change.
 **6. Privacy rule.** Private LAN addresses go **only** to the account's own devices. Contact cards
 (§3.1) and the `hello` / `hello_ok` `hint` (§6.2) sent to any other account carry only the relay
 and public addresses.
+
+### 7.4 Pins
+
+Pins are personal: each account pins messages for itself. They follow the account's devices,
+and nobody else ever sees them. Secret chats put no pins on the wire.
+
+An `own_pins` note carries changes, an ask, or a snapshot, with this field alone (§4.5):
+
+```json
+"own_pins": { "v": 1,
+  "items": [ { "conv": "<the conversation: DM conversation id or group_uid, 64 hex>",
+               "author": "<the message author's root, 64 hex>",
+               "target_id": "-4611686018427387903",
+               "pinned": true, "clock": 1760000000123,
+               "dev": "<the device that pinned: its signing key, 64 hex>" } ] }
+```
+
+**Addressing.** As every own-device note (§7.1): `conv_uid` = the DM conversation id of (root,
+root), `mailbox_tag` = the account's own mailbox, sealed to every known device of the account
+**and** the account-sync key. `expires_at_ms` = `hlc_ms` + 30 days.
+
+| Rule | |
+|---|---|
+| Key | `(conv, author, target_id)`. `conv` is the conversation the message is in (§2.5 DM conversation id, or the `group_uid`, §4.8). `target_id` is the message's `random_id` as a decimal string, like the other `*_target_id` fields (§4.5). A local row id never leaves the device. |
+| Order | The larger `(clock, dev)` wins: `clock` as a number, then `dev` as hex text. Equal means already known: nothing happens. |
+| Merge | An item wins when its `(clock, dev)` is greater than what is held for that key, and loses otherwise. An unpin is an item with `pinned: false`. It is kept as a tombstone for as long as the chat exists. A device's own pin or unpin takes a `clock` past the one it holds for that key. |
+| Ahead of time | Ignore an item whose `clock` is more than 10 minutes ahead of your clock (§12). |
+| Malformed | An item with a key that isn't 64 lowercase hex, or a `target_id` that isn't a decimal i64, is ignored on its own; the rest of the note still counts. |
+| Cap | The newest 100 pinned items of a conversation are shown. Nothing is evicted or sent for the cap. |
+| Sender | Own root, another device. Anything else is ignored and not applied. |
+| Size | At most 200 items per note, and never more than keeps the envelope under 64 KiB (§11). More items go in more notes. |
+| Secret chats | Never in a note. |
+
+**Sending.** A pin or unpin on this device marks its row *to send*. To-send rows leave within
+about 3 s: one note per conversation, each row once with its latest state. A row stays *to send*
+until its note is queued, so a restart sends it once. A failed send keeps the delivery back-off;
+nothing is re-marked on a short timer. Applying a note never marks anything.
+
+**Snapshot.** `{"own_pins": {"v": 1, "ask": true}}` asks for one. A device answers with
+`{"own_pins": {"v": 1, "snapshot": true, "as_of": <its clock>, "items": […]}}`: everything it
+holds, tombstones included, newest first, at most 2,000 items, in as many notes as it takes. A
+device answers even when it holds nothing (one note with no `items`). It answers a given device at
+most once per 30 minutes, and a snapshot is never answered.
+
+A snapshot is merged item by item like any other note. It never means "not listed = unpinned".
+
+A device asks at most once a day: when it starts or comes back online and its last ask was more
+than 24 hours ago. Asking matters because the own mailbox is shared: the first device to fetch a
+note acknowledges it (§9.2), so a device that was away can miss a pin or an unpin made meanwhile.
+
+**Older pins.** An app that kept pins on one device only (by its local message id) converts them
+once: it looks up each pinned message's `random_id` and author, and marks the row to send. Rows
+whose message is gone or deleted are dropped, and the app says how many. Until that conversion is
+in, an app must not send `own_pins`.
+
+*Note (Lite):* Lite has no secret chats. It asks whenever it runs and its last ask is more than
+24 hours old (checked every few seconds), and its own pins and the converted ones carry this
+device's signing key in `dev`.
+
+**Why it can't loop.** Applying a note never marks a row; a snapshot is sent only to answer an
+`ask`, at most once per 30 minutes per asking device, and is never answered; an `ask` goes at
+most once a day per device. No digest that devices compare includes pins.
 
 ## 8. Linking a new device
 
@@ -1751,6 +2349,20 @@ then deletes it. Two kinds are **not** acknowledged, because the mailbox is shar
 the account: device announcements (§4.7), and what this device left there itself. A device registers again when its passes change, and once a day. The relay forgets a
 registration after 30 days without use. A frame the relay doesn't know is answered with
 `error {code: "unknown"}` and the session goes on.
+
+#### 9.2.1 Delegations: a LAN agent watching the mailbox (optional)
+
+A relay whose `welcome` lists `delegate` lets a device sign a **delegation** so that one other
+endpoint may watch this mailbox: veasna-relay PROTOCOL.md § Delegations has the frames
+(`delegate`, `watch`, `ready`), the token and its signature. Nokor IM devices use it to let their
+Mini LAN Agent hold the relay session for them while they are on its LAN. Veasna Messenger has no
+agent, signs no delegation and needs nothing of this: no frame it sends changes, and no answer to
+its frames changes. Two things a Veasna device can see:
+
+- A `fetched` stamp on mail a Nokor contact's agent picked up appears only once the contact's own
+  device got it (the agent acknowledges it then), as before.
+- `register` takes an optional `revoke_delegates: true`; a client that never sends it is
+  unaffected.
 
 ### 9.3 Telling contacts
 
@@ -2016,6 +2628,13 @@ stays.
 | Quick Drop offer | 100 000 items, 64 path levels |
 | Nearby name / wave / message | 40 / 300 / 1 000 characters; JSON 16 KiB |
 | Message text | 4 096 characters per envelope; longer texts are split (§4.5) |
+| Media preview thumbnail (`thumb_b64`) | JPEG, long side 96 px, 4 096 bytes before base64 (§5.4) |
+| Sticker file | static WebP, one side 512 px, 256 KiB (§5.6) |
+| `group_invite` | one waiting per group; expires after 7 days (§4.8.8) |
+| `device_caps` | 16 names, 32 characters each (§4.8.10) |
+| Items per `own_pins` note | 200, and the envelope under 64 KiB (§7.4) |
+| Items per `own_pins` snapshot answer | 2,000 (§7.4) |
+| Pins shown per conversation | 100, the newest by `(clock, dev)` (§7.4) |
 
 ## 12. Time
 
@@ -2037,6 +2656,14 @@ HLC (§4.1) keeps a device's own envelopes in order even when its clock steps ba
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | §2.6: badge bit 5 Early Bird (nokor-im/nokor, owner request), display only: it doesn't count as a badge for endorsing, points, `@@name` keeping; relays give it the badge mailbox limits. No new field. |
+| 2026-12-21 | §4.8.7 admins and the owner (nokor-im/nokor #323, owner decisions 2026-12-21; replaces the same day's any-admin demote and takeover): one owner per managed group (`owner_hex`, else the earliest admin by `order_hex`); only the owner removes admins or takes them out; admins and the owner remove other members, make admins, rename; admins step down; the owner hands ownership to another admin; the owner leaving passes it to the successor, the last admin leaving to the earliest member. §4.8.7.1: an owner gone 30 days is replaced by the successor with signed votes from 2/3 of the other members, asked and voted by the apps themselves (`group_succession_ask`, `group_succession_vote`, `votes`); the replaced owner can claim the group back within 6 months, during which the new owner can't hand ownership on (`prev_owner_hex`, `succeeded_ms`). `displaced_hex` and take over / take back are gone. §4.8.7.2 unchanged in spirit (now over members, order, admins, owner and title). Optional fields only; no version bump. |
+| 2026-12-21 | §4.8.7 admins v2 (nokor-im/nokor #323): any admin may demote another admin or step down as long as one admin is left; an admin may take another admin out of the group; a member may take over a managed group (the app waits 30 days of silence from every admin), and the displaced admins stay in charge until they take it back; every pair of events for one epoch is settled the same way everywhere (a change beats a plain rekey, then the lower sender root), judged against the state before the epoch, and the loser's device heals with one plain rekey (§4.8.7.2, generalising the claim tie); healing after a refusal only for an epoch above the one held, at most 3 healing rekeys per group in 24 h. §4.8.2 step 6 for the same epoch. §4.8.2 optional `displaced_hex`, read only by a device joining. §4.8.10 cap `group_admin_v2` and the gate for the new tools (admins count as supporting; members silent for 30 days are left out). One optional field, ignored by older apps; no version bump. Vector `groups_admins` (new `judge` cases and format). |
+| 2026-12-20 | §4.8.7 (new) group admins and the rules for changing a group, with healing after a refusal; §4.8.8 invites; §4.8.9 leaving and removal (`group_removed`, in a kind-7 envelope like `group_devices`); §4.8.10 `device_caps`; §4.8.2 `admins_hex` in `group_event` and the receiving steps; §4.8.5 who may rotate; §4.8.6 apps with admins send `group_devices`; §11 rows. Optional fields that travel alone; no version bump. Vector `groups_admins` (veasna-core #71). |
+| 2026-12-20 | §7.4 (new): personal pins on all of an account's devices. An `own_pins` own-device note (§7.1 sealing) carries items keyed by `(conv, author, target_id)` with `pinned`, `clock` and `dev`; the larger `(clock, dev)` wins, unpins stay as tombstones, items over 10 minutes ahead are ignored. Pins made on a device leave within about 3 s, one note per conversation; applying a note marks nothing. A device asks for a snapshot (`ask`) at most once a day, and answers an asking device at most once per 30 minutes (`snapshot`, `as_of`, ≤ 2,000 items); a snapshot is never answered. Local pins of older Lite builds convert once. §4.5 row, §11 rows, vector `own_pins`. Optional field that travels alone; no version bump (veasna-core#71). |
+| 2026-12-20 | §5.6.3 (new): P2P sticker packs. The app makes any picture into a 512 px static WebP under 256 KiB; one of the creator's devices signs the pack document (`veasna-stpack-v1`, at most 64 KiB, 1–100 stickers, `version` going up) and hands it and its files to up to two of the person's mailbox relays that offer `stickers` (`stk_put`, `stk_file`); anyone reads `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>` over HTTPS. Relays sign a first-seen claim per file (`veasna-stclaim-v1`), so a copied picture shows its first publisher. Packs stay 30 days after their last use. `p2p:` stickers can now be sent (nokor-im/nokor #335). |
+| 2026-12-20 | §5.6 (new): stickers. A `message` with `text` = the emoji and a `sticker` reference `{src, pack, id, sha256, size, w, h, emoji, kind}`; no bytes travel. Sources `builtin` (the shared `veasna-im/stickers` packs), `server:<host>` (a Nokor IM Main Server's public `/stickers/` files and packs, §5.6.2) and `p2p:<root>` (reserved, §5.6.3). The receiver checks every file against `size` and `sha256` wherever it came from, shows a fixed 160 pt box with the emoji until then, never in an album. §11 row. Older apps show the emoji as text (nokor-im/nokor #335). |
+| 2026-12-20 | §5.4 (new): one media profile for every app (photos JPEG 85 at most 2048 px; video faststart MP4, H.264, short side at most 720 px, 30 fps, about 2 Mbit/s, keyframes every 2 s, AAC 96 kbit/s; voice AAC-LC mono about 32 kbit/s), the same numbers as Nokor IM; files sent as files keep their bytes and open in the system's app. Optional preview fields in `blob`: `width`, `height`, `duration_ms`, `thumb_b64` (JPEG, long side 96 px, 4 KiB), each ignored on its own when out of range; §11 row. §5.5 (new): play while downloading: chunks may be opened before the blob's hash is checked, parts are asked for in order, a seek may move a part to the front of the next `need`. No new frame; older apps show the file without a preview (veasna-desktop #44). |
 | 2026-12-15 | §5.3 (new): files over 32 MiB go as 32 MiB parts, each under `HKDF(file_key, "imcloud-blob-part-v1" ‖ u32(i))`, listed in `blob.parts` (Nokor IM's protocol 79 format), so files have no size limit; parts resume. §6.2: `need` up to 4096 blobs, a 60 s stall timeout instead of a fixed total, `ack` only after every blob asked for. §9.4: a file's envelope that went to a relay mailbox stays queued for direct pushes until a push of it is acked, so the file follows. §4.5: a file message is reported delivered only with its whole file. No new frame or field; older Lite builds show a parted file as unavailable. |
 | 2026-12-15 | §3.3: an unanswered request goes again: at once when the sender can be reached anew (it asked while offline), else after 1, 2, 4, 8, 16 h, then daily, for 30 days; a repeated request asks the receiver nothing new. No new field. |
 | 2026-12-15 | §4.5: replies, edits, deletes and reactions name their message by its `random_id` (the three `*_target_id` fields as a decimal string), as Nokor IM sends them; receivers still accept an envelope id in `*_target_id` from earlier Lite builds. Found in a live Lite ↔ Nokor IM test (issue #58). No new field. |

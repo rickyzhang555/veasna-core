@@ -6,7 +6,7 @@
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     // 1: account, devices, contacts, envelopes, messages, outbox
     r#"
     CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB NOT NULL);
@@ -233,6 +233,96 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conv, message_id)
     );
     CREATE INDEX IF NOT EXISTS pinned_conv ON pinned_messages(conv, pinned_ms);
+    "#,
+    // 18: pins that follow the account's devices (§7.4): keyed by conversation, author root and
+    // the message's random_id, with the (clock, dev) that set them; an unpin stays as a tombstone.
+    // The local pins of 17 are converted once (dev = this device's signing key, read from its
+    // certificate: bytes 48..80, §2.2) and marked to send; rows whose message is gone or deleted
+    // are dropped and counted. The old table is kept, empty.
+    r#"
+    CREATE TABLE IF NOT EXISTS own_pins (
+        conv BLOB NOT NULL,
+        author BLOB NOT NULL,
+        random_id INTEGER NOT NULL,
+        pinned INTEGER NOT NULL,
+        clock INTEGER NOT NULL,
+        dev BLOB NOT NULL,
+        to_send INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (conv, author, random_id)
+    );
+    CREATE INDEX IF NOT EXISTS own_pins_shown ON own_pins(conv, pinned, clock);
+    CREATE TABLE IF NOT EXISTS own_pins_answered (device BLOB PRIMARY KEY, at_ms INTEGER NOT NULL);
+    INSERT INTO meta (k, v) SELECT 'own_pins_dropped', CAST(CAST(count(*) AS TEXT) AS BLOB) FROM pinned_messages p
+        WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = p.message_id AND m.conv = p.conv AND m.deleted = 0)
+        ON CONFLICT(k) DO UPDATE
+        SET v = CAST(CAST(CAST(v AS TEXT) + CAST(excluded.v AS TEXT) AS TEXT) AS BLOB);
+    INSERT OR IGNORE INTO own_pins (conv, author, random_id, pinned, clock, dev, to_send)
+        SELECT p.conv, m.sender_root, m.random_id, 1, p.pinned_ms,
+               coalesce((SELECT substr(v, 49, 32) FROM meta WHERE k = 'cert'), zeroblob(32)), 1
+        FROM pinned_messages p JOIN messages m ON m.id = p.message_id AND m.conv = p.conv
+        WHERE m.deleted = 0;
+    DELETE FROM pinned_messages;
+    "#,
+    // 19: group admins (§4.8.7), invites (§4.8.8), removal (§4.8.9) and device capabilities
+    // (§4.8.10): the admins of the newest epoch and who claimed it, invites sent and received,
+    // healing rekeys waiting to go, and what each device's app supports.
+    r#"
+    ALTER TABLE groups ADD COLUMN admins TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE groups ADD COLUMN claim_by BLOB;
+    ALTER TABLE groups ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE groups ADD COLUMN notice TEXT NOT NULL DEFAULT '';
+    CREATE TABLE group_invites_out (
+        invite_id BLOB PRIMARY KEY, uid BLOB NOT NULL, root BLOB NOT NULL, dev BLOB NOT NULL,
+        sent_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 1,
+        next_ms INTEGER NOT NULL, answered INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE group_invites_in (
+        uid BLOB PRIMARY KEY, invite_id BLOB NOT NULL, from_root BLOB NOT NULL, title TEXT NOT NULL,
+        members TEXT NOT NULL, admins TEXT NOT NULL, received_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL
+    );
+    CREATE TABLE group_invites_closed (invite_id BLOB PRIMARY KEY, closed_ms INTEGER NOT NULL);
+    CREATE TABLE group_heals (
+        uid BLOB NOT NULL, epoch INTEGER NOT NULL, due_ms INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (uid, epoch)
+    );
+    CREATE TABLE device_caps (device_sign BLOB PRIMARY KEY, root BLOB NOT NULL, caps TEXT NOT NULL, hlc_ms INTEGER NOT NULL);
+    CREATE TABLE caps_sent_group (uid BLOB PRIMARY KEY, epoch INTEGER NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE caps_sent_contact (root BLOB PRIMARY KEY, devices INTEGER NOT NULL, caps TEXT NOT NULL);
+    "#,
+    // 20: admins v2 (§4.8.7, §4.8.7.1, §4.8.7.2): who set the state held for the newest epoch and the
+    // state before it, the admins a takeover put aside, when each healing rekey went (3 per group a
+    // day), and when each root was last heard from (signed time), for the takeover wait.
+    r#"
+    ALTER TABLE groups ADD COLUMN by_root BLOB;
+    ALTER TABLE groups ADD COLUMN before TEXT NOT NULL DEFAULT '';
+    ALTER TABLE groups ADD COLUMN displaced TEXT NOT NULL DEFAULT '[]';
+    UPDATE groups SET by_root = claim_by;
+    ALTER TABLE group_heals ADD COLUMN sent_ms INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE heard (root BLOB PRIMARY KEY, hlc_ms INTEGER NOT NULL);
+    "#,
+    // 21: the owner (§4.8.7, §4.8.7.1) replaces takeovers: the owner, the order of joining, an owner
+    // the members replaced and when, this device's asks as successor (one per group a day), and the
+    // signed votes for an ask. `displaced` is no longer read.
+    r#"
+    ALTER TABLE groups ADD COLUMN owner BLOB;
+    ALTER TABLE groups ADD COLUMN ord TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE groups ADD COLUMN prev_owner BLOB;
+    ALTER TABLE groups ADD COLUMN succeeded_ms INTEGER NOT NULL DEFAULT 0;
+    UPDATE groups SET displaced = '[]';
+    CREATE TABLE group_asks (uid BLOB PRIMARY KEY, owner BLOB NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE TABLE group_votes (
+        uid BLOB NOT NULL, at_ms INTEGER NOT NULL, root BLOB NOT NULL, owner BLOB NOT NULL,
+        successor BLOB NOT NULL, json TEXT NOT NULL, stored_ms INTEGER NOT NULL,
+        PRIMARY KEY (uid, at_ms, root)
+    );
+    "#,
+    // 22: chat notification mutes (§7.1.2), per chat id of §7.1.1; `here`: changed on this device
+    // (not taken from another one).
+    r#"
+    CREATE TABLE mutes (
+        chat_id INTEGER PRIMARY KEY, until_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+        here INTEGER NOT NULL DEFAULT 1
+    );
     "#,
 ];
 

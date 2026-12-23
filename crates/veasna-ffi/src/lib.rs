@@ -610,10 +610,82 @@ impl Messenger {
         Ok(g.into())
     }
 
-    /// Leaves a group. The others stop sending to you; the history stays.
+    /// Leaves a group. The others stop sending to you; the history stays. The last admin of a
+    /// group makes someone else admin first.
     pub async fn leave_group(&self, uid_hex: String) -> Res<()> {
         let node = self.node().await?;
-        node.core().leave_group(&root_of(&uid_hex)?, now()).map_err(plain)?;
+        node.core().leave_group(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Becomes the admin of a group that has none (PROTOCOL §4.8.7).
+    pub async fn claim_group_admin(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().claim_group_admin(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// The owner takes the admin right from an admin, or an admin who isn't the owner steps down
+    /// when it is this account (§4.8.7). They stay members.
+    pub async fn remove_group_admin(&self, uid_hex: String, root_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node
+            .core()
+            .remove_group_admin(&root_of(&uid_hex)?, &root_of(&root_hex)?, now())
+            .map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// The owner hands ownership to another member, who becomes an admin too (§4.8.7).
+    pub async fn make_group_owner(&self, uid_hex: String, root_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node
+            .core()
+            .make_group_owner(&root_of(&uid_hex)?, &root_of(&root_hex)?, now())
+            .map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Claims the group back within 6 months after the members replaced this account as its
+    /// owner (§4.8.7.1).
+    pub async fn claim_group_back(&self, uid_hex: String) -> Res<GroupView> {
+        let node = self.node().await?;
+        let g = node.core().claim_group_back(&root_of(&uid_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Makes members admins too (§4.8.7).
+    pub async fn make_group_admins(&self, uid_hex: String, members: Vec<String>) -> Res<GroupView> {
+        let node = self.node().await?;
+        let roots = members.iter().map(|m| root_of(m)).collect::<Res<Vec<_>>>()?;
+        let g = node.core().make_group_admins(&root_of(&uid_hex)?, &roots, now()).map_err(group_error)?;
+        node.kick();
+        Ok(g.into())
+    }
+
+    /// Invites an approved contact; they join when they accept (§4.8.8).
+    pub async fn invite_to_group(&self, uid_hex: String, root_hex: String) -> Res<()> {
+        let node = self.node().await?;
+        node.core().invite_to_group(&root_of(&uid_hex)?, &root_of(&root_hex)?, now()).map_err(group_error)?;
+        node.kick();
+        Ok(())
+    }
+
+    /// Invites into groups waiting for an answer, newest first.
+    pub async fn group_invites(&self) -> Res<Vec<GroupInviteView>> {
+        let node = self.node().await?;
+        Ok(node.core().group_invites(now()).map_err(plain)?.into_iter().map(Into::into).collect())
+    }
+
+    /// Accepts or declines an invite into a group.
+    pub async fn answer_group_invite(&self, group_hex: String, accept: bool) -> Res<()> {
+        let node = self.node().await?;
+        node.core().answer_group_invite(&root_of(&group_hex)?, accept, now()).map_err(group_error)?;
         node.kick();
         Ok(())
     }
@@ -879,6 +951,130 @@ impl Messenger {
         Ok(m.into())
     }
 
+    /// Sends a sticker to a contact or group (PROTOCOL §5.6): its emoji is the message's text.
+    pub async fn send_sticker(
+        &self,
+        root_hex: String,
+        sticker: StickerView,
+        reply_to: Option<i64>,
+    ) -> Res<MessageView> {
+        let node = self.node().await?;
+        let m =
+            node.core().send_sticker(&root_of(&root_hex)?, sticker.into(), reply_to, now()).map_err(plain)?;
+        node.kick();
+        Ok(m.into())
+    }
+
+    /// The sticker's file on this device (`<data>/stickers/<sha256>.webp`), fetched once from the
+    /// pack's place and kept only when it is exactly the file the reference names. Built-in
+    /// stickers come from the app itself.
+    pub async fn sticker_file(&self, sticker: StickerView) -> Res<String> {
+        let s: veasna_core::stickers::Sticker = sticker.into();
+        if s.check().is_none() {
+            return Err(fail("Not a sticker."));
+        }
+        let dir = self.data.join("stickers");
+        let path = dir.join(format!("{}.webp", s.sha256));
+        if let Ok(data) = std::fs::read(&path)
+            && s.file_matches(&data)
+        {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        let data = veasna_core::stickers::fetch_file(&s).await.map_err(fail)?;
+        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
+        let tmp = dir.join(format!(".{}-{}", s.sha256, std::process::id()));
+        std::fs::write(&tmp, &data).map_err(|e| fail(e.to_string()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| fail(e.to_string()))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// A pack on a Main Server (`src` = `server:<host>`), as its public JSON text (PROTOCOL §5.6.2),
+    /// for the apps' pack sheet and added packs.
+    pub async fn sticker_pack(&self, src: String, pack: String) -> Res<String> {
+        veasna_core::stickers::fetch_pack(&src, &pack).await.map_err(fail)
+    }
+
+    /// A pack as JSON text: from its Main Server, or for a `p2p:` pack from one of `relays` (the
+    /// relays its stickers name), its signature checked (PROTOCOL §5.6.3). A P2P pack's JSON also
+    /// has `relays`, `p2p: true` and `copied`: sticker ids a relay saw first from someone else.
+    pub async fn sticker_pack_via(&self, src: String, pack: String, relays: Vec<String>) -> Res<String> {
+        veasna_core::stickers::fetch_pack_via(&src, &pack, &relays).await.map_err(fail)
+    }
+
+    /// The first web link in a message text, for its preview card; `None` without one.
+    pub fn first_web_link(&self, text: String) -> Option<String> {
+        veasna_core::link_preview::first_web_link(&text)
+    }
+
+    /// A link's preview card. Call it only after the person pressed **Preview**: nothing is
+    /// fetched by itself, so a contact can't learn that a link was opened. Public web addresses
+    /// only; YouTube links come from YouTube's oEmbed answer. Nothing is sent to anyone else.
+    pub async fn link_preview(&self, url: String) -> Res<LinkPreviewView> {
+        let card = veasna_core::link_preview::fetch(&url).await.map_err(fail)?;
+        Ok(LinkPreviewView {
+            url: card.url,
+            site: card.site,
+            title: card.title,
+            description: card.description,
+            picture: card.picture_jpeg,
+            video: card.video,
+        })
+    }
+
+    /// Makes a sticker file from a picture (PNG, JPEG, GIF or WebP): a static WebP, long side
+    /// 512, at most 256 KiB (PROTOCOL §5.6.3).
+    pub async fn make_sticker(&self, picture: Vec<u8>) -> Res<MadeStickerView> {
+        let m = tokio::task::spawn_blocking(move || veasna_core::sticker_maker::make_sticker(&picture))
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .map_err(fail)?;
+        Ok(MadeStickerView { webp: m.webp, w: m.w, h: m.h })
+    }
+
+    /// Publishes (or updates) one of your own sticker packs: signed by this device and kept by
+    /// up to two of your relays that keep stickers (PROTOCOL §5.6.3). Returns the pack's JSON,
+    /// as `sticker_pack_via` gives it.
+    pub async fn publish_sticker_pack(
+        &self,
+        pack: String,
+        title: String,
+        icon: String,
+        stickers: Vec<NewStickerView>,
+    ) -> Res<String> {
+        let node = self.node().await?;
+        let list = stickers
+            .into_iter()
+            .map(|s| veasna_core::stickers::NewSticker {
+                id: s.id,
+                webp: s.webp,
+                emoji: s.emoji,
+                keywords: s.keywords,
+            })
+            .collect();
+        let v = node.publish_sticker_pack(&pack, &title, &icon, list).await.map_err(rep_error)?;
+        Ok(v.to_string())
+    }
+
+    /// Your own sticker packs published from this device, as JSON text each.
+    pub async fn my_sticker_packs(&self) -> Res<Vec<String>> {
+        let node = self.node().await?;
+        let packs = node.core().own_sticker_packs().map_err(plain)?;
+        Ok(packs.iter().filter_map(|p| p.json()).map(|v| v.to_string()).collect())
+    }
+
+    /// Hands your packs to your relays again so they keep them (call now and then, e.g. when
+    /// the sticker panel opens). Returns how many packs a relay took.
+    pub async fn renew_sticker_packs(&self) -> Res<u32> {
+        let node = self.node().await?;
+        Ok(node.renew_sticker_packs().await as u32)
+    }
+
+    /// Takes one of your packs down from your relays and forgets it on this device.
+    pub async fn remove_sticker_pack(&self, pack: String) -> Res<()> {
+        let node = self.node().await?;
+        node.remove_sticker_pack(&pack).await.map_err(rep_error)
+    }
+
     /// Call when a contact's voice message starts playing: the first time, the contact's app
     /// shows it was played and our other devices stop showing it as new (PROTOCOL §5.1).
     pub async fn mark_played(&self, root_hex: String, message_id: i64) -> Res<()> {
@@ -993,25 +1189,46 @@ impl Messenger {
         Ok(sent)
     }
 
-    /// The number of unread messages in all chats (for the app icon).
+    /// The number of unread messages in chats that aren't muted (for the app icon).
     pub async fn unread(&self) -> u32 {
         let Ok(node) = self.node().await else { return 0 };
         let c = node.core();
+        let t = now();
         c.contacts()
             .unwrap_or_default()
             .iter()
-            .filter(|c| c.state == ContactState::Approved)
+            .filter(|c| c.state == ContactState::Approved && c.muted_until_ms <= t)
             .map(|c| c.unread)
             .sum::<u32>()
-            + c.groups().unwrap_or_default().iter().filter(|g| !g.left).map(|g| g.unread).sum::<u32>()
+            + c.groups()
+                .unwrap_or_default()
+                .iter()
+                .filter(|g| !g.left && g.muted_until_ms <= t)
+                .map(|g| g.unread)
+                .sum::<u32>()
+    }
+
+    /// Mutes a chat (a contact's root or a group's id, hex) until `until_ms`, or unmutes it
+    /// (`None`). Your other devices follow (PROTOCOL §7.1.2).
+    pub async fn set_mute(&self, chat_hex: String, until_ms: Option<i64>) -> Res<()> {
+        let node = self.node().await?;
+        let chat = root_of(&chat_hex)?;
+        node.core().set_mute(&chat, until_ms, now()).map_err(plain)?;
+        node.kick();
+        Ok(())
     }
 
     /// What a notification for this message says. `with_text`: the person allowed message text.
-    /// `None` when there is nothing to tell (our own message, a deleted one, not a contact).
+    /// `None` when there is nothing to tell (our own message, a deleted one, not a contact, a
+    /// muted chat).
     pub async fn alert_for(&self, contact_hex: String, message_id: i64, with_text: bool) -> Option<Alert> {
         let node = self.node().await.ok()?;
         let c = node.core();
         let m = c.message(message_id).ok().flatten().filter(|m| !m.outgoing && !m.deleted)?;
+        // A muted chat stays quiet (§7.1.2).
+        if c.is_muted(&root_of(&contact_hex).ok()?, now()).unwrap_or(false) {
+            return None;
+        }
         // In a group: "Dara in Trip".
         if let Some(g) = c.groups().ok()?.into_iter().find(|g| g.uid_hex == contact_hex && !g.left) {
             let who = g

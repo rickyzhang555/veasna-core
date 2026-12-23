@@ -25,6 +25,9 @@ tokio.workspace = true
 tracing.workspace = true
 socket2.workspace = true
 fs4 = { version = "0.13", features = ["sync"] }
+# Making a sticker from a picture (§5.6.3): decode common formats, encode a lossy WebP.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+webp = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

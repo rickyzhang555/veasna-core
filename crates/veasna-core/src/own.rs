@@ -186,6 +186,8 @@ const MAX_AHEAD_MS: i64 = 10 * 60_000;
 /// A snapshot is kept under this, well inside the 64 KiB envelope limit.
 const MAX_SNAPSHOT_JSON: usize = 48 * 1024;
 const META_SYNC_FP: &str = "own_sync_fp";
+/// The newest own mute change the last snapshot carried (§7.1.2).
+const META_SYNC_MUTE: &str = "own_sync_mute";
 /// How long an unblock is passed on to the other own devices.
 const UNBLOCK_KEEP_MS: i64 = 30 * 86_400_000;
 
@@ -290,7 +292,7 @@ impl Core {
                 declined_ms: 0,
             });
         }
-        let mut snap = P2pSync { entries };
+        let mut snap = P2pSync { entries, muted: self.mute_entries(now_ms)? };
         let size = |s: &P2pSync| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
         if size(&snap) > MAX_SNAPSHOT_JSON {
             for e in &mut snap.entries {
@@ -324,17 +326,27 @@ impl Core {
     /// since the last one. Returns true when one was sent.
     pub fn sync_contacts(&mut self, now_ms: i64) -> Result<bool> {
         let fp = self.sync_fingerprint(now_ms)?;
-        if self.store.meta(META_SYNC_FP)?.as_deref() == Some(fp.as_bytes()) {
+        // Mutes count only when changed here (§7.1.2): one taken from another device sends nothing
+        // back. Kept apart from the fingerprint, which taking a snapshot resets.
+        // A newer change taken from another device can replace ours, so only "newer than sent" counts.
+        let mute = self.newest_own_mute()?;
+        let mute_sent: i64 = self
+            .store
+            .meta(META_SYNC_MUTE)?
+            .and_then(|v| String::from_utf8(v).ok()?.parse().ok())
+            .unwrap_or(0);
+        if self.store.meta(META_SYNC_FP)?.as_deref() == Some(fp.as_bytes()) && mute <= mute_sent {
             return Ok(false);
         }
         let snap = self.contact_snapshot(now_ms)?;
         let alone = self.devices_of(&self.root(), now_ms)?.len() <= 1;
         // Nothing to tell and nobody to tell it to: wait for the first contact or device.
-        if snap.entries.is_empty() && alone {
+        if snap.entries.is_empty() && snap.muted.is_empty() && alone {
             return Ok(false);
         }
         self.send_own(&veasna_proto::body::Body::note(|b| b.p2p_sync = Some(snap)), now_ms)?;
         self.store.set_meta(META_SYNC_FP, fp.as_bytes())?;
+        self.store.set_meta(META_SYNC_MUTE, mute.max(mute_sent).to_string().as_bytes())?;
         Ok(true)
     }
 
@@ -427,15 +439,32 @@ impl Core {
         new_device: bool,
         now_ms: i64,
     ) -> Result<Event> {
+        if let Some(c) = &body.device_caps {
+            if let Some(cert) = self.known_device(from, now_ms)? {
+                self.take_caps(&cert, c, now_ms)?;
+            }
+            return Ok(Event::Ignored);
+        }
+        if let Some(wall) = &body.wallpaper {
+            return Ok(if self.merge_wallpaper(wall, now_ms)? {
+                Event::ContactsChanged
+            } else {
+                Event::Ignored
+            });
+        }
+        if let Some(pins) = &body.own_pins {
+            return self.take_own_pins(pins, from, now_ms);
+        }
         if (body.relay_admin_share.is_some() || body.relay_admin_done.is_some())
             && self.take_relay_admin_note(body, from, now_ms)?
         {
             return Ok(Event::RelayAdminInvited);
         }
-        if let Some(snap) = &body.p2p_sync
-            && self.take_contact_snapshot(snap, now_ms)?
-        {
-            return Ok(Event::ContactsChanged);
+        if let Some(snap) = &body.p2p_sync {
+            let muted = self.take_mutes(&snap.muted, now_ms)?;
+            if self.take_contact_snapshot(snap, now_ms)? || muted {
+                return Ok(Event::ContactsChanged);
+            }
         }
         if let Some(n) = &body.endorsement {
             let me = self.root();
@@ -463,6 +492,7 @@ mod tests {
         a.block(&bob.root(), t0 + 10).expect("block");
         a.unblock(&bob.root(), t0 + 20).expect("unblock");
         let entry = |blocked: bool, at: i64| P2pSync {
+            muted: Vec::new(),
             entries: vec![P2pSyncEntry {
                 root_hex: hex::encode(bob.root()),
                 blocked,

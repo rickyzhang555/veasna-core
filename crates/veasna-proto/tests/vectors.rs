@@ -304,6 +304,12 @@ fn honour_vectors() {
     assert_eq!(c.serial, 0x0102030405060708);
     let o = honour::HonourCert::verify(&bytes(&v["honour_badge_official"]["hex"]), &[issuer]).expect("valid");
     assert_eq!(honour::check(o.known_badges()), honour::Check::Official);
+    // Bit 5 Early Bird: known, display only (not RANKED).
+    let e =
+        honour::HonourCert::verify(&bytes(&v["honour_badge_early_bird"]["hex"]), &[issuer]).expect("valid");
+    assert_eq!(e.known_badges(), honour::bits::TESTER | honour::bits::EARLY_BIRD);
+    assert_eq!(e.known_badges() & honour::bits::RANKED, honour::bits::TESTER);
+    assert_eq!(honour::check(e.known_badges()), honour::Check::None);
     assert_eq!(
         honour::HonourCert::verify(&c.raw, &honour::TRUSTED_ISSUERS).err(),
         Some(Error::UntrustedSigner),
@@ -1018,4 +1024,260 @@ fn quick_drop_vectors() {
     let (m3, ci) = i.finish().expect("m3");
     assert_eq!(hex::encode(&m3), h["msg3"].as_str().expect("m3"));
     assert_eq!(hex::encode(ci.handshake_hash), h["handshake_hash"].as_str().expect("hh"));
+}
+
+#[test]
+fn media_preview() {
+    // PROTOCOL §5.4 preview fields, each checked on its own, and §5.5 where a byte of a file is.
+    use veasna_proto::body::BlobRef;
+    use veasna_proto::media::{Preview, spot};
+    let v = v();
+    let m = &v["media_preview"];
+    let good: BlobRef = serde_json::from_value(m["blob_good"].clone()).expect("good");
+    let e = &m["expect_good"];
+    let p = Preview::of(&good);
+    assert_eq!(p.width, e["width"].as_u64().map(|x| x as u32));
+    assert_eq!(p.height, e["height"].as_u64().map(|x| x as u32));
+    assert_eq!(p.duration_ms, e["duration_ms"].as_u64());
+    assert_eq!(p.thumb, Some(bytes(&e["thumb_hex"])));
+    let bad: BlobRef = serde_json::from_value(m["blob_bad"].clone()).expect("a bad preview keeps the file");
+    assert_eq!(bad.size, good.size);
+    assert!(Preview::of(&bad).is_empty());
+    let size = m["file_size"].as_u64().expect("size");
+    for s in m["spots"].as_array().expect("spots") {
+        let at = spot(size, s["offset"].as_u64().expect("offset")).expect("in the file");
+        assert_eq!(u64::from(at.part), s["part"].as_u64().expect("part"));
+        assert_eq!(at.chunk, s["chunk"].as_u64().expect("chunk"));
+        assert_eq!(at.within as u64, s["within"].as_u64().expect("within"));
+        let total = blob::PART_PLAIN as u64;
+        assert_eq!(blob::chunk_span(total, at.chunk).map(|(o, _)| o), s["sealed_at"].as_u64());
+    }
+}
+
+#[test]
+fn sticker() {
+    // PROTOCOL §5.6: a sticker reference and its file.
+    use veasna_proto::body::Body;
+    use veasna_proto::sticker::{Source, Sticker};
+    let v = v();
+    let m = &v["sticker"];
+    let file = bytes(&m["file_hex"]);
+    let good: Sticker = serde_json::from_value(m["good"].clone()).expect("good");
+    assert_eq!(good.check(), Some(Source::Builtin));
+    assert!(good.file_matches(&file));
+    let body = Body::parse(m["body_json"].as_str().expect("body"));
+    assert_eq!(body.sticker.as_ref(), Some(&good));
+    assert_eq!(body.text.as_deref(), Some(good.emoji.as_str()));
+    assert_eq!(Body::sticker(good.clone(), None).to_json(), m["body_json"].as_str().expect("body"));
+    let server: Sticker = serde_json::from_value(m["server"].clone()).expect("server");
+    assert_eq!(server.server_url().as_deref(), m["server_url"].as_str());
+    for b in m["bad"].as_array().expect("bad") {
+        let s: Sticker = serde_json::from_value(b.clone()).expect("parses");
+        assert_eq!(s.check(), None, "{b}");
+    }
+}
+
+#[test]
+fn groups_admins() {
+    use veasna_proto::body::Body;
+    use veasna_proto::group::GroupEvent;
+    use veasna_proto::group_admin::{
+        Change, Held, Judge, Kind, State, Succession, Votes, heal_delay_ms, judge,
+    };
+    let v = v();
+    let g = &v["groups_admins"];
+    let key = |s: &serde_json::Value| -> [u8; 32] {
+        hex::decode(s.as_str().expect("hex")).expect("hex").try_into().expect("32")
+    };
+    let keys =
+        |s: &serde_json::Value| -> Vec<[u8; 32]> { s.as_array().expect("list").iter().map(key).collect() };
+    let opt_key = |s: &serde_json::Value| (!s.is_null()).then(|| key(s));
+    let succession = |s: &serde_json::Value| {
+        (!s.is_null()).then(|| Succession {
+            prev_owner: key(&s["prev_owner"]),
+            at_ms: s["at_ms"].as_i64().expect("at"),
+        })
+    };
+    let state = |s: &serde_json::Value| State {
+        members: keys(&s["members"]),
+        order: keys(&s["order"]),
+        admins: keys(&s["admins"]),
+        owner: opt_key(&s["owner"]),
+        title: s["title"].as_str().expect("title").to_owned(),
+        succession: succession(&s["succession"]),
+    };
+    for c in g["judge"].as_array().expect("cases") {
+        let name = c["case"].as_str().expect("name");
+        let h = &c["held"];
+        let held = (!h.is_null()).then(|| Held {
+            epoch: h["epoch"].as_u64().expect("epoch"),
+            state: state(&h["state"]),
+            by: opt_key(&h["by"]),
+            before: (!h["before"].is_null()).then(|| state(&h["before"])),
+        });
+        let e = &c["event"];
+        let members = keys(&e["members"]);
+        let admins = (!e["admins"].is_null()).then(|| keys(&e["admins"]));
+        let order = e.get("order").map(&keys);
+        let votes = e.get("votes").map(|x| Votes {
+            owner: key(&x["owner"]),
+            successor: key(&x["successor"]),
+            at_ms: x["at_ms"].as_i64().expect("at"),
+            voters: keys(&x["voters"]),
+        });
+        let got = judge(
+            held.as_ref(),
+            &Change {
+                sender: key(&e["sender"]),
+                epoch: e["epoch"].as_u64().expect("epoch"),
+                hlc_ms: e["hlc_ms"].as_i64().expect("hlc"),
+                members: &members,
+                order: order.as_deref(),
+                title: e["title"].as_str().expect("title"),
+                admins: admins.as_deref(),
+                owner: e.get("owner").map(&key),
+                succession: None,
+                votes: votes.as_ref(),
+            },
+        );
+        let x = &c["expect"];
+        let want = match x.as_str() {
+            Some("refuse") => Judge::Refuse,
+            Some("key_only") => Judge::KeyOnly,
+            Some("lost") => Judge::Lost,
+            _ => Judge::Accept {
+                state: state(&x["accept"]["state"]),
+                kind: match x["accept"]["kind"].as_str().expect("kind") {
+                    "rekey" => Kind::Rekey,
+                    "claim" => Kind::Claim,
+                    "succession" => Kind::Succession,
+                    "claim_back" => Kind::ClaimBack,
+                    _ => Kind::Change,
+                },
+                replaces: x["accept"]["replaces"].as_bool().expect("replaces"),
+            },
+        };
+        assert_eq!(got, want, "{name}");
+    }
+    // `admins_hex`, `owner_hex` and `order_hex` inside `group_event`, after the members.
+    let b = Body::parse(g["group_event_with_admins"].as_str().expect("body"));
+    let ev = b.group_event.expect("group_event");
+    let k = ev.check().expect("checks");
+    assert_eq!(k.admins.as_ref().map(Vec::len), Some(2));
+    let st = State {
+        members: k.members.clone(),
+        order: k.order.clone().expect("order"),
+        admins: k.admins.clone().expect("admins"),
+        owner: k.owner,
+        title: String::new(),
+        succession: None,
+    };
+    let made = GroupEvent::new("rotate_key", &k.group_uid, "", 4, &k.key, &k.members)
+        .with_admins(k.admins.as_deref().expect("admins"))
+        .with_owner(&st);
+    assert_eq!(made, ev);
+    // The notes, byte for byte as Lite writes them.
+    for f in ["group_invite", "group_invite_reply", "group_removed", "device_caps", "group_succession_ask"] {
+        let json = g[f].as_str().expect("note");
+        assert_eq!(Body::parse(json).to_json(), json, "{f}");
+    }
+    let inv = Body::parse(g["group_invite"].as_str().expect("inv")).group_invite.expect("invite");
+    assert!(inv.ids().is_ok());
+    for d in g["heal_delay_ms"].as_array().expect("delays") {
+        let (r, p) = (d["rank"].as_u64().expect("r") as usize, d["place"].as_u64().expect("p") as usize);
+        assert_eq!(heal_delay_ms(r, p), d["ms"].as_i64().expect("ms"));
+    }
+}
+
+#[test]
+fn own_pins() {
+    use std::collections::BTreeMap;
+    use veasna_proto::body::Body;
+    use veasna_proto::pins::{CheckedPin, PinItem};
+    let v = v();
+    let (a, b, ac, bc) = certs(&v);
+    let t = &v["own_pins"];
+    let now = t["now_ms"].as_i64().expect("now");
+    let d2 = DeviceKeys::from_secrets(
+        &h32(&t["device2"]["device_sign_seed"]),
+        &h32(&t["device2"]["device_enc_sk"]),
+    );
+    assert_eq!(hex::encode(d2.sign_public()), t["device2"]["device_sign_pub"].as_str().expect("pub"));
+    let me = a.root.public();
+    let sync = a.root.account_sync_keys();
+    let mut held: BTreeMap<([u8; 32], [u8; 32], i64), CheckedPin> = BTreeMap::new();
+    for (n, case) in t["cases"].as_array().expect("cases").iter().enumerate() {
+        let name = case["name"].as_str().expect("name");
+        let body = case["body_json"].as_str().expect("body");
+        // The note seals the same way here (§7.1): to device 2 and the account-sync key.
+        let by_bob = name == "sealed_by_another_root";
+        let (dev, cert) = if by_bob { (&b.dev, &bc) } else { (&a.dev, &ac) };
+        let hlc = T0 + 1000 + n as i64;
+        let k = |base: u8| base + n as u8;
+        let sealed = envelope::seal_with(
+            &Seal {
+                kind: Kind::Edit,
+                conv_uid: dm_conv_uid(&me, &me),
+                mailbox_tag: mailbox_tag(&me),
+                hlc_ms: hlc,
+                random_id: 500 + n as i64,
+                expires_at_ms: hlc + envelope::DEFAULT_TTL_MS,
+                body_json: body,
+                sender: dev,
+                sender_cert: cert,
+                recipients: &[d2.enc_public(), sync.enc_public()],
+                pq_keys: &[],
+                pq_signer: None,
+            },
+            &Randomness {
+                cek: [k(0x70); 32],
+                payload_nonce: [k(0x80); 12],
+                wraps: vec![([k(0x90); 32], [k(0xa0); 12]), ([k(0xb0); 32], [k(0xc0); 12])],
+                kem: vec![],
+            },
+        )
+        .expect("seals");
+        let env: Envelope = serde_json::from_value(case["envelope"].clone()).expect("envelope");
+        assert_eq!(sealed, env, "{name}");
+        // Device 2 opens it, and so does the account-sync key.
+        let opened = env.open(&d2, now, &[]).expect("device 2 opens");
+        assert_eq!(env.open(&sync, now, &[]).expect("sync key opens").body_json, body);
+        // §7.4 Sender: own root, another device; anything else is not applied.
+        if opened.sender_cert.user_root_pub != me || opened.sender_cert.device_sign_pub == d2.sign_public() {
+            assert_eq!(case["expect"], "ignored", "{name}");
+            continue;
+        }
+        let pins = Body::parse(&opened.body_json).own_pins.expect("own_pins");
+        assert_eq!(pins.v, 1);
+        if pins.ask && !pins.snapshot {
+            assert_eq!(case["expect"], "answered", "{name}");
+            assert!(pins.items.is_empty());
+            continue;
+        }
+        let mut applied = 0;
+        for item in &pins.items {
+            let Some(p) = item.check(now) else { continue };
+            let key = (p.conv, p.author, p.random_id);
+            if p.beats(held.get(&key).map(|h| (h.clock, &h.dev[..]))) {
+                held.insert(key, p);
+                applied += 1;
+            }
+        }
+        match case["expect"].as_str().expect("expect") {
+            "merged" => assert_eq!(applied, pins.items.len(), "{name}"),
+            "ignored" => assert_eq!(applied, 0, "{name}"),
+            "higher dev wins" => {
+                let top = pins.items.iter().max_by(|x, y| x.dev.cmp(&y.dev)).expect("items");
+                let key = held.values().find(|p| p.random_id == 8).expect("held");
+                assert_eq!(&key.to_item(), top, "{name}");
+            }
+            other => panic!("unknown expectation {other}"),
+        }
+    }
+    let sort = |mut l: Vec<PinItem>| {
+        l.sort_by(|x, y| (&x.author, &x.target_id).cmp(&(&y.author, &y.target_id)));
+        l
+    };
+    let want: Vec<PinItem> = serde_json::from_value(t["final"].clone()).expect("final");
+    assert_eq!(sort(held.values().map(CheckedPin::to_item).collect()), sort(want));
 }

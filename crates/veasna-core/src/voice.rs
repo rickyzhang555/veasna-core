@@ -54,7 +54,7 @@ impl Core {
         };
         let voice = VoiceNote { duration_ms, waveform_hex: hex::encode(pack_waveform(waveform)) };
         let name = format!("Voice message.{ext}");
-        self.send_blob(to, audio, &name, mime_type, Some(voice), None, None, now_ms)
+        self.send_blob(to, audio, crate::media::FileMeta::named(&name, mime_type), Some(voice), now_ms)
     }
 
     /// Marks a voice message as played. For a contact's voice message, the first time only: tells

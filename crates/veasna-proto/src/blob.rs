@@ -122,7 +122,76 @@ pub fn decrypt(blob: &[u8], file_key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
+/// The plaintext length of a blob, read from its 12-byte header. None when the header is not a
+/// blob's.
+pub fn total_of(header: &[u8]) -> Option<u64> {
+    if header.len() < HEADER || &header[..4] != BLOB_MAGIC {
+        return None;
+    }
+    let total = u64_at(header, 4);
+    (blob_len(total) <= MAX_BLOB as u64).then_some(total)
+}
+
+/// Where chunk `i` of a blob of `total` plaintext bytes is: its sealed bytes' offset in the blob,
+/// and their length (plaintext + 16). None past the last chunk. PROTOCOL §5.5.
+pub fn chunk_span(total: u64, i: u64) -> Option<(u64, usize)> {
+    let n = chunk_count(total);
+    if i >= n {
+        return None;
+    }
+    let plain = if i == n - 1 { (total - i * CHUNK as u64) as usize } else { CHUNK };
+    Some((HEADER as u64 + i * (CHUNK + TAG) as u64, plain + TAG))
+}
+
+/// Opens chunk `i` of a blob on its own, before the rest has arrived (PROTOCOL §5.5). `sealed` is
+/// exactly the bytes [`chunk_span`] names. The blob is kept only once its whole hash is checked.
+pub fn decrypt_chunk(sealed: &[u8], file_key: &[u8; 32], total: u64, i: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let (_, len) = chunk_span(total, i).ok_or(Error::WrongLength)?;
+    if sealed.len() != len {
+        return Err(Error::WrongLength);
+    }
+    let last = i == chunk_count(total) - 1;
+    ChaCha20Poly1305::new(Key::from_slice(file_key))
+        .decrypt(Nonce::from_slice(&nonce(i)), Payload { msg: sealed, aad: &aad(total, i, last) })
+        .map(Zeroizing::new)
+        .map_err(|_| Error::DecryptFailed)
+}
+
 /// The address of a blob: `H(blob)`.
 pub fn address(blob: &[u8]) -> [u8; 32] {
     sha256(&[blob])
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_chunk_opens_on_its_own() {
+        let plain: Vec<u8> = (0..(CHUNK * 2 + 300)).map(|i| (i % 251) as u8).collect();
+        let key = [9u8; 32];
+        let blob = encrypt(&plain, &key).unwrap();
+        let total = total_of(&blob[..12]).unwrap();
+        assert_eq!(total, plain.len() as u64);
+        let mut back = Vec::new();
+        let mut i = 0;
+        while let Some((at, len)) = chunk_span(total, i) {
+            let sealed = &blob[at as usize..at as usize + len];
+            back.extend_from_slice(&decrypt_chunk(sealed, &key, total, i).unwrap());
+            i += 1;
+        }
+        assert_eq!((i, back), (3, plain));
+        // A chunk read at the wrong index, or with a changed byte, does not open.
+        let (at, len) = chunk_span(total, 0).unwrap();
+        let first = &blob[at as usize..at as usize + len];
+        assert!(decrypt_chunk(first, &key, total, 1).is_err());
+        let mut bent = first.to_vec();
+        bent[3] ^= 1;
+        assert!(decrypt_chunk(&bent, &key, total, 0).is_err());
+        // The last chunk carries `final`: the first chunk can't pass for the last of a shorter blob.
+        assert!(decrypt_chunk(first, &key, CHUNK as u64, 0).is_err());
+        assert_eq!(total_of(b"ICBL"), None);
+        assert_eq!(chunk_span(0, 0), Some((12, 16)));
+    }
 }

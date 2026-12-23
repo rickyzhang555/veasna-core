@@ -391,6 +391,58 @@ def pack_waveform(samples):
     return v.to_bytes(63, "little")
 
 
+def media_preview_vectors():
+    """§5.4 preview fields in `blob`, and §5.5 where a byte of a file is."""
+    import base64
+    thumb = bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"\x42" * 28
+    good = {"sha256_hex": "ab" * 32, "size": 3_000_000, "mime_type": "video/mp4",
+            "file_name": "video.mp4", "file_key_hex": "01" * 32,
+            "width": 1280, "height": 720, "duration_ms": 12345,
+            "thumb_b64": base64.b64encode(thumb).decode()}
+    bad = dict(good, width=0, height=16385, duration_ms="long",
+               thumb_b64=base64.b64encode(b"\x89PNG\r\n\x1a\n").decode())
+    part, chunk = 32 * 1024 * 1024, 65536
+    size = 3 * part + 10
+    spots = []
+    for off in [0, 65537, 2 * part + 3 * chunk + 5, size - 1]:
+        p, q = (0, off) if size <= part else (off // part, off % part)
+        k = q // chunk
+        spots.append({"offset": off, "part": p, "chunk": k, "within": q % chunk,
+                      "sealed_at": 12 + k * (chunk + 16)})
+    return {
+        "blob_good": good,
+        "expect_good": {"width": 1280, "height": 720, "duration_ms": 12345, "thumb_hex": thumb.hex()},
+        "blob_bad": bad,
+        "expect_bad": {},
+        "file_size": size,
+        "spots": spots,
+    }
+
+
+def sticker_vectors():
+    """§5.6 a sticker reference: a good one with its file, and references a receiver refuses."""
+    import struct
+    w, h = 512, 512
+    bits = (w - 1) | ((h - 1) << 14) | (1 << 28)
+    vp8l = bytes([0x2F]) + struct.pack("<I", bits) + b"\x00" * 5
+    file = b"RIFF" + struct.pack("<I", 4 + 8 + len(vp8l)) + b"WEBPVP8L" + struct.pack("<I", len(vp8l)) + vp8l
+    good = {"src": "builtin", "pack": "fluent3d", "id": "fire", "sha256": hashlib.sha256(file).hexdigest(),
+            "size": len(file), "w": w, "h": h, "emoji": "\U0001F525", "kind": "webp"}
+    body = {"text": good["emoji"], "p2p_only": True, "sticker": good}
+    bad = [dict(good, src="ftp:x"), dict(good, pack="../x"), dict(good, sha256="AB" * 32),
+           dict(good, size=256 * 1024 + 1), dict(good, w=256, h=256), dict(good, kind="tgs"),
+           dict(good, emoji=""), dict(good, src="server:a/b"), dict(good, relays=["https://r.example.org"])]
+    server = dict(good, src="server:im.example.org")
+    return {
+        "file_hex": file.hex(),
+        "body_json": json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        "good": good,
+        "server": server,
+        "server_url": "https://im.example.org/stickers/f/" + good["sha256"],
+        "bad": bad,
+    }
+
+
 def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
     DAY = 86_400_000
     A, B = ed_pub(a_root), ed_pub(b_root)
@@ -409,6 +461,299 @@ def groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc):
         "group_mailbox_tag": group_mailbox(guid).hex(),
         "init_event": {"body_json": ev_body.decode(), "envelope": ev},
         "message": {"body_json": msg_body.decode(), "msg_key": key.hex(), "aad_hex": aad.hex(), "envelope": env},
+    }
+
+
+# ---------------------------------------------------------------- group admins (§4.8.7–§4.8.10)
+
+WINDOW = 183 * 86_400_000   # §4.8.7.1: claim back / hand on, 6 months
+VOTE_AGE = 14 * 86_400_000
+
+
+def tidy(st):
+    m = sorted(set(st["members"]))
+    order = []
+    for x in st.get("order", []) + m:
+        if x in m and x not in order:
+            order.append(x)
+    a = [x for x in sorted(set(st["admins"])) if x in m]
+    owner = st.get("owner")
+    if owner not in a:
+        owner = next((x for x in order if x in a), None)
+    sc = st.get("succession")
+    if sc and (sc["prev_owner"] not in m or sc["prev_owner"] == owner):
+        sc = None
+    return {"members": m, "order": order, "admins": a, "owner": owner, "title": st["title"], "succession": sc}
+
+
+def earliest(st, among, but=None):
+    return next((x for x in st["order"] if x in among and x != but), None)
+
+
+def successor(st):
+    o = st["owner"]
+    return earliest(st, st["admins"], o) or earliest(st, st["members"], o)
+
+
+def rules(h, ev):
+    """§4.8.7, the rows, written from the text: (state, kind) or None (refused)."""
+    h = tidy(h)
+    hlc = ev["hlc_ms"]
+    if h["succession"] and hlc - h["succession"]["at_ms"] >= WINDOW:
+        h = dict(h, succession=None)
+    s = ev["sender"]
+    if s not in h["members"]:
+        return None
+    members = sorted(set(ev["members"]))
+    kept = [x for x in h["order"] if x in members]
+    if ev.get("order") is not None:
+        g = [x for x in ev["order"] if x in members]
+        if [x for x in g if x in h["members"]] != kept:
+            return None
+        order = kept + [x for x in g if x not in h["members"]]
+    else:
+        order = kept + [x for x in members if x not in h["members"]]
+    given = None if ev.get("admins") is None else [a for a in sorted(set(ev["admins"])) if a in members]
+    same_m = members == h["members"]
+    same_t = ev["title"] == "" or ev["title"] == h["title"]
+    title = h["title"] if ev["title"] == "" else ev["title"]
+    base = {"members": members, "order": order, "admins": [], "owner": None, "title": title, "succession": None}
+
+    def changed(st):
+        st = tidy(st)
+        return st, ("rekey" if st == h else "change")
+
+    if not h["admins"]:
+        if same_m and same_t and given == [s]:
+            return tidy(dict(h, admins=[s], owner=s)), "claim"
+        return changed(base)
+    owner = h["owner"]
+    if ev.get("owner") is not None and ev["owner"] not in members:
+        return None
+    minus = lambda l: [x for x in l if x != s]
+    # Leaving.
+    if same_t and members == minus(h["members"]):
+        if not members:
+            st = tidy(base)
+        elif s == owner:
+            succ = successor(h)
+            st = tidy(dict(base, admins=sorted(set(minus(h["admins"]) + [succ])), owner=succ, succession=h["succession"]))
+        else:
+            st = tidy(dict(base, admins=minus(h["admins"]), owner=owner, succession=h["succession"]))
+        if (given is not None and given != st["admins"]) or (ev.get("owner") is not None and ev["owner"] != st["owner"]):
+            return None
+        return changed(st)
+    admins = given if given is not None else [a for a in h["admins"] if a in members]
+    nowner = ev.get("owner") if ev.get("owner") in admins else (owner if owner in admins else None)
+    nxt = tidy(dict(base, admins=admins, owner=nowner, succession=h["succession"]))
+    if ev.get("owner") is not None and ev["owner"] not in nxt["admins"]:
+        return None
+    # The members replace an owner who is gone (§4.8.7.1).
+    v = ev.get("votes")
+    if v is not None and s != owner and ev.get("owner") is not None:
+        succ = successor(h)
+        need = -(-2 * (len(h["members"]) - 1) // 3)
+        ok = (s == succ and v["owner"] == owner and v["successor"] == succ and ev["owner"] == succ and same_m
+              and same_t and nxt["admins"] == sorted(set(h["admins"] + [succ])) and nxt["order"] == h["order"]
+              and all(r in h["members"] and r != owner for r in v["voters"]) and len(set(v["voters"])) >= need
+              and v["at_ms"] <= hlc and hlc - v["at_ms"] <= VOTE_AGE)
+        if not ok:
+            return None
+        return dict(nxt, succession={"prev_owner": owner, "at_ms": hlc}), "succession"
+    sc = h["succession"]
+    if sc and s == sc["prev_owner"] and ev.get("owner") == s:
+        ok = (same_m and same_t and nxt["admins"] == sorted(set(h["admins"] + [s])) and nxt["order"] == h["order"]
+              and nxt["owner"] == s)
+        return (tidy(dict(nxt, succession=None)), "claim_back") if ok else None
+    if s == owner:
+        hands = nxt["owner"] != owner
+        if hands and (ev.get("owner") is None or sc):
+            return None
+        if not hands and owner not in nxt["admins"]:
+            return None
+        if sc and sc["prev_owner"] not in nxt["admins"]:
+            return None
+        return changed(nxt)
+    if s in h["admins"]:
+        keeps = all(a == s or (a in nxt["admins"] and a in nxt["members"]) for a in h["admins"])
+        if nxt["owner"] == owner and keeps and s in nxt["members"]:
+            return changed(nxt)
+        return None
+    if nxt == h:
+        return h, "rekey"
+    return None
+
+
+def judge(held, ev):
+    """§4.8.7 and §4.8.7.2: "refuse", "key_only", "lost" or {"accept": {state, kind, replaces}}."""
+    if held is None:
+        st = tidy({"members": ev["members"], "order": ev.get("order") or [], "admins": ev.get("admins") or [],
+                   "owner": ev.get("owner"), "title": ev["title"], "succession": None})
+        return {"accept": {"state": st, "kind": "change", "replaces": False}}
+    if ev["epoch"] < held["epoch"]:
+        return "key_only"
+    if ev["epoch"] > held["epoch"]:
+        r = rules(held["state"], ev)
+        return {"accept": {"state": r[0], "kind": r[1], "replaces": False}} if r else "refuse"
+    before, by = held.get("before"), held.get("by")
+    if before is None or by is None:
+        return "key_only"
+    if ev["sender"] == by:
+        return "key_only"
+    r = rules(before, ev)
+    if r is None:
+        return "lost"
+    held_kind = "rekey" if tidy(held["state"]) == tidy(before) else "change"
+    a_ch, b_ch = r[1] != "rekey", held_kind != "rekey"
+    win = a_ch if a_ch != b_ch else ev["sender"] < by
+    if win:
+        return {"accept": {"state": r[0], "kind": r[1], "replaces": True}}
+    return "key_only" if r[1] == "rekey" else "lost"
+
+
+def group_admin_vectors():
+    A, B, C, D, X = "a1" * 32, "b2" * 32, "c3" * 32, "d4" * 32, "e9" * 32
+    T = 1_800_000_000_000
+    abcd = [A, B, C, D]
+    def st(admins, owner=None, order=abcd, title="Trip", succession=None):
+        return tidy({"members": order, "order": order, "admins": admins, "owner": owner, "title": title,
+                     "succession": succession})
+    def held(admins, owner=None, epoch=3, by=None, before=None, order=abcd, title="Trip", succession=None):
+        return {"epoch": epoch, "state": st(admins, owner, order, title, succession), "by": by, "before": before}
+    def ev(sender, members=abcd, title="", admins=None, owner=None, votes=None, epoch=4, hlc=T, order=None):
+        e = {"sender": sender, "epoch": epoch, "hlc_ms": hlc, "members": members, "title": title, "admins": admins}
+        for k, v in (("owner", owner), ("votes", votes), ("order", order)):
+            if v is not None:
+                e[k] = v
+        return e
+    vote = lambda voters, owner=A, succ=B, at=T - 1000: {"owner": owner, "successor": succ, "at_ms": at, "voters": voters}
+    took = {"prev_owner": A, "at_ms": T}
+    cases = [
+        ("init with alice as admin and owner", None, ev(A, title="Trip", admins=[A], owner=A, epoch=1)),
+        ("no owner named: the earliest admin", held([C, B], order=[D, C, B, A]), ev(A)),
+        ("bob (admin) renames", held([A, B], A), ev(B, title="Beach")),
+        ("chan (member) renames", held([A, B], A), ev(C, title="Beach")),
+        ("chan rekeys with the same state", held([A, B], A), ev(C)),
+        ("chan leaves", held([A, B], A), ev(C, members=[A, B, D])),
+        ("bob (admin) takes chan out", held([A, B], A), ev(B, members=[A, B, D])),
+        ("bob (admin) makes dara admin", held([A, B], A), ev(B, admins=[A, B, D])),
+        ("bob (admin) steps down", held([A, B], A), ev(B, admins=[A])),
+        ("bob (admin) removes alice (owner) as admin", held([A, B], A), ev(B, admins=[B])),
+        ("bob (admin) takes alice out", held([A, B], A), ev(B, members=[B, C, D])),
+        ("bob (admin) names himself owner", held([A, B], A), ev(B, owner=B)),
+        ("alice (owner) removes bob as admin", held([A, B], A), ev(A, admins=[A])),
+        ("alice (owner) takes bob out", held([A, B], A), ev(A, members=[A, C, D])),
+        ("alice (owner) steps down without handing over", held([A, B], A), ev(A, admins=[B])),
+        ("alice (owner) hands ownership to bob", held([A, B], A), ev(A, owner=B)),
+        ("alice (owner) hands ownership to chan, not an admin", held([A, B], A), ev(A, owner=C)),
+        ("alice (owner) leaves: bob is owner", held([A, B], A), ev(A, members=[B, C, D])),
+        ("alice (last admin) leaves from an older app: bob is admin and owner", held([A], A), ev(A, members=[B, C, D])),
+        ("alice (last admin) leaves naming dara", held([A], A), ev(A, members=[B, C, D], admins=[D], owner=D)),
+        ("the last member leaves", held([A], A, order=[A]), ev(A, members=[])),
+        ("a claim in an unmanaged group", held([]), ev(B, admins=[B])),
+        ("an older app changes an unmanaged group", held([]), ev(C, members=[A, B], title="X")),
+        ("a claim below the newest epoch held", held([A], A, epoch=5), ev(B, admins=[B], epoch=4)),
+        ("admins_hex names a root that isn't a member", held([A], A), ev(A, admins=[A, X])),
+        ("a new member joins last", held([A], A, order=[C, A, B, D]), ev(A, members=abcd + [X])),
+        ("an order that moves members", held([A], A), ev(A, order=[B, A, C, D])),
+        ("bob replaced alice with 2 of 3 votes", held([A, B], A), ev(B, owner=B, votes=vote([B, C]))),
+        ("bob with 1 vote", held([A, B], A), ev(B, owner=B, votes=vote([B]))),
+        ("bob with alice's own vote", held([A, B], A), ev(B, owner=B, votes=vote([A, B]))),
+        ("chan, not the successor, with votes", held([A, B], A), ev(C, owner=C, votes=vote([B, C, D], succ=C))),
+        ("votes older than 14 days", held([A, B], A), ev(B, owner=B, votes=vote([B, C], at=T - VOTE_AGE - 1))),
+        ("bob (owner by vote) hands ownership to dara", held([A, B], B, succession=took), ev(B, admins=[A, B, D], owner=D, epoch=4, hlc=T + 1)),
+        ("bob (owner by vote) removes alice as admin", held([A, B], B, succession=took), ev(B, admins=[B], hlc=T + 1)),
+        ("alice claims the group back", held([A, B], B, succession=took), ev(A, owner=A, hlc=T + 10 * 86_400_000)),
+        ("alice claims back after 6 months", held([A, B], B, succession=took), ev(A, owner=A, hlc=T + WINDOW)),
+        ("bob hands on after 6 months", held([A, B], B, succession=took), ev(B, admins=[A, B, D], owner=D, hlc=T + WINDOW)),
+        ("alice removed bob as admin; bob's rename (higher) arrives",
+         held([A], A, epoch=4, by=A, before=st([A, B], A)), ev(B, title="Beach")),
+        ("bob's rename held; alice's removal of bob (lower) arrives",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(A, admins=[A])),
+        ("chan's plain rekey held, bob's rename arrives (a change wins)",
+         held([A, B], A, epoch=4, by=C, before=st([A, B], A)), ev(B, title="Beach")),
+        ("bob's rename held, chan's plain rekey arrives",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(C)),
+        ("two plain rekeys: chan's held, bob's (lower) arrives",
+         held([A, B], A, epoch=4, by=C, before=st([A, B], A)), ev(B)),
+        ("same epoch, refused against the state before",
+         held([A, B], A, epoch=4, by=B, before=st([A, B], A), title="Beach"), ev(C, title="X")),
+        ("same epoch, the state before not known", held([A, B], A, epoch=4, by=B), ev(C, title="X")),
+    ]
+    out = [{"case": n, "held": h, "event": e, "expect": judge(h, e)} for n, h, e in cases]
+    inv_id = "5e" * 32
+    guid = "61" * 32
+    compact = lambda o: json.dumps(o, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "input": "roots a1 x 32 (alice), b2 x 32 (bob), c3 x 32 (chan), d4 x 32 (dara), e9 x 32 (not a member), joined in that order unless 'order' says otherwise; title Trip; 'held' is the newest epoch a receiver holds with its state (members, order, admins, owner, title, succession), 'by' (the sender of the event held for that epoch) and 'before' (the state before it); 'votes' stands for votes already checked one by one (owner, successor, at_ms, voters); 'expect' is refuse, key_only, lost, or the state from then on, the row that took it and whether it replaces the event held for that epoch",
+        "judge": out,
+        "group_event_with_admins": compact({"text": "", "group_event": {"action": "rotate_key", "group_uid_hex": guid,
+            "title": "", "epoch": 4, "group_key_hex": "62" * 32, "member_root_pubs_hex": abcd[:3], "admins_hex": [A, B],
+            "owner_hex": A, "order_hex": [C, A, B]}, "sender_name": "Alice"}),
+        "group_invite": compact({"p2p_only": True, "group_invite": {"v": 1, "invite_id": inv_id, "group_uid_hex": guid,
+            "title": "Trip", "epoch": 3, "members_hex": abcd[:3], "admins_hex": [A]}}),
+        "group_invite_reply": compact({"p2p_only": True, "group_invite_reply": {"v": 1, "invite_id": inv_id,
+            "group_uid_hex": guid, "accept": True}}),
+        "group_removed": compact({"group_removed": {"v": 1, "group_uid_hex": guid, "epoch": 5, "left": False}}),
+        "device_caps": compact({"p2p_only": True, "device_caps": {"v": 1, "caps": ["group_admin", "group_admin_v2"]}}),
+        "group_succession_ask": compact({"p2p_only": True, "group_succession_ask": {"v": 1, "group_uid_hex": guid,
+            "owner_hex": A, "successor_hex": B, "at_ms": T}}),
+        "heal_delay_ms": [{"rank": r, "place": p, "ms": r * 120_000 + p * 60_000} for r, p in [(0, 0), (0, 1), (1, 0), (2, 3)]],
+    }
+
+
+# §7.4: own-device pins
+def own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert):
+    """Notes from alice's device 1 to her device 2 (sign 04 x 32, enc 05 x 32), applied in order."""
+    DAY = 86_400_000
+    A, B = ed_pub(a_root), ed_pub(b_root)
+    a2_sign, a2_enc = b"\x04" * 32, b"\x05" * 32
+    sync_pub = x_pub(hkdf(None, a_root, b"ImCloud-AccountSync-X25519-v1\0"))
+    own_conv, own_mbox = dm_uid(A, A), mailbox(A)
+    chat = dm_uid(A, B).hex()
+    d1, d2 = ed_pub(a_sign).hex(), ed_pub(a2_sign).hex()
+    now = T0 + 3_600_000  # the receiver's clock
+
+    def item(author, target, pinned, clock, dev):
+        return {"conv": chat, "author": author.hex(), "target_id": target, "pinned": pinned,
+                "clock": clock, "dev": dev}
+
+    def note(n, own_pins, sign=a_sign, cert_raw=a_cert):
+        body = json.dumps({"p2p_only": True, "own_pins": own_pins}, separators=(",", ":")).encode()
+        hlc = T0 + 1000 + n
+        env, _, _ = seal("edit", own_conv, own_mbox, hlc, 500 + n, hlc + 30 * DAY, sign, cert_raw, body,
+                         bytes([0x70 + n]) * 32, bytes([0x80 + n]) * 12,
+                         [(x_pub(a2_enc), bytes([0x90 + n]) * 32, bytes([0xa0 + n]) * 12),
+                          (sync_pub, bytes([0xb0 + n]) * 32, bytes([0xc0 + n]) * 12)])
+        return {"body_json": body.decode(), "envelope": env}
+
+    tie_hi = max(d1, d2)
+    cases = [
+        dict(note(0, {"v": 1, "items": [item(B, "42", True, T0 + 100, d1)]}), name="delta", expect="merged"),
+        dict(note(1, {"v": 1, "snapshot": True, "as_of": T0 + 200, "items": [
+            item(B, "42", False, T0 + 150, d1),
+            item(A, "-4611686018427387903", True, T0 + 120, d1)]}), name="snapshot_with_tombstone", expect="merged"),
+        dict(note(2, {"v": 1, "ask": True}), name="ask", expect="answered"),
+        dict(note(3, {"v": 1, "items": [item(A, "7", True, now + 11 * 60_000, d1)]}), name="eleven_minutes_ahead",
+             expect="ignored"),
+        dict(note(4, {"v": 1, "items": [item(A, "8", True, T0 + 300, d1), item(A, "8", False, T0 + 300, d2)]}),
+             name="one_clock_two_devs", expect="higher dev wins"),
+        dict(note(5, {"v": 1, "items": [item(A, "9", True, T0 + 400, ed_pub(b_sign).hex())]}, b_sign, b_cert),
+             name="sealed_by_another_root", expect="ignored"),
+    ]
+    return {
+        "input": ("alice's device 1 (the alice keys) seals own-device notes (§7.1) to her device 2 (sign seed 04 x 32, "
+                  "enc sk 05 x 32) and the account-sync key; note n has hlc T0+1000+n, random_id 500+n, CEK (70+n) x 32, "
+                  "payload nonce (80+n) x 12, wraps ((90+n) x 32, (a0+n) x 12) and ((b0+n) x 32, (c0+n) x 12). The last "
+                  "one is sealed by bob's device into alice's own conversation. Device 2 applies them in order at now_ms."),
+        "now_ms": now,
+        "device2": {"device_sign_seed": a2_sign.hex(), "device_sign_pub": d2, "device_enc_sk": a2_enc.hex()},
+        "cases": cases,
+        "final": [
+            {"conv": chat, "author": A.hex(), "target_id": "-4611686018427387903", "pinned": True, "clock": T0 + 120, "dev": d1},
+            {"conv": chat, "author": A.hex(), "target_id": "8", "pinned": tie_hi == d1, "clock": T0 + 300, "dev": tie_hi},
+            {"conv": chat, "author": B.hex(), "target_id": "42", "pinned": False, "clock": T0 + 150, "dev": d1},
+        ],
     }
 
 # ---------------------------------------------------------------- Noise (§6.5.3)
@@ -643,6 +988,9 @@ def main():
     hb_body16 = (b"veasna-honour-v1" + b"\x22" * 32 + struct.pack(">I", 16) + ube8(0x0102030405060708)
                  + ube8(1765000000000) + ed_pub(hb_issuer))
     honour16 = hb_body16 + ed_sign(hb_issuer, hb_body16)
+    hb_body33 = (b"veasna-honour-v1" + b"\x22" * 32 + struct.pack(">I", 33) + ube8(0x0102030405060708)
+                 + ube8(1765000000000) + ed_pub(hb_issuer))
+    honour33 = hb_body33 + ed_sign(hb_issuer, hb_body33)
     out = {
         "_note": "Inputs are fixed test keys. Never use them for anything else.",
         "keys": {
@@ -681,6 +1029,7 @@ def main():
         "honour_badge": {"input": "test issuer seed 11 x 32, subject key 22 x 32, badges 5 (Tester + Contributor), serial 0x0102030405060708, issued_at_ms 1765000000000",
                          "issuer_pub": ed_pub(hb_issuer).hex(), "hex": honour.hex()},
         "honour_badge_official": {"input": "as honour_badge, but badges 16 (Official check)", "hex": honour16.hex()},
+        "honour_badge_early_bird": {"input": "as honour_badge, but badges 33 (Tester + Early Bird)", "hex": honour33.hex()},
         "reputation": reputation(),
         "cards": {
             "input": "alice's device; relay https://relay.example.org/ and 203.0.113.7:4242; card time T0",
@@ -715,6 +1064,7 @@ def main():
                 "sig": ed_sign(a_sign, b"veasna-presence-beat-v1\0" + mailbox(A) + ed_pub(a_sign) + bytes([1]) + be8(T0) + be8(T0)).hex()}}, separators=(",", ":")).encode()),
         },
         "groups": groups_vectors(T0, a_root, a_sign, a_cert, b_root, b_enc),
+        "groups_admins": group_admin_vectors(),
         "frames": {
             "input": "compact JSON; the blob frame carries the empty-file blob above",
             "blobs_done": json_frame({"t": "blobs_done"}).hex(),
@@ -722,6 +1072,8 @@ def main():
             "need": json_frame({"t": "need", "blobs": [H(empty).hex()]}).hex(),
             "blob_empty_file": blob_frame(empty).hex(),
         },
+        "media_preview": media_preview_vectors(),
+        "sticker": sticker_vectors(),
         "waveform": {
             "input": "samples i % 32 for i in 0..100, packed 5 bits each LSB first (§5.1)",
             "packed_hex": pack_waveform([i % 32 for i in range(100)]).hex(),
@@ -730,6 +1082,7 @@ def main():
         "cert_announcement": cert_announcement(A, a_cert, T0),
         "link": link_vectors(),
         "quick_drop": quick_drop_vectors(T0, a_sign, a_enc, a_cert, b_sign, b_enc, b_cert),
+        "own_pins": own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert),
         "mldsa": mldsa_vectors(T0, a_root, a_sign, a_cert, sig_input, rl_seed,
                                b"imcloud-relay-list-v1\0" + list_str.encode()),
     }
