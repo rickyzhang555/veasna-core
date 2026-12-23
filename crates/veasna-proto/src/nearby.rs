@@ -13,9 +13,13 @@ pub const BEACON_EVERY_S: u64 = 5;
 /// Someone unheard this long has left.
 pub const GONE_AFTER_S: u64 = 20;
 const MAGIC: &[u8; 4] = b"INB1";
+const SHAKE_MAGIC: &[u8; 4] = b"INBS";
 /// Asks everyone for a beacon now (answered by unicast).
 pub const PROBE: &[u8; 4] = b"INBP";
 pub const BEACON_LEN: usize = 4 + 32 + 2;
+pub const SHAKE_BEACON_LEN: usize = 4 + 32 + 8 + 2;
+/// Two shakes within ±this many seconds count as simultaneous.
+pub const SHAKE_WINDOW_S: u64 = 10;
 pub const PROLOGUE: &[u8] = b"Nokor Nearby v1";
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const MAX_NOISE: usize = 65_535;
@@ -62,6 +66,32 @@ pub fn parse_beacon(d: &[u8]) -> Option<([u8; 32], u16)> {
     let key: [u8; 32] = d[4..36].try_into().ok()?;
     let port = u16::from_be_bytes([d[36], d[37]]);
     (port != 0).then_some((key, port))
+}
+
+/// `"INBS" ‖ session_pub(32) ‖ shake_at_ms(i64 BE) ‖ tcp_port(u16 BE)`.
+pub fn shake_beacon(session_pub: &[u8; 32], shake_at_ms: i64, tcp_port: u16) -> [u8; SHAKE_BEACON_LEN] {
+    let mut b = [0u8; SHAKE_BEACON_LEN];
+    b[..4].copy_from_slice(SHAKE_MAGIC);
+    b[4..36].copy_from_slice(session_pub);
+    b[36..44].copy_from_slice(&shake_at_ms.to_be_bytes());
+    b[44..46].copy_from_slice(&tcp_port.to_be_bytes());
+    b
+}
+
+/// The session key, shake timestamp (ms), and TCP port of a shake beacon, or `None`.
+pub fn parse_shake_beacon(d: &[u8]) -> Option<([u8; 32], i64, u16)> {
+    if d.len() != SHAKE_BEACON_LEN || &d[..4] != SHAKE_MAGIC {
+        return None;
+    }
+    let key: [u8; 32] = d[4..36].try_into().ok()?;
+    let shake_at_ms = i64::from_be_bytes(d[36..44].try_into().ok()?);
+    let port = u16::from_be_bytes([d[44], d[45]]);
+    (port != 0 && shake_at_ms > 0).then_some((key, shake_at_ms, port))
+}
+
+/// True when two shake timestamps fall within ±`SHAKE_WINDOW_S` seconds of each other.
+pub fn shake_matches(a_ms: i64, b_ms: i64) -> bool {
+    a_ms.abs_diff(b_ms) <= SHAKE_WINDOW_S * 1000
 }
 
 fn noise_err(_: snow::Error) -> Error {
@@ -264,6 +294,22 @@ mod tests {
         assert_eq!(parse_beacon(&b), Some((k, 4242)));
         assert_eq!(parse_beacon(PROBE), None);
         assert_eq!(parse_beacon(&b[..37]), None);
+    }
+
+    #[test]
+    fn shake_beacon_round_trip_and_window_match() {
+        let k = [9u8; 32];
+        let t = 1_700_000_000_000i64;
+        let b = shake_beacon(&k, t, 5151);
+        assert_eq!(&b[..4], b"INBS");
+        assert_eq!(parse_shake_beacon(&b), Some((k, t, 5151)));
+        assert_eq!(parse_beacon(&b), None);
+        assert_eq!(parse_shake_beacon(&beacon(&k, 5151)), None);
+        assert_eq!(parse_shake_beacon(&shake_beacon(&k, 0, 5151)), None);
+        assert_eq!(parse_shake_beacon(&shake_beacon(&k, t, 0)), None);
+        assert!(shake_matches(t, t + 10_000));
+        assert!(shake_matches(t + 10_000, t));
+        assert!(!shake_matches(t, t + 10_001));
     }
 
     #[test]

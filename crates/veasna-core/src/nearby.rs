@@ -66,6 +66,10 @@ pub struct NearbyPerson {
     pub unread: u32,
     pub they_offer_contact: bool,
     pub i_offered_contact: bool,
+    /// When they last shook (Unix ms), if heard via a shake beacon.
+    pub shake_at_ms: Option<i64>,
+    /// True when their last shake falls within ±`SHAKE_WINDOW_S` of our last shake.
+    pub shake_match: bool,
 }
 
 /// What Nearby shows.
@@ -75,7 +79,9 @@ pub struct NearbyState {
     pub emoji: String,
     /// Stays on until then after the screen is left (0: only while it is open).
     pub visible_until_ms: i64,
-    /// Waves first (at most three), then chats, then everyone else here.
+    /// When this device last shook (Unix ms), if active.
+    pub my_shake_at_ms: Option<i64>,
+    /// Waves first (at most three), then chats, then shake matches, then everyone else here.
     pub people: Vec<NearbyPerson>,
     /// Waves not shown yet.
     pub more_waiting: u32,
@@ -99,6 +105,7 @@ struct Person {
     tokens: f64,
     refilled: Instant,
     asked_for_card: bool,
+    shake_at_ms: Option<i64>,
 }
 
 impl Person {
@@ -119,6 +126,7 @@ impl Person {
             tokens: nb::BUCKET,
             refilled: Instant::now(),
             asked_for_card: false,
+            shake_at_ms: None,
         }
     }
 
@@ -172,6 +180,7 @@ struct Inner {
     blocked_ips: HashMap<IpAddr, Instant>,
     waves: VecDeque<Instant>,
     visible_until_ms: i64,
+    my_shake_at_ms: Option<i64>,
 }
 
 impl Inner {
@@ -323,6 +332,7 @@ impl Nearby {
                 blocked_ips: HashMap::new(),
                 waves: VecDeque::new(),
                 visible_until_ms: 0,
+                my_shake_at_ms: None,
             }),
             events,
             tasks: Mutex::new(Vec::new()),
@@ -447,6 +457,40 @@ impl Nearby {
         }
     }
 
+    /// Triggers a shake event: records the timestamp and immediately broadcasts a shake beacon.
+    /// Returns the recorded Unix timestamp in milliseconds.
+    pub async fn shake(&self) -> i64 {
+        let t = now_ms();
+        self.inner().my_shake_at_ms = Some(t);
+        self.changed();
+        let sock = Self::lock(&self.sock).clone();
+        if let Some(s) = sock {
+            let b = nb::shake_beacon(&self.pk, t, self.port);
+            let _ = s.send_to(&b, SocketAddr::from((nb::MULTICAST, nb::BEACON_PORT))).await;
+            let _ = s.send_to(&b, SocketAddr::from(([255, 255, 255, 255], nb::BEACON_PORT))).await;
+        }
+        t
+    }
+
+    /// Records a peer's shake timestamp directly (used by tests and future BLE/relay adapters).
+    pub fn note_shake(self: &Arc<Self>, key_hex: &str, shake_at_ms: i64, addr: SocketAddr) -> bool {
+        let Ok(key) = parse_key(key_hex) else { return false };
+        if !is_lan(addr.ip()) || key == self.pk || shake_at_ms <= 0 {
+            return false;
+        }
+        {
+            let mut i = self.inner();
+            if i.blocked(Some(&key), addr.ip()) {
+                return false;
+            }
+            let p = i.people.entry(key).or_insert_with(|| Person::new(Some(addr)));
+            p.shake_at_ms = Some(shake_at_ms);
+        }
+        self.heard(key, addr);
+        self.changed();
+        true
+    }
+
     /// Stops the run: says `bye` to everyone with a chat, then forgets everything.
     pub async fn stop(&self) {
         let talking: Vec<Key> = {
@@ -478,6 +522,7 @@ impl Nearby {
         for p in i.people.values_mut() {
             p.lapse();
         }
+        let my_shake_at_ms = i.my_shake_at_ms;
         let mut people: Vec<NearbyPerson> = i
             .people
             .iter()
@@ -485,6 +530,8 @@ impl Nearby {
             .filter(|(_, p)| !p.name.is_empty() || p.status != Status::New)
             .map(|(k, p)| {
                 let last = p.messages.last();
+                let shake_match =
+                    my_shake_at_ms.zip(p.shake_at_ms).is_some_and(|(a, b)| nb::shake_matches(a, b));
                 NearbyPerson {
                     key_hex: hex::encode(k),
                     name: p.name.clone(),
@@ -497,16 +544,22 @@ impl Nearby {
                     unread: p.unread,
                     they_offer_contact: p.their_card.is_some(),
                     i_offered_contact: p.i_offered,
+                    shake_at_ms: p.shake_at_ms,
+                    shake_match,
                 }
             })
             .collect();
-        let rank = |s: Status| match s {
+        let rank = |s: Status, matched: bool| match s {
             Status::Asked => 0,
             Status::Open | Status::Waiting => 1,
-            Status::New => 2,
+            Status::New if matched => 2,
+            Status::New => 3,
         };
         people.sort_by(|a, b| {
-            rank(a.status).cmp(&rank(b.status)).then(b.last_ms.cmp(&a.last_ms)).then(a.name.cmp(&b.name))
+            rank(a.status, a.shake_match)
+                .cmp(&rank(b.status, b.shake_match))
+                .then(b.last_ms.cmp(&a.last_ms))
+                .then(a.name.cmp(&b.name))
         });
         let waves = people.iter().filter(|p| p.status == Status::Asked).count();
         let more = waves.saturating_sub(nb::WAVES_SHOWN);
@@ -524,6 +577,7 @@ impl Nearby {
             name: i.name.clone(),
             emoji: i.emoji.clone(),
             visible_until_ms: i.visible_until_ms,
+            my_shake_at_ms,
             people,
             more_waiting: more as u32,
         }
@@ -890,6 +944,29 @@ impl Nearby {
                 let _ = sock.send_to(&nb::beacon(&this.pk, this.port), from).await;
                 continue;
             }
+            if let Some((key, shake_at, port)) = nb::parse_shake_beacon(&buf[..n]) {
+                if key == this.pk {
+                    continue;
+                }
+                let addr = SocketAddr::new(from.ip(), port);
+                let my_shake = {
+                    let mut i = this.inner();
+                    if i.blocked(Some(&key), addr.ip()) {
+                        continue;
+                    }
+                    let p = i.people.entry(key).or_insert_with(|| Person::new(Some(addr)));
+                    p.shake_at_ms = Some(shake_at);
+                    i.my_shake_at_ms
+                };
+                if let Some(t) = my_shake
+                    && nb::shake_matches(t, shake_at)
+                {
+                    let _ = sock.send_to(&nb::shake_beacon(&this.pk, t, this.port), from).await;
+                }
+                this.heard(key, addr);
+                this.changed();
+                continue;
+            }
             let Some((key, port)) = nb::parse_beacon(&buf[..n]) else { continue };
             if key == this.pk {
                 continue;
@@ -1038,5 +1115,35 @@ mod tests {
         a.stop().await;
         assert!(person(&b, &ak).is_none(), "bye forgets the chat");
         assert!(a.state().people.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_shaking_users_match_and_non_shakers_do_not() {
+        let a = Nearby::start("Dara", "🌴").await.expect("a");
+        let b = Nearby::start("Sokha", "🌸").await.expect("b");
+        let c = Nearby::start("Malis", "🎧").await.expect("c");
+        let (bk, ck) = (b.key_hex(), c.key_hex());
+        assert!(a.add_peer(&bk, ([127, 0, 0, 1], b.port()).into()));
+        assert!(a.add_peer(&ck, ([127, 0, 0, 1], c.port()).into()));
+        until("cards", || {
+            person(&a, &bk).is_some_and(|p| p.name == "Sokha")
+                && person(&a, &ck).is_some_and(|p| p.name == "Malis")
+        })
+        .await;
+
+        let t_a = a.shake().await;
+        assert!(a.note_shake(&bk, t_a + 1_500, ([127, 0, 0, 1], b.port()).into()));
+        assert_eq!(a.state().my_shake_at_ms, Some(t_a));
+
+        let s = a.state();
+        assert_eq!(s.people[0].key_hex, bk, "shake match sorts first");
+        assert!(s.people[0].shake_match);
+        assert_eq!(s.people[0].shake_at_ms, Some(t_a + 1_500));
+        assert!(!s.people[1].shake_match);
+        assert_eq!(s.people[1].shake_at_ms, None);
+
+        // A stale shake outside ±SHAKE_WINDOW_S does not match.
+        assert!(a.note_shake(&bk, t_a + (nb::SHAKE_WINDOW_S as i64 + 5) * 1000, ([127, 0, 0, 1], b.port()).into()));
+        assert!(!person(&a, &bk).expect("b").shake_match);
     }
 }
