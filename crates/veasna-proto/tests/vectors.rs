@@ -1281,3 +1281,36 @@ fn own_pins() {
     let want: Vec<PinItem> = serde_json::from_value(t["final"].clone()).expect("final");
     assert_eq!(sort(held.values().map(CheckedPin::to_item).collect()), sort(want));
 }
+
+#[test]
+fn shake_vectors() {
+    let all = v();
+    let t = &all["shake"];
+    let ep_seed = h32(&t["ep_seed"]);
+    let ep_pub = h32(&t["ep_pub"]);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&ep_seed);
+    let challenge = h32(&t["challenge"]);
+    let pk_i = h32(&t["pk_i"]);
+    let pk_r = h32(&t["pk_r"]);
+    let at_ms = t["at_ms"].as_i64().expect("at_ms");
+    let area = t["area"].as_str().expect("area");
+    let h = h32(&t["handshake_hash"]);
+    let r_i = h32(&t["r_i"]);
+    let r_r = h32(&t["r_r"]);
+    let sig = veasna_proto::shake::sign_ownership(&sk, &challenge, &pk_i, at_ms, area).expect("sign");
+    let c_i = veasna_proto::shake::sas_commit(veasna_proto::shake::Role::Initiator, &h, &pk_i, &pk_r, &r_i);
+    let c_r = veasna_proto::shake::sas_commit(veasna_proto::shake::Role::Responder, &h, &pk_i, &pk_r, &r_r);
+    let sas = veasna_proto::shake::sas_derive(&h, &pk_i, &pk_r, &r_i, &r_r);
+    assert_eq!(sk.verifying_key().to_bytes(), ep_pub);
+    assert_eq!(sig.to_vec(), bytes(&t["sig"]));
+    assert!(veasna_proto::shake::verify_ownership(&sk.verifying_key(), &challenge, &pk_i, at_ms, area, &sig));
+    assert_eq!(c_i, h32(&t["c_i"]));
+    assert_eq!(c_r, h32(&t["c_r"]));
+    let want_sas: Vec<u8> = t["sas_indices"]
+        .as_array()
+        .expect("sas_indices")
+        .iter()
+        .map(|x| x.as_u64().expect("u64") as u8)
+        .collect();
+    assert_eq!(sas.to_vec(), want_sas);
+}

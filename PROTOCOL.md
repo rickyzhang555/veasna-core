@@ -2568,6 +2568,95 @@ someone is.
 
 Vector: `presence_beat`.
 
+### 9.9 Ephemeral shake matching (cross-network)
+
+Relays with the `shake` config switch enabled (**off by default**; `shake_mesh` is out of scope for
+v1) let people who shake at roughly the same time (±10 s) in the same coarse area discover each
+other across different networks without exposing their account, long-term device key, or precise
+location.
+
+- **Throwaway identity.** Each shake creates a fresh X25519 `session_pub` and a fresh **temporary
+  iroh endpoint key**. Both are dropped when the shake ends. The device's normal endpoint is never
+  used or mentioned on this connection. Real contact cards are exchanged only when both people tap
+  Add (§6.6.4).
+- **Relay-only before accept.** Until both people accept, traffic travels only through the relay so
+  strangers never learn each other's IP address.
+- **Exact 5-char geohash area.** `area` is opt-in and **required for a match**. It must be exactly
+  5 lowercase geohash characters (`0123456789bcdefghjkmnpqrstuvwxyz`, roughly 5 km × 5 km). Relays
+  refuse anything else and return only peers in the exact same cell (no `same_area` field).
+- **Ownership signature.** The relay reads the temporary endpoint ID from the iroh TLS handshake
+  (there is no `endpoint` field in `shake`). The temporary endpoint key signs:
+
+```text
+msg = "veasna-shake-v1\0"
+      ‖ challenge (32 bytes, from relay welcome)
+      ‖ session_pub (32 bytes, raw X25519 public key)
+      ‖ at_ms (8 bytes, i64 BE)
+      ‖ area_len (1 byte, always 5)
+      ‖ area (5 ASCII bytes, lowercase geohash)
+sig = Ed25519(temp_endpoint_sk, msg)
+```
+
+One live entry per temporary endpoint. A request may replace only an entry made by the same
+endpoint; a `session_pub` already held by another endpoint is refused.
+
+```text
+→ shake {
+    v: 1,
+    at_ms: <i64 unix ms>,
+    session_pub: <32-byte hex>,
+    name: <string, ≤ 40 chars>,
+    emoji: <string, ≤ 16 chars>,
+    area: <exact 5-char lowercase geohash>,
+    sig: <64-byte hex Ed25519 signature>
+  }
+→ shake_wait { wait_ms: <0..=10000> }
+← shake_matches {
+    at_ms: <server unix ms>,
+    ttl_ms: 15000,
+    peers: [{
+      session_pub: <32-byte hex>,
+      endpoint: <temporary iroh endpoint>,
+      name: <string>,
+      emoji: <string>,
+      delta_ms: <signed ms relative to requester>
+    }]
+  }
+```
+
+- **Waiting & settling.** One `shake`, then optionally one `shake_wait` (up to 10 s, like
+  `rdv_wait`), answered when someone matches or when the entry expires. Each match is sent once to
+  each side, and receiving a match never triggers another `shake`.
+- **Who dials.** When a match arrives, the peer with the lexicographically lower `session_pub`
+  (compared as raw bytes) dials and is the Noise initiator (`I`); the other only answers (`R`).
+- **4-emoji SAS check (commit-then-reveal).** Right after `Noise_XX_25519_ChaChaPoly_SHA256`
+  finishes with handshake hash `h` (32 bytes) and ordered static keys `pk_I`, `pk_R`, both sides
+  draw a fresh 32-byte nonce (`r_I`, `r_R`):
+  1. Exchange commitments before revealing:
+     `c_I = SHA-256("veasna-shake-commit-v1\0" ‖ "I" ‖ h ‖ pk_I ‖ pk_R ‖ r_I)`
+     `c_R = SHA-256("veasna-shake-commit-v1\0" ‖ "R" ‖ h ‖ pk_I ‖ pk_R ‖ r_R)`
+  2. Wait for the peer's commitment, then exchange `r_I` and `r_R`. Verify in constant time.
+  3. Derive 4 emoji indices from §8's shared 64-emoji table:
+     `sas = SHA-256("veasna-shake-sas-v1\0" ‖ h ‖ pk_I ‖ pk_R ‖ r_I ‖ r_R)[0..4]`, each byte mod 64.
+  - **One attempt per connection.** On mismatch, timeout, or "no", close the connection and drop the
+    match; retrying requires a new shake with new keys.
+  - **No waves, messages, or cards** may be sent until the emoji check has finished on both sides.
+- **Limits & hygiene.** Entries live 15 s in memory only and are never logged or written to disk.
+  Proof of work is not used in v1. Relays enforce per-IP limits first, then per-connection and
+  total caps; refused requests never consume a slot. When full, evict the oldest entries from the
+  IPs holding the most. Strip control and Unicode bidi characters on both relay and client.
+- **What this doesn't solve:**
+  - Two people standing across a 5-char geohash grid line will not match in v1 (apps should suggest
+    a contact link or pairing code when nobody is found).
+  - A stranger in the same area shaking at the same moment can still appear in the list.
+  - The relay briefly sees the IP address and rough area, and could correlate the temporary endpoint
+    with a device's normal session by IP.
+  - Relays with an allowlist refuse temporary endpoints, so this works only on open relays.
+- **Compatibility.** Additive: new relay feature flag and frames. Older relays answer `unknown`,
+  and older apps never send them.
+
+Vector: `shake`.
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra

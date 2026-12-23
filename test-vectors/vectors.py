@@ -1085,6 +1085,23 @@ def main():
         "own_pins": own_pins_vectors(T0, a_root, a_sign, a_cert, b_root, b_sign, b_cert),
         "mldsa": mldsa_vectors(T0, a_root, a_sign, a_cert, sig_input, rl_seed,
                                b"imcloud-relay-list-v1\0" + list_str.encode()),
+        "shake": (lambda ep_sk, ch, pk_i, pk_r, h, r_i, r_r, area: {
+            "ep_seed": ep_sk.hex(),
+            "ep_pub": ed_pub(ep_sk).hex(),
+            "challenge": ch.hex(),
+            "pk_i": pk_i.hex(),
+            "pk_r": pk_r.hex(),
+            "at_ms": T0,
+            "area": area,
+            "sig": ed_sign(ep_sk, b"veasna-shake-v1\0" + ch + pk_i + be8(T0) + bytes([len(area)]) + area.encode()).hex(),
+            "handshake_hash": h.hex(),
+            "r_i": r_i.hex(),
+            "r_r": r_r.hex(),
+            "c_i": H(b"veasna-shake-commit-v1\0I" + h + pk_i + pk_r + r_i).hex(),
+            "c_r": H(b"veasna-shake-commit-v1\0R" + h + pk_i + pk_r + r_r).hex(),
+            "sas_indices": [b % 64 for b in H(b"veasna-shake-sas-v1\0" + h + pk_i + pk_r + r_i + r_r)[:4]],
+        })(bytes([0x11]) * 32, bytes([0x22]) * 32, bytes([0x33]) * 32, bytes([0x44]) * 32,
+           bytes([0x55]) * 32, bytes([0x66]) * 32, bytes([0x77]) * 32, "w281z"),
     }
     print(json.dumps(out, indent=2))
 
