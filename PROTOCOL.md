@@ -2631,7 +2631,7 @@ endpoint; a `session_pub` already held by another endpoint is refused.
   receiving a match never triggers another `shake`.
 - **Challenge source.** Relay `welcome` frames carry `challenge` only from version 2. `shake`
   requires a session with a `challenge`; a relay whose mailbox is off either omits `shake` from
-  its features (answering `unsupported`) or enables `v >= 2` with a `challenge` for `shake`.
+  its features (answering `unknown`) or enables `v >= 2` with a `challenge` for `shake`.
 - **Channel & key verification.** Temporary endpoints talk over iroh using ALPN
   `imcloud/shake/1`, `Noise_XX_25519_ChaChaPoly_SHA256` with prologue `"Veasna Shake v1"` (separate
   from LAN Nearby), and §6.6.2 framing.
