@@ -1941,6 +1941,57 @@ someone is.
 
 Vector: `presence_beat`.
 
+### 9.9 Ephemeral shake matching (cross-network)
+
+Relays whose features list `shake` (and optionally `shake_mesh` to query peer relays, as in §9.6)
+let users who shake their device at roughly the same time discover each other across different
+networks without exposing their account, long-term identity key, or precise location.
+
+- **Ephemeral & opt-in.** Nothing is sent until the user actively shakes. Requests carry a fresh
+  X25519 `session_pub` (not the account signing key), a chosen display name (≤ 40 characters) and
+  emoji (≤ 16 characters). Relays keep entries **in memory only** for `ttl_ms = 15000` (15 s),
+  never write them to disk, and never log them.
+- **No precise location.** `area` is optional and, when enabled by the user, carries only a coarse
+  grid token (such as a 5-character geohash, ≤ 8 ASCII alphanumeric characters). Responses return
+  only `same_area: bool` and never echo the peer's `area` or IP address.
+
+```text
+→ shake {
+    v: 1,
+    at_ms: <unix ms>,
+    session_pub: <32-byte hex>,
+    endpoint: <iroh endpoint>,
+    name: <string, ≤ 40 chars>,
+    emoji: <string, ≤ 16 chars>,
+    area?: <coarse grid token, ≤ 8 ASCII alphanumeric chars>,
+    nonce?: <optional proof-of-work>
+  }
+← shake_matches {
+    at_ms: <server unix ms>,
+    ttl_ms: 15000,
+    peers: [{
+      session_pub: <32-byte hex>,
+      endpoint: <iroh endpoint>,
+      name: <string>,
+      emoji: <string>,
+      delta_ms: <signed ms relative to requester>,
+      same_area: <bool>
+    }]
+  }
+```
+
+- **Time bucketing.** Relays clamp/reject requests whose `at_ms` drifts more than ±5 s from server
+  time. Entries are placed into 5 s buckets (`floor(at_ms / 5000)`). A query checks the current,
+  previous, and next buckets, excluding the requester's own `session_pub`, keeping peers within
+  `±10 s` (`SHAKE_WINDOW_S = 10`, matching §6.6 `INBS`).
+- **Sorting & cap.** Sort by `same_area` (true first), then smallest `|delta_ms|`, returning at most
+  20 peers.
+- **Connecting.** After choosing a peer from `shake_matches`, dial its `endpoint` over iroh and run
+  the same `Noise_XX_25519_ChaChaPoly_SHA256` handshake and `Nearby` JSON messages (§6.6.2–§6.6.3),
+  verifying the responder's static key equals `session_pub`.
+- **Limits.** Relays should rate-limit `shake` requests (recommended: at most 2 per 10 s per IP or
+  connection, answering excess requests with `error {code: "rate_limited"}`).
+
 ## 10. Relays and the relay list
 
 A relay is a **veasna-relay**: an iroh relay that keeps full iroh compatibility and adds extra

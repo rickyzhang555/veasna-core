@@ -20,6 +20,16 @@ pub const BEACON_LEN: usize = 4 + 32 + 2;
 pub const SHAKE_BEACON_LEN: usize = 4 + 32 + 8 + 2;
 /// Two shakes within ±this many seconds count as simultaneous.
 pub const SHAKE_WINDOW_S: u64 = 10;
+/// Relay shake entries live in memory for this long (PROTOCOL §9.9).
+pub const SHAKE_TTL_MS: u64 = 15_000;
+/// Relay shake bucket width in milliseconds (PROTOCOL §9.9).
+pub const SHAKE_BUCKET_MS: i64 = 5_000;
+/// Maximum allowed clock skew between client and relay for `shake` requests.
+pub const SHAKE_MAX_SKEW_MS: i64 = 5_000;
+/// Maximum peers returned in a `shake_matches` response.
+pub const SHAKE_MAX_PEERS: usize = 20;
+/// Maximum length of an optional coarse `area` token (e.g., 5-char geohash).
+pub const MAX_AREA: usize = 8;
 pub const PROLOGUE: &[u8] = b"Nokor Nearby v1";
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const MAX_NOISE: usize = 65_535;
@@ -92,6 +102,79 @@ pub fn parse_shake_beacon(d: &[u8]) -> Option<([u8; 32], i64, u16)> {
 /// True when two shake timestamps fall within ±`SHAKE_WINDOW_S` seconds of each other.
 pub fn shake_matches(a_ms: i64, b_ms: i64) -> bool {
     a_ms.abs_diff(b_ms) <= SHAKE_WINDOW_S * 1000
+}
+
+/// Time bucket index for a shake timestamp (PROTOCOL §9.9).
+pub fn shake_bucket(at_ms: i64) -> i64 {
+    at_ms.div_euclid(SHAKE_BUCKET_MS)
+}
+
+/// True when `area` is a valid coarse location token (1..=8 ASCII alphanumeric chars).
+pub fn valid_area(area: &str) -> bool {
+    !area.is_empty() && area.len() <= MAX_AREA && area.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Ephemeral cross-network shake request sent to a relay with the `shake` feature (PROTOCOL §9.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShakeRequest {
+    pub v: u8,
+    pub at_ms: i64,
+    pub session_pub: String,
+    pub endpoint: String,
+    pub name: String,
+    pub emoji: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+}
+
+impl ShakeRequest {
+    /// Checks field bounds before sending or accepting on a relay.
+    pub fn validate(&self, server_ms: i64) -> Result<()> {
+        if self.v != 1 {
+            return Err(Error::Malformed("unsupported shake version"));
+        }
+        if self.at_ms <= 0 || self.at_ms.abs_diff(server_ms) > SHAKE_MAX_SKEW_MS as u64 {
+            return Err(Error::Malformed("shake timestamp out of range"));
+        }
+        let pk_ok = self.session_pub.len() == 64 && self.session_pub.bytes().all(|b| b.is_ascii_hexdigit());
+        if !pk_ok {
+            return Err(Error::Malformed("invalid session_pub"));
+        }
+        if self.endpoint.trim().is_empty() {
+            return Err(Error::Malformed("missing endpoint"));
+        }
+        if self.name.chars().count() > MAX_NAME || self.emoji.chars().count() > MAX_EMOJI {
+            return Err(Error::Malformed("profile field too long"));
+        }
+        if let Some(area) = &self.area
+            && !valid_area(area)
+        {
+            return Err(Error::Malformed("invalid area token"));
+        }
+        Ok(())
+    }
+}
+
+/// One matched ephemeral peer returned by a relay (PROTOCOL §9.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShakePeer {
+    pub session_pub: String,
+    pub endpoint: String,
+    pub name: String,
+    pub emoji: String,
+    pub delta_ms: i64,
+    #[serde(default)]
+    pub same_area: bool,
+}
+
+/// Response to a `ShakeRequest` (PROTOCOL §9.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShakeMatches {
+    pub at_ms: i64,
+    pub ttl_ms: u64,
+    pub peers: Vec<ShakePeer>,
 }
 
 fn noise_err(_: snow::Error) -> Error {
@@ -310,6 +393,50 @@ mod tests {
         assert!(shake_matches(t, t + 10_000));
         assert!(shake_matches(t + 10_000, t));
         assert!(!shake_matches(t, t + 10_001));
+    }
+
+    #[test]
+    fn relay_shake_request_and_matches_round_trip() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(shake_bucket(now), shake_bucket(now + 4_999));
+        assert_eq!(shake_bucket(now) + 1, shake_bucket(now + 5_000));
+        assert!(valid_area("w281z"));
+        assert!(!valid_area(""));
+        assert!(!valid_area("w281z-bad"));
+        assert!(!valid_area("123456789"));
+
+        let req = ShakeRequest {
+            v: 1,
+            at_ms: now,
+            session_pub: "a".repeat(64),
+            endpoint: "ep1".into(),
+            name: "Dara".into(),
+            emoji: "🌴".into(),
+            area: Some("w281z".into()),
+            nonce: None,
+        };
+        assert!(req.validate(now + 1_000).is_ok());
+        assert!(req.validate(now + 6_000).is_err());
+
+        let json = serde_json::to_vec(&req).expect("serialize");
+        let parsed: ShakeRequest = serde_json::from_slice(&json).expect("deserialize");
+        assert_eq!(parsed, req);
+
+        let resp = ShakeMatches {
+            at_ms: now,
+            ttl_ms: SHAKE_TTL_MS,
+            peers: vec![ShakePeer {
+                session_pub: "b".repeat(64),
+                endpoint: "ep2".into(),
+                name: "Sokha".into(),
+                emoji: "🌸".into(),
+                delta_ms: -420,
+                same_area: true,
+            }],
+        };
+        let rjson = serde_json::to_vec(&resp).expect("serialize resp");
+        let rparsed: ShakeMatches = serde_json::from_slice(&rjson).expect("deserialize resp");
+        assert_eq!(rparsed, resp);
     }
 
     #[test]
